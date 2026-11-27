@@ -30,6 +30,7 @@ use crate::airstrike::Targeting;
 use crate::camera::GameCamera;
 use crate::frame::GameSet;
 use crate::gamepad::{InputDevice, PadInput, deadzone, screen_axes, to_world};
+use crate::player::LocalPlayer;
 use crate::rover::Rover;
 use crate::run::GameState;
 use crate::settings::Settings;
@@ -576,11 +577,10 @@ fn read_touches(
     touches: Res<Touches>,
     real: Res<Time<Real>>,
     state: Option<Res<State<GameState>>>,
-    targeting: Res<Targeting>,
     settings: Res<Settings>,
     window: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &Transform), With<GameCamera>>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<(&Transform, &Targeting, &CurrentWeapon), (With<Rover>, With<LocalPlayer>)>,
     buttons: Query<(
         &TapAction,
         &ComputedNode,
@@ -589,12 +589,11 @@ fn read_touches(
         Option<&ComputedStackIndex>,
     )>,
     mut controls: ResMut<TouchControls>,
-    (mut tap, mut swipe, mut last, intro, weapon, terrain): (
+    (mut tap, mut swipe, mut last, intro, terrain): (
         ResMut<TouchTap>,
         ResMut<TouchSwipe>,
         ResMut<LastTouch>,
         Option<Res<crate::intro::Intro>>,
-        Res<CurrentWeapon>,
         Res<Terrain>,
     ),
     mut device: ResMut<InputDevice>,
@@ -613,7 +612,11 @@ fn read_touches(
         .as_ref()
         .is_some_and(|s| *s.get() == GameState::Playing);
     let controls = &mut *controls;
-    let pointing = points_at(*weapon);
+    let (targeting_open, weapon) = rover
+        .single()
+        .map(|(_, targeting, weapon)| (targeting.open, *weapon))
+        .unwrap_or((false, CurrentWeapon::MachineGun));
+    let pointing = points_at(weapon);
 
     if touches.any_just_pressed() {
         last.0 = Some(now);
@@ -643,7 +646,7 @@ fn read_touches(
                 &layout,
                 button,
                 playing,
-                targeting.open,
+                targeting_open,
                 pointing,
                 driving,
             )
@@ -730,7 +733,7 @@ fn read_touches(
             finger.moved = true;
         }
         // Наведение авиаудара открылось, пока палец держал стик прицела: дальше палец ведёт отметку.
-        if targeting.open && matches!(finger.control, Control::Aim | Control::Point) {
+        if targeting_open && matches!(finger.control, Control::Aim | Control::Point) {
             finger.control = Control::Strike;
         }
         match finger.control {
@@ -771,7 +774,7 @@ fn read_touches(
                     }
                 }
             }
-            Control::Strike if targeting.open => {
+            Control::Strike if targeting_open => {
                 strike_fingers.push((touch.previous_position(), point))
             }
             _ => {}
@@ -784,10 +787,10 @@ fn read_touches(
     if !point_fire && controls.tap_fire <= 0.0 {
         controls.point = None;
     }
-    if !targeting.open {
+    if !targeting_open {
         input.point_world = controls.point;
     }
-    let fire = playing && !targeting.open && (aim_fire || point_fire || controls.tap_fire > 0.0);
+    let fire = playing && !targeting_open && (aim_fire || point_fire || controls.tap_fire > 0.0);
     let was_firing = controls.aim_fire;
     if fire && !was_firing {
         mouse.press(MouseButton::Left);
@@ -801,7 +804,7 @@ fn read_touches(
         [(previous, now_point)] => {
             controls.twist = None;
             if let (Some((camera, transform)), Some(rover)) =
-                (camera.iter().next(), rover.iter().next())
+                (camera.iter().next(), rover.iter().next().map(|(t, ..)| t))
             {
                 let transform = GlobalTransform::from(*transform);
                 let ground = rover.translation.y;
@@ -1010,11 +1013,10 @@ fn place(node: &mut Node, center: Vec2, size: Vec2, ui_scale: f32) {
 fn show_overlay(
     device: Res<InputDevice>,
     state: Res<State<GameState>>,
-    targeting: Res<Targeting>,
+    local: Query<(&Targeting, &CurrentWeapon), With<LocalPlayer>>,
     settings: Res<Settings>,
     ui_scale: Res<UiScale>,
     controls: Res<TouchControls>,
-    weapon: Res<CurrentWeapon>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut overlay: Query<&mut Visibility, (With<TouchOverlay>, Without<StrikeButtons>)>,
     mut strike_group: Query<&mut Visibility, (With<StrikeButtons>, Without<TouchOverlay>)>,
@@ -1040,6 +1042,10 @@ fn show_overlay(
     mut strike: Query<(&StrikeButton, &mut Node), (Without<StickPart>, Without<PauseButton>)>,
     mut labels: Query<(&ButtonLabel, &mut TextFont)>,
 ) {
+    let (targeting_open, weapon) = local
+        .single()
+        .map(|(targeting, weapon)| (targeting.open, *weapon))
+        .unwrap_or((false, CurrentWeapon::MachineGun));
     let shown = *device == InputDevice::Touch && *state.get() == GameState::Playing;
     let wanted = if shown {
         Visibility::Inherited
@@ -1059,7 +1065,7 @@ fn show_overlay(
     let ui = ui_scale.0;
     let alpha = f32::from(settings.touch_opacity.clamp(10, 100)) / 100.0;
 
-    let strike_shown = if targeting.open {
+    let strike_shown = if targeting_open {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -1104,8 +1110,8 @@ fn show_overlay(
         }
         // В наведении авиаудара стиков нет; у мортиры и ракет нет стика прицела: бьют пальцем.
         let aim_part = matches!(part, StickPart::AimBase | StickPart::AimKnob);
-        let pointing = aim_part && points_at(*weapon) && controls.aim_stick.is_none();
-        visibility.set_if_neq(if targeting.open || pointing {
+        let pointing = aim_part && points_at(weapon) && controls.aim_stick.is_none();
+        visibility.set_if_neq(if targeting_open || pointing {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1119,7 +1125,7 @@ fn show_overlay(
             layout.top() + pause_size * 0.5,
         );
         place(&mut node, center, Vec2::splat(pause_size), ui);
-        visibility.set_if_neq(if targeting.open {
+        visibility.set_if_neq(if targeting_open {
             Visibility::Hidden
         } else {
             Visibility::Inherited

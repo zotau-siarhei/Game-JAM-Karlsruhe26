@@ -85,24 +85,23 @@ fn create_shock_assets(
 }
 
 /// Ставит луноходу спрятанные отрезки молний.
-fn attach_arcs(mut commands: Commands, assets: Res<ShockAssets>, rover: Query<Entity, With<Rover>>) {
-    let Ok(rover) = rover.single() else {
-        return;
-    };
-    commands.entity(rover).with_children(|parent| {
-        for arc in 0..ARCS {
-            for index in 0..SEGMENTS {
-                parent.spawn((
-                    ArcSegment { arc, index },
-                    Mesh3d(assets.segment.clone()),
-                    MeshMaterial3d(assets.glow.clone()),
-                    Transform::default(),
-                    Visibility::Hidden,
-                    NotShadowCaster,
-                ));
+fn attach_arcs(mut commands: Commands, assets: Res<ShockAssets>, rovers: Query<Entity, With<Rover>>) {
+    for rover in &rovers {
+        commands.entity(rover).with_children(|parent| {
+            for arc in 0..ARCS {
+                for index in 0..SEGMENTS {
+                    parent.spawn((
+                        ArcSegment { arc, index },
+                        Mesh3d(assets.segment.clone()),
+                        MeshMaterial3d(assets.glow.clone()),
+                        Transform::default(),
+                        Visibility::Hidden,
+                        NotShadowCaster,
+                    ));
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 /// Сколько дуг горит при оставшемся замедлении `left`: ноль без удара, все — у предела.
@@ -163,16 +162,17 @@ fn draw_arcs(
     time: Res<Time>,
     mut clock: ResMut<ShockClock>,
     rover: Query<&Impact, With<Rover>>,
-    mut segments: Query<(&ArcSegment, &mut Transform, &mut Visibility)>,
+    mut segments: Query<(&ArcSegment, &ChildOf, &mut Transform, &mut Visibility)>,
 ) {
-    let lit = rover.single().map_or(0, |impact| lit_arcs(impact.left));
     clock.timer -= time.delta_secs();
     let redraw = clock.timer <= 0.0;
     if redraw {
         clock.timer = REDRAW;
         clock.frame = clock.frame.wrapping_add(1);
     }
-    for (segment, mut transform, mut visibility) in &mut segments {
+    for (segment, parent, mut transform, mut visibility) in &mut segments {
+        // Молнии каждого лунохода — по его замедлению.
+        let lit = rover.get(parent.parent()).map_or(0, |impact| lit_arcs(impact.left));
         let show = segment.arc < lit;
         let wanted = if show { Visibility::Inherited } else { Visibility::Hidden };
         if *visibility != wanted {

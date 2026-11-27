@@ -30,6 +30,7 @@ use crate::mortar::{self, FireShell};
 use crate::pickups::CarriedWeapon;
 use crate::rng::GameRng;
 use crate::rockets::FireRocket;
+use crate::coop::{Downed, TargetRovers, nearest_target};
 use crate::rover::{Rover, RoverMotion};
 use crate::run::RunScoped;
 use crate::sound_list::Dice;
@@ -400,18 +401,25 @@ fn spawn_enemies(
     assets: Res<EnemyAssets>,
     mut models: Models,
     terrain: Res<Terrain>,
-    rover: Query<(&Transform, &Health), With<Rover>>,
+    rovers: TargetRovers,
     houses: Query<&House>,
     settlements: Res<Settlements>,
     mut doors: MessageWriter<BreakDoor>,
+    players: Res<crate::player::PlayerCount>,
 ) {
-    let Some((rover, health)) = rover.iter().next() else {
-        return;
-    };
-    if health.is_dead() {
-        return;
-    }
+    // Вдвоём, втроём, вчетвером враги крепче (`waves::balance::PLAYER_HEALTH`).
+    let health_scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players.0);
     for request in requests.read() {
+        // Враги приходят к каждому луноходу по очереди (`coop::anchor_for`).
+        let angle = match request.place {
+            SpawnPlace::Edge { angle } => angle,
+            _ => 0.0,
+        };
+        let Some(anchor) = crate::coop::anchor_for(angle, &rovers) else {
+            return;
+        };
+        let rover = Transform::from_translation(anchor);
+        let rover = &rover;
         let position = match request.place {
             SpawnPlace::Edge { angle } => {
                 let distance = dice.range(SPAWN_RING.0, SPAWN_RING.1);
@@ -429,7 +437,7 @@ fn spawn_enemies(
                 Vec3::new(door.x, 0.0, door.y)
             }
         };
-        spawn_enemy(&mut commands, &mut dice, &assets, &mut models, &terrain, position, rover.translation, request.kind);
+        spawn_enemy(&mut commands, &mut dice, &assets, &mut models, &terrain, position, rover.translation, request.kind, health_scale);
     }
 }
 
@@ -465,6 +473,7 @@ fn spawn_enemy(
     mut position: Vec3,
     target: Vec3,
     kind: EnemyKind,
+    health_scale: f32,
 ) {
     position.y = terrain.height_at(position.x, position.z) + RIDE_HEIGHT;
     let heading = vehicle::heading_towards(target - position);
@@ -484,7 +493,7 @@ fn spawn_enemy(
     let mut enemy = commands.spawn((
         Enemy,
         RunScoped,
-        Health::new(health),
+        Health::new(health * health_scale),
         Team::Enemy,
         Collider { radius },
         GroundVehicle::new(heading, RIDE_HEIGHT * scale, half_base),
@@ -631,18 +640,14 @@ fn spawn_interceptor_spare(spare: &mut crate::models::FallbackSpawner, assets: &
 /// Вплотную к луноходу таран-стрелок не жмёт газ, а стоит носом к нему и таранит: иначе
 /// `steering` принял бы упор в луноход за застревание и отъехал назад.
 fn chase_rover(
-    rover: Query<(&Transform, &Collider, &Health), With<Rover>>,
+    rovers: TargetRovers,
     mut enemies: Query<
         (&Transform, &Collider, &mut Steering),
         (With<Enemy>, Without<Mortarman>, Without<HeavyTank>, Without<Interceptor>),
     >,
 ) {
-    let target = rover
-        .iter()
-        .next()
-        .filter(|(_, _, health)| !health.is_dead())
-        .map(|(transform, collider, _)| (transform.translation, collider.radius));
     for (transform, collider, mut steering) in &mut enemies {
+        let target = nearest_target(transform.translation, &rovers).map(|(_, t, _, c)| (t.translation, c.radius));
         let Some((target, rover_radius)) = target else {
             steering.speed = 0.0;
             continue;
@@ -655,15 +660,11 @@ fn chase_rover(
 
 /// Мортирщик подъезжает на дальность выстрела, встаёт и отступает, если луноход слишком близко.
 fn drive_mortarmen(
-    rover: Query<(&Transform, &Health), With<Rover>>,
+    rovers: TargetRovers,
     mut enemies: Query<(&Transform, &mut Steering), With<Mortarman>>,
 ) {
-    let target = rover
-        .iter()
-        .next()
-        .filter(|(_, health)| !health.is_dead())
-        .map(|(transform, _)| transform.translation);
     for (transform, mut steering) in &mut enemies {
+        let target = nearest_target(transform.translation, &rovers).map(|(_, t, _, _)| t.translation);
         let Some(target) = target else {
             steering.speed = 0.0;
             continue;
@@ -688,18 +689,14 @@ fn drive_tanks(
     difficulty: Res<crate::difficulty::RunDifficulty>,
     terrain: Res<Terrain>,
     obstacles: crate::obstacles::NearObstacles,
-    rover: Query<(&Transform, &Health), With<Rover>>,
+    rovers: TargetRovers,
     mut enemies: Query<(&Transform, &GroundVehicle, &mut Steering, &mut HeavyTank, &mut TankGun), Without<Rover>>,
     mut lasers: MessageWriter<FireLaser>,
     mut rockets: MessageWriter<FireRocket>,
 ) {
-    let target = rover
-        .iter()
-        .next()
-        .filter(|(_, health)| !health.is_dead())
-        .map(|(transform, _)| transform.translation);
     let dt = time.delta_secs();
     for (transform, vehicle, mut steering, mut tank, mut gun) in &mut enemies {
+        let target = nearest_target(transform.translation, &rovers).map(|(_, t, _, _)| t.translation);
         tank.reload -= dt;
         let mut show_line = false;
         let Some(target) = target else {
@@ -830,18 +827,20 @@ fn lead_target(rover: Vec3, velocity: Vec3) -> Vec3 {
 fn fire_mortarmen(
     time: Res<Time>,
     mut dice: ResMut<GameRng>,
-    rover: Query<(&Transform, &RoverMotion, &Health), (With<Rover>, Without<Enemy>)>,
+    rovers: Query<(&Transform, &RoverMotion, &Health), (With<Rover>, Without<Enemy>, Without<Downed>)>,
     mut enemies: Query<(&Transform, &GroundVehicle, &mut Mortarman)>,
     mut shots: MessageWriter<FireShell>,
 ) {
-    let Some((rover, motion, health)) = rover.iter().next() else {
-        return;
-    };
-    if health.is_dead() {
-        return;
-    }
-    let velocity = vehicle::forward_of(motion.heading) * motion.speed;
     for (transform, vehicle, mut mortarman) in &mut enemies {
+        let me = transform.translation.xz();
+        let Some((rover, motion, _)) = rovers
+            .iter()
+            .filter(|(_, _, health)| !health.is_dead())
+            .min_by(|a, b| a.0.translation.xz().distance(me).total_cmp(&b.0.translation.xz().distance(me)))
+        else {
+            continue;
+        };
+        let velocity = vehicle::forward_of(motion.heading) * motion.speed;
         mortarman.reload -= time.delta_secs();
         if mortarman.reload > 0.0 || vehicle.speed != 0.0 {
             continue;
@@ -890,14 +889,13 @@ fn separate_enemies(
             second.translation -= push * 0.5;
         }
     }
-    let Some((rover, rover_collider)) = rover.iter().next() else {
-        return;
-    };
     // Перехватчик выталкивается из лунохода по своему длинному корпусу в `interceptor`.
-    for (mut enemy, collider, _) in enemies.iter_mut().filter(|(_, _, interceptor)| !interceptor) {
-        let radius_sum = collider.radius + rover_collider.radius;
-        if let Some(push) = overlap_push(enemy.translation, rover.translation, radius_sum) {
-            enemy.translation += push;
+    for (rover, rover_collider) in &rover {
+        for (mut enemy, collider, _) in enemies.iter_mut().filter(|(_, _, interceptor)| !interceptor) {
+            let radius_sum = collider.radius + rover_collider.radius;
+            if let Some(push) = overlap_push(enemy.translation, rover.translation, radius_sum) {
+                enemy.translation += push;
+            }
         }
     }
 }
@@ -910,14 +908,13 @@ fn is_ramming(enemy: Vec3, rover: Vec3, radius_sum: f32) -> bool {
 /// Таран: враг, упёршийся в луноход, наносит урон не чаще раза в [`RAM_INTERVAL`].
 fn ram_rover(
     time: Res<Time>,
-    rover: Query<(Entity, &Transform, &Collider, &Health), (With<Rover>, Without<Enemy>)>,
+    rovers: TargetRovers,
     mut enemies: Query<(&Transform, &Collider, &mut EnemyWeapons), With<Enemy>>,
     mut damage: MessageWriter<Damage>,
 ) {
-    let rover = rover.iter().next().filter(|(_, _, _, health)| !health.is_dead());
     for (transform, collider, mut weapons) in &mut enemies {
         weapons.ram_cooldown = (weapons.ram_cooldown - time.delta_secs()).max(0.0);
-        let Some((target, rover_transform, rover_collider, _)) = rover else {
+        let Some((target, rover_transform, _, rover_collider)) = nearest_target(transform.translation, &rovers) else {
             continue;
         };
         let radius_sum = collider.radius + rover_collider.radius;
@@ -972,20 +969,15 @@ fn shoot_rover(
     terrain: Res<Terrain>,
     obstacles: crate::obstacles::NearObstacles,
     mut dice: ResMut<GameRng>,
-    rover: Query<(&Transform, &Health), (With<Rover>, Without<Enemy>)>,
+    rovers: TargetRovers,
     mut enemies: Query<(&Transform, &mut EnemyWeapons), With<Enemy>>,
     mut bullets: MessageWriter<FireBullet>,
 ) {
-    let Some(target) = rover
-        .iter()
-        .next()
-        .filter(|(_, health)| !health.is_dead())
-        .map(|(transform, _)| transform.translation)
-    else {
-        return;
-    };
     let dt = time.delta_secs();
     for (transform, mut weapons) in &mut enemies {
+        let Some(target) = nearest_target(transform.translation, &rovers).map(|(_, t, _, _)| t.translation) else {
+            continue;
+        };
         let muzzle = transform.translation + Vec3::Y * MUZZLE_HEIGHT;
         let can_start = muzzle.distance(target) <= FIRE_RANGE
             && steering::has_los(&terrain, obstacles.along(muzzle, target), muzzle, target);
@@ -1006,14 +998,15 @@ fn shoot_rover(
 /// боссов. Полоса здоровья босса исчезает вместе с ним.
 fn remove_far_enemies(
     mut commands: Commands,
-    rover: Query<&Transform, With<Rover>>,
+    rovers: Query<&Transform, With<Rover>>,
     enemies: Query<(Entity, &Transform), With<Enemy>>,
 ) {
-    let Some(rover) = rover.iter().next() else {
+    if rovers.is_empty() {
         return;
-    };
+    }
     for (entity, transform) in &enemies {
-        if transform.translation.distance(rover.translation) > DESPAWN_DISTANCE {
+        // Далеко от всех луноходов: и от подбитых, к ним ещё вернутся.
+        if rovers.iter().all(|rover| transform.translation.distance(rover.translation) > DESPAWN_DISTANCE) {
             commands.entity(entity).despawn();
         }
     }

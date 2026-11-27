@@ -335,27 +335,35 @@ fn stream_houses(
         keep
     });
 
-    // Создать дома в регионах, задевающих загруженную область.
+    // Создать дома в регионах, задевающих загруженную область: вокруг каждого центра подгрузки.
     let reach = ((LOAD_RADIUS + 2) * CHUNK_SIZE) as f32;
-    let center = Vec2::new(focus.0.x, focus.0.z);
-    let low = region_of(center - Vec2::splat(reach));
-    let high = region_of(center + Vec2::splat(reach));
-    for rz in low.y..=high.y {
-        for rx in low.x..=high.x {
-            let region = IVec2::new(rx, rz);
-            let houses = settlements.region(region, &terrain).houses.clone();
-            for (index, house) in houses.iter().enumerate() {
-                let id = HouseId { region, index };
-                if spawned.0.contains_key(&id) || !loaded(house) {
-                    continue;
+    let mut regions: Vec<IVec2> = Vec::new();
+    let centers = std::iter::once(Vec2::new(focus.0.x, focus.0.z))
+        .chain(visible.centers().iter().map(|c| (c.as_vec2() + 0.5) * CHUNK_SIZE as f32));
+    for center in centers {
+        let low = region_of(center - Vec2::splat(reach));
+        let high = region_of(center + Vec2::splat(reach));
+        for rz in low.y..=high.y {
+            for rx in low.x..=high.x {
+                if !regions.contains(&IVec2::new(rx, rz)) {
+                    regions.push(IVec2::new(rx, rz));
                 }
-                let entity = if house.status == HouseStatus::Destroyed {
-                    spawn_ruin(&mut commands, &assets, &pieces, &terrain, id, house)
-                } else {
-                    spawn_house(&mut commands, &assets, &mut models, &terrain, id, house)
-                };
-                spawned.0.insert(id, entity);
             }
+        }
+    }
+    for region in regions {
+        let houses = settlements.region(region, &terrain).houses.clone();
+        for (index, house) in houses.iter().enumerate() {
+            let id = HouseId { region, index };
+            if spawned.0.contains_key(&id) || !loaded(house) {
+                continue;
+            }
+            let entity = if house.status == HouseStatus::Destroyed {
+                spawn_ruin(&mut commands, &assets, &pieces, &terrain, id, house)
+            } else {
+                spawn_house(&mut commands, &assets, &mut models, &terrain, id, house)
+            };
+            spawned.0.insert(id, entity);
         }
     }
 }

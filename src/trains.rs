@@ -489,13 +489,16 @@ fn run_schedule(
     mut models: Models,
     mut incoming: MessageWriter<TrainIncoming>,
     trains: Query<(), With<Train>>,
-    rover: Single<&Transform, With<Rover>>,
+    rovers: Query<(&Transform, Has<crate::player::LocalPlayer>), With<Rover>>,
     camera: Single<(&Camera, &GlobalTransform), With<GameCamera>>,
     window: Single<&Window>,
     mut warnings: Query<(Entity, &mut Node, &mut Visibility), With<TrainWarning>>,
 ) {
     let dt = time.delta_secs();
-    let p = Vec2::new(rover.translation.x, rover.translation.z);
+    // Метка поезда — на экране своего лунохода.
+    let Some(p) = rovers.iter().find(|(_, local)| *local).map(|(t, _)| t.translation.xz()) else {
+        return;
+    };
     if let Some((line, s, dir, left)) = schedule.pending {
         let left = left - dt;
         // Метка у края экрана в сторону, откуда придёт поезд.
@@ -542,7 +545,14 @@ fn run_schedule(
         spawn_train(&mut commands, &assets, &mut models, &mut dice, line, s, dir);
         return;
     }
-    let near = terrain.lines().nearest(p);
+    // Поезд приходит к луноходу, который ближе всех к пути.
+    let Some((p, near)) = rovers
+        .iter()
+        .map(|(t, _)| (t.translation.xz(), terrain.lines().nearest(t.translation.xz())))
+        .min_by(|a, b| a.1.distance.total_cmp(&b.1.distance))
+    else {
+        return;
+    };
     if !trains.is_empty() || near.distance > SCHEDULE_RANGE {
         return;
     }
@@ -683,17 +693,21 @@ fn move_trains(
     mut commands: Commands,
     time: Res<Time>,
     terrain: Res<Terrain>,
-    rover: Single<&Transform, With<Rover>>,
+    rovers: Query<&Transform, With<Rover>>,
     mut trains: Query<(Entity, &mut Train)>,
 ) {
-    let rover_p = Vec2::new(rover.translation.x, rover.translation.z);
     for (entity, mut train) in &mut trains {
         train.head += train.dir * TRAIN_SPEED * time.delta_secs();
-        let rover_s = Lines::param(train.line, rover_p);
-        // Ушёл вперёд за луноход дальше предела — хвост тоже далеко.
-        let ahead = (train.head - rover_s) * train.dir;
-        let tail = ahead - 90.0;
-        let far = tail > DESPAWN_DISTANCE || terrain.lines().point(train.line, train.head).distance(rover_p) > DESPAWN_DISTANCE + 200.0;
+        // Состав далеко ото всех луноходов.
+        let far = rovers.iter().all(|rover| {
+            let rover_p = Vec2::new(rover.translation.x, rover.translation.z);
+            let rover_s = Lines::param(train.line, rover_p);
+            // Ушёл вперёд за луноход дальше предела — хвост тоже далеко.
+            let ahead = (train.head - rover_s) * train.dir;
+            let tail = ahead - 90.0;
+            tail > DESPAWN_DISTANCE
+                || terrain.lines().point(train.line, train.head).distance(rover_p) > DESPAWN_DISTANCE + 200.0
+        });
         if far || train.cars.is_empty() {
             for &car in &train.cars {
                 commands.entity(car).try_despawn();

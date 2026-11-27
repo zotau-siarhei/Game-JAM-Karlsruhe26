@@ -8,7 +8,8 @@
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::prelude::*;
 
-use crate::aim::{self, AimPoint};
+use crate::aim;
+use crate::player::PlayerInput;
 use crate::combat::{Health, Team};
 use crate::explosion::Explosion;
 use crate::frame::{GameSet, RunMessages};
@@ -132,8 +133,8 @@ pub fn predict_impact(terrain: &Terrain, path: &Trajectory) -> Vec3 {
         .map_or_else(|| path.position(MAX_FLIGHT_TIME), |(_, p)| p)
 }
 
-/// Состояние мортиры: сколько осталось до конца перезарядки.
-#[derive(Resource, Default, Debug)]
+/// Состояние мортиры лунохода: сколько осталось до конца перезарядки.
+#[derive(Component, Default, Debug)]
 pub struct Mortar {
     /// Остаток перезарядки, с. Ноль — мортира готова.
     cooldown: f32,
@@ -222,14 +223,13 @@ pub struct MortarPlugin;
 
 impl Plugin for MortarPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Mortar>()
-            .add_run_message::<FireShell>()
+        app.add_run_message::<FireShell>()
             .add_systems(Startup, create_assets)
             .add_systems(
                 Update,
                 (
                     reset_mortar.in_set(GameSet::Reset),
-                    fire.in_set(GameSet::Input),
+                    fire.after(crate::player::InputWrite).in_set(GameSet::Input),
                     (launch_requested_shells, fly_shells).chain().in_set(GameSet::Simulation),
                     (update_impact_markers, fade_muzzle_flash).in_set(GameSet::Presentation),
                 ),
@@ -267,61 +267,69 @@ fn create_assets(
 }
 
 /// Мир перестроен: перезарядка прошлого забега не переходит в новый.
-fn reset_mortar(mut rebuilt: MessageReader<WorldRebuilt>, mut mortar: ResMut<Mortar>) {
+/// Новый луноход получает мортиру; новый мир — перезарядка прошлого забега не переходит.
+fn reset_mortar(
+    mut commands: Commands,
+    mut rebuilt: MessageReader<WorldRebuilt>,
+    added: Query<Entity, Added<Rover>>,
+    mut mortars: Query<&mut Mortar>,
+) {
+    for rover in &added {
+        commands.entity(rover).insert(Mortar::default());
+    }
     if rebuilt.read().last().is_some() {
-        *mortar = Mortar::default();
+        for mut mortar in &mut mortars {
+            *mortar = Mortar::default();
+        }
     }
 }
 
-/// Стреляет в точку прицела по левой кнопке мыши, если выбрана мортира и кончилась перезарядка.
-/// Снаряд выпускает сообщение [`FireShell`], как у врагов.
-#[allow(clippy::too_many_arguments)]
+/// Каждый луноход стреляет в точку своего прицела, пока зажат его спуск, если выбрана мортира
+/// и кончилась перезарядка. Снаряд выпускает сообщение [`FireShell`], как у врагов.
 fn fire(
     mut commands: Commands,
     time: Res<Time>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    aim: Res<AimPoint>,
     assets: Res<MortarAssets>,
-    mut mortar: ResMut<Mortar>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
-    mut inventory: ResMut<Inventory>,
-    levels: Res<WeaponLevels>,
+    mut rovers: Query<
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Mortar),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
     mut shots: MessageWriter<FireShell>,
 ) {
-    let (rover, health) = *rover;
-    let trigger = buttons.pressed(MouseButton::Left)
-        && *weapon == CurrentWeapon::Mortar
-        && inventory.usable(CurrentWeapon::Mortar)
-        && !health.is_dead();
-    if !mortar.try_fire(time.delta_secs(), trigger) {
-        return;
+    for (rover, health, input, weapon, levels, mut inventory, mut mortar) in &mut rovers {
+        let trigger = input.trigger()
+            && *weapon == CurrentWeapon::Mortar
+            && inventory.usable(CurrentWeapon::Mortar)
+            && !health.is_dead();
+        if !mortar.try_fire(time.delta_secs(), trigger) {
+            continue;
+        }
+        inventory.spend(CurrentWeapon::Mortar);
+        let muzzle = rover.transform_point(MUZZLE_OFFSET);
+        let level = upgrades::mortar(levels.level(CurrentWeapon::Mortar));
+        shots.write(FireShell {
+            origin: muzzle,
+            target: input.aim,
+            team: Team::Player,
+            power: level.power,
+            radius: level.radius,
+            cluster: level.cluster,
+        });
+        commands.spawn((
+            MuzzleFlash::default(),
+            Mesh3d(assets.flash_mesh.clone()),
+            MeshMaterial3d(assets.flash_material.clone()),
+            Transform::from_translation(muzzle).with_scale(Vec3::splat(FLASH_RADIUS)),
+            PointLight {
+                color: FLASH_COLOR,
+                intensity: FLASH_INTENSITY,
+                range: 20.0,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            RunScoped,
+        ));
     }
-    inventory.spend(CurrentWeapon::Mortar);
-    let muzzle = rover.transform_point(MUZZLE_OFFSET);
-    let level = upgrades::mortar(levels.level(CurrentWeapon::Mortar));
-    shots.write(FireShell {
-        origin: muzzle,
-        target: aim.position,
-        team: Team::Player,
-        power: level.power,
-        radius: level.radius,
-        cluster: level.cluster,
-    });
-    commands.spawn((
-        MuzzleFlash::default(),
-        Mesh3d(assets.flash_mesh.clone()),
-        MeshMaterial3d(assets.flash_material.clone()),
-        Transform::from_translation(muzzle).with_scale(Vec3::splat(FLASH_RADIUS)),
-        PointLight {
-            color: FLASH_COLOR,
-            intensity: FLASH_INTENSITY,
-            range: 20.0,
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        RunScoped,
-    ));
 }
 
 /// Создаёт снаряд и отметку его точки падения.

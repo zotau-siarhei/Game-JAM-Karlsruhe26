@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
-use crate::aim::AimPoint;
+use crate::player::PlayerInput;
 use crate::arsenal::Inventory;
 use crate::combat::{Collider, Damage, Health, Team, spared_ally};
 use crate::frame::{GameSet, RunMessages};
@@ -78,14 +78,13 @@ pub struct LaserPlugin;
 impl Plugin for LaserPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HotEdges>()
-            .init_resource::<LaserReload>()
             .add_run_message::<FireLaser>()
             .add_systems(Startup, create_laser_assets)
             .add_systems(
                 Update,
                 (
                     reset_hot_edges.in_set(GameSet::Reset),
-                    fire_laser.after(rover::drive_rover).in_set(GameSet::Input),
+                    fire_laser.after(rover::drive_rover).after(crate::player::InputWrite).in_set(GameSet::Input),
                     (apply_laser_shots, cool_edges).chain().in_set(GameSet::Simulation),
                     (fade_beams, animate_fx).in_set(GameSet::Presentation),
                 ),
@@ -107,8 +106,8 @@ struct HotEdges {
     since_step: f32,
 }
 
-/// Остаток перезарядки лазера лунохода, с.
-#[derive(Resource, Default)]
+/// Остаток перезарядки лазера лунохода, с: компонент лунохода.
+#[derive(Component, Default)]
 struct LaserReload(f32);
 
 /// Искра или клуб дыма над прорезом.
@@ -171,11 +170,18 @@ fn create_laser_assets(
 fn reset_hot_edges(
     mut started: MessageReader<WorldRebuilt>,
     mut hot: ResMut<HotEdges>,
-    mut reload: ResMut<LaserReload>,
+    added: Query<Entity, Added<Rover>>,
+    mut reload: Query<&mut LaserReload>,
+    mut commands: Commands,
 ) {
+    for rover in &added {
+        commands.entity(rover).insert(LaserReload::default());
+    }
     if started.read().last().is_some() {
         *hot = HotEdges::default();
-        *reload = LaserReload::default();
+        for mut reload in &mut reload {
+            *reload = LaserReload::default();
+        }
     }
 }
 
@@ -287,41 +293,39 @@ impl FireLaser {
     };
 }
 
-/// Импульс лазера игрока по левой кнопке мыши.
+/// Импульс лазера каждого лунохода по его спуску.
 fn fire_laser(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    levels: Res<WeaponLevels>,
-    aim: Res<AimPoint>,
-    mut inventory: ResMut<Inventory>,
-    mut reload: ResMut<LaserReload>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
+    mut rovers: Query<
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut LaserReload),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
     mut shots: MessageWriter<FireLaser>,
 ) {
-    let cooldown = &mut reload.0;
-    *cooldown = (*cooldown - time.delta_secs()).max(0.0);
-    let (rover, health) = *rover;
-    let trigger = mouse.pressed(MouseButton::Left)
-        && *weapon == CurrentWeapon::Laser
-        && inventory.usable(CurrentWeapon::Laser)
-        && !health.is_dead();
-    if !trigger || *cooldown > 0.0 {
-        return;
+    for (rover, health, input, weapon, levels, mut inventory, mut reload) in &mut rovers {
+        let cooldown = &mut reload.0;
+        *cooldown = (*cooldown - time.delta_secs()).max(0.0);
+        let trigger = input.trigger()
+            && *weapon == CurrentWeapon::Laser
+            && inventory.usable(CurrentWeapon::Laser)
+            && !health.is_dead();
+        if !trigger || *cooldown > 0.0 {
+            continue;
+        }
+        *cooldown = RELOAD;
+        inventory.spend(CurrentWeapon::Laser);
+        let origin = rover.translation + Vec3::Y * BEAM_HEIGHT;
+        let level = upgrades::laser(levels.level(CurrentWeapon::Laser));
+        shots.write(FireLaser {
+            origin,
+            direction: input.aim - origin,
+            team: Team::Player,
+            damage: BEAM_DAMAGE,
+            length: level.length,
+            half_width: level.trench_half_width,
+            end_blast: level.end_blast,
+        });
     }
-    *cooldown = RELOAD;
-    inventory.spend(CurrentWeapon::Laser);
-    let origin = rover.translation + Vec3::Y * BEAM_HEIGHT;
-    let level = upgrades::laser(levels.level(CurrentWeapon::Laser));
-    shots.write(FireLaser {
-        origin,
-        direction: aim.position - origin,
-        team: Team::Player,
-        damage: BEAM_DAMAGE,
-        length: level.length,
-        half_width: level.trench_half_width,
-        end_blast: level.end_blast,
-    });
 }
 
 /// Импульс: урон всем чужим на отрезке, траншея в рельефе, гаснущий луч.

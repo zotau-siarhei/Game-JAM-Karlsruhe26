@@ -162,7 +162,7 @@ fn rumble_from_hits(
     mut damage: MessageReader<Damage>,
     mut died: MessageReader<Died>,
     mut explosions: MessageReader<Explosion>,
-    rover: Query<(Entity, &Transform, Option<&Impact>), With<Rover>>,
+    rover: Query<(Entity, &Transform, Option<&Impact>), (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut last_impact: Local<f32>,
 ) {
     let Some((me, transform, impact)) = rover.iter().next() else {
@@ -201,13 +201,17 @@ fn rumble_from_shots(
     state: Res<State<GameState>>,
     device: Res<InputDevice>,
     settings: Res<Settings>,
-    weapon: Res<CurrentWeapon>,
-    inventory: Res<Inventory>,
+    local: Query<(&CurrentWeapon, &Inventory, &crate::player::PlayerInput), With<crate::player::LocalPlayer>>,
     mut rumble: ResMut<Rumble>,
     mut bullets: MessageReader<FireBullet>,
     mut last_ammo: Local<Option<(CurrentWeapon, u16)>>,
 ) {
-    let own_bullets = bullets.read().filter(|b| b.team == Team::Player).count();
+    let Ok((weapon, inventory, input)) = local.single() else {
+        return;
+    };
+    // Пули игроков без стрелка: свои — когда свой пулемёт стреляет.
+    let own_fire = input.firing && *weapon == CurrentWeapon::MachineGun;
+    let own_bullets = bullets.read().filter(|b| b.team == Team::Player && own_fire).count();
     // Тяжёлое оружие стреляет без общего сообщения: выстрел виден по убыли его патронов.
     let ammo = inventory.ammo(*weapon).map(|ammo| (*weapon, ammo));
     let fired = matches!((*last_ammo, ammo), (Some((was, before)), Some((now, after))) if was == now && after < before);
@@ -271,7 +275,7 @@ fn light_from_health(
     settings: Res<Settings>,
     time: Res<Time<Real>>,
     mut damage: MessageReader<Damage>,
-    rover: Query<(Entity, &Health), With<Rover>>,
+    rover: Query<(Entity, &Health), (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut flash: Local<f32>,
     mut light: ResMut<PadLight>,
 ) {

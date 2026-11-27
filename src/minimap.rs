@@ -23,6 +23,8 @@ use crate::hud::RunUi;
 use crate::mortar::FireShell;
 use crate::pickups::{GoldenCrate, Pickup};
 use crate::repair::Medkit;
+use crate::coop::Downed;
+use crate::player::{LocalPlayer, Player, player_color};
 use crate::rover::Rover;
 use crate::run::{GameState, WorldRebuilt};
 use crate::settlements::Settlements;
@@ -89,6 +91,8 @@ enum Mark {
     Capsule,
     /// Вызванный авиаудар.
     Strike,
+    /// Луноход напарника: его цвет; подбитый — с красным кольцом.
+    Mate { player: Player, downed: bool },
 }
 
 impl Mark {
@@ -102,6 +106,7 @@ impl Mark {
             Mark::Upgrade => UPGRADE_COLOR,
             Mark::Medkit => MEDKIT_COLOR,
             Mark::Danger | Mark::Capsule | Mark::Strike => Color::NONE,
+            Mark::Mate { player, .. } => player_color(player),
         }
     }
 
@@ -112,6 +117,7 @@ impl Mark {
             Mark::Capsule => CAPSULE_COLOR,
             Mark::Strike => STRIKE_COLOR,
             Mark::Upgrade => UPGRADE_RING,
+            Mark::Mate { downed: true, .. } => DANGER_COLOR,
             _ => Color::NONE,
         }
     }
@@ -129,6 +135,7 @@ impl Mark {
             Mark::Danger => (12.0, 12.0, true),
             Mark::Capsule => (11.0, 11.0, true),
             Mark::Strike => (16.0, 16.0, true),
+            Mark::Mate { .. } => (11.0, 11.0, false),
         }
     }
 }
@@ -304,7 +311,8 @@ fn collect_dangers(
 #[allow(clippy::too_many_arguments)]
 fn update_markers(
     time: Res<Time>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<&Transform, (With<Rover>, With<LocalPlayer>)>,
+    mates: Query<(&Transform, &Player, Has<Downed>), (With<Rover>, Without<LocalPlayer>)>,
     enemies: Query<(&Transform, Has<Boss>, Has<Interceptor>), With<Enemy>>,
     service: Query<&Transform, With<crate::service::ServiceVehicle>>,
     capsules: Query<&Transform, With<Capsule>>,
@@ -323,6 +331,13 @@ fn update_markers(
     let blink = (time.elapsed_secs() * 5.0).fract() < 0.6;
     // Важные метки первыми: набор ограничен.
     let mut targets: Vec<(Vec2, Mark)> = Vec::new();
+    // Напарники — первыми: подбитый мигает.
+    targets.extend(
+        mates
+            .iter()
+            .filter(|(_, _, downed)| !*downed || blink)
+            .map(|(t, player, downed)| (flat(t), Mark::Mate { player: *player, downed })),
+    );
     targets.extend(enemies.iter().filter(|(_, b, _)| *b).map(|(t, ..)| (flat(t), Mark::Boss)));
     targets.extend(enemies.iter().filter(|(.., i)| *i).map(|(t, ..)| (flat(t), Mark::Interceptor)));
     if blink {
@@ -391,7 +406,7 @@ fn draw_terrain(
     settlements: Res<Settlements>,
     mut texture: ResMut<MinimapTexture>,
     mut images: ResMut<Assets<Image>>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<&Transform, (With<Rover>, With<LocalPlayer>)>,
     houses: Query<&House>,
     camera: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     state: Res<State<GameState>>,

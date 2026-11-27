@@ -283,7 +283,7 @@ fn announce_run_start(
 fn voice_rover_damage(
     time: Res<Time>,
     mut damages: MessageReader<Damage>,
-    rover: Query<(Entity, &Health), With<Rover>>,
+    rover: Query<(Entity, &Health), (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut memory: ResMut<AudioMemory>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
@@ -317,7 +317,7 @@ fn voice_rover_damage(
 /// Гибель лунохода: реплика и музыка конца забега.
 fn voice_rover_death(
     mut died: MessageReader<Died>,
-    rover: Query<(), With<Rover>>,
+    rover: Query<(), (With<Rover>, Without<crate::coop::Downed>)>,
     mut cues: MessageWriter<VoiceCue>,
     mut music: ResMut<MusicState>,
     mut sounds: MessageWriter<PlaySound>,
@@ -594,7 +594,7 @@ fn sound_shots(mut shots: MessageReader<FireBullet>, mut sounds: MessageWriter<P
 fn sound_shells(
     time: Res<Time>,
     shells: Query<(&Transform, &Shell), Added<Shell>>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<&Transform, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut memory: ResMut<AudioMemory>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
@@ -743,12 +743,14 @@ fn refill_cue(weapon: CurrentWeapon, roll: f32) -> &'static str {
 /// о нём; следующие — лязг перезарядки и реплика о пополнении.
 fn sound_pickups(
     mut picked: MessageReader<WeaponPicked>,
+    local: Query<(), With<crate::player::LocalPlayer>>,
     mut memory: ResMut<AudioMemory>,
     mut dice: ResMut<Dice>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
-    for pick in picked.read() {
+    // Звон и реплика — о своём подборе: напарник подбирает себе.
+    for pick in picked.read().filter(|pick| local.contains(pick.rover)) {
         sounds.write(PlaySound::new("pickup"));
         let seen = &mut memory.picked[pick.weapon as usize];
         if pick.new || !*seen {
@@ -765,10 +767,15 @@ fn sound_pickups(
 /// пополнен до предела — лязг перезарядки и реплика о боеприпасах.
 fn sound_upgrades(
     mut upgraded: MessageReader<WeaponUpgraded>,
+    local: Query<(), With<crate::player::LocalPlayer>>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
     for upgrade in upgraded.read() {
+        let (WeaponUpgraded::Level { rover, .. } | WeaponUpgraded::Refill { rover, .. }) = upgrade;
+        if !local.contains(*rover) {
+            continue;
+        }
         match upgrade {
             WeaponUpgraded::Level { .. } => {
                 sounds.write(PlaySound::new("upgrade"));
@@ -886,7 +893,7 @@ fn sound_buildings(
 /// Машина появляется дальше слышимости, поэтому сирена звучит не дальше [`SIREN_DISTANCE`] м.
 fn voice_service(
     mut arrived: MessageReader<crate::service::ServiceArrived>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<&Transform, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
@@ -932,10 +939,11 @@ fn sound_interceptor_hits(
 /// Боезапас кончился на последнем выстреле — холостой щелчок, и штаб замечает, что стрелять нечем.
 fn voice_weapon_denied(
     mut denied: MessageReader<AmmoRanOut>,
+    local: Query<(), With<crate::player::LocalPlayer>>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
-    if denied.read().count() > 0 {
+    if denied.read().any(|d| local.contains(d.rover)) {
         sounds.write(PlaySound::new("dry_fire"));
         cues.write(VoiceCue::new("ammo_empty"));
     }
@@ -964,10 +972,11 @@ fn sound_comics(mut shown: MessageReader<ComicShown>, mut sounds: MessageWriter<
 /// Игрок выбрал оружие, из которого нечем стрелять: звук ошибки и обиженный писк лунохода.
 fn sound_denied(
     mut denied: MessageReader<WeaponDenied>,
+    local: Query<(), With<crate::player::LocalPlayer>>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
-    if denied.read().count() > 0 {
+    if denied.read().any(|d| local.contains(d.rover)) {
         sounds.write(PlaySound::new("meme_error"));
         cues.write(VoiceCue::new("beep_sad"));
     }
@@ -1044,7 +1053,7 @@ fn voice_idle(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    rover: Query<&RoverMotion, With<Rover>>,
+    rover: Query<&RoverMotion, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut memory: ResMut<AudioMemory>,
     mut cues: MessageWriter<VoiceCue>,
 ) {
@@ -1108,7 +1117,7 @@ fn voice_repair(
 fn sound_trains(
     mut incoming: MessageReader<crate::trains::TrainIncoming>,
     mut derailed: MessageReader<crate::trains::TrainDerailed>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<&Transform, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut sounds: MessageWriter<PlaySound>,
     mut cues: MessageWriter<VoiceCue>,
 ) {

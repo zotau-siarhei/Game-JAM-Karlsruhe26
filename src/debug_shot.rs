@@ -42,6 +42,8 @@
 //!   и гибнет: куски корпуса и ноги.
 //! - `SPACE_GUARD_SCENE=gameover` — на 2-й секунде забега луноход гибнет: экран конца забега, ввод
 //!   имени рекорда (с `--touch` или на телефоне — экранная клавиатура).
+//! - `SPACE_GUARD_SCENE=downed` (с `--players=2`, без `--immortal`) — на 2-й секунде свой луноход
+//!   подбит, бот едет его поднимать; с `SPACE_GUARD_DOWN=bot` подбит бот в 70 м за краем экрана.
 //! - `SPACE_GUARD_MENU=difficulty|settings|records|records-hard|authors|online` — меню сразу открывает
 //!   этот подэкран (`menu`): снять его без рук.
 //! - `SPACE_GUARD_KEYS=down,down,enter,left` — через секунду после входа в меню клавиши нажимаются
@@ -101,7 +103,7 @@ impl Plugin for DebugShotPlugin {
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
-        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, stage_gameover, keep_shocked, drive, take_shot).before(GameSet::Screens));
+        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, take_shot).before(GameSet::Screens));
     }
 }
 
@@ -279,13 +281,18 @@ fn stage_weapons(
     time: Res<Time<Real>>,
     debug: Res<DebugShot>,
     state: Res<State<GameState>>,
-    mut inventory: ResMut<crate::arsenal::Inventory>,
-    mut levels: ResMut<crate::upgrades::WeaponLevels>,
-    mut weapon: ResMut<crate::weapons::CurrentWeapon>,
-    mut aim: ResMut<crate::aim::AimPoint>,
+    mut local: Query<
+        (
+            &Transform,
+            &mut crate::arsenal::Inventory,
+            &mut crate::upgrades::WeaponLevels,
+            &mut crate::weapons::CurrentWeapon,
+            &mut crate::aim::AimPoint,
+        ),
+        With<crate::player::LocalPlayer>,
+    >,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     terrain: Res<Terrain>,
-    rover: Query<&Transform, With<Rover>>,
     mut since: Local<Option<f32>>,
     mut last_shot: Local<f32>,
 ) {
@@ -307,15 +314,16 @@ fn stage_weapons(
         _ => W::MachineGun,
     };
     let level = std::env::var("SPACE_GUARD_LEVEL").ok().and_then(|l| l.parse().ok()).unwrap_or(3);
+    let Ok((rover, mut inventory, mut levels, mut weapon, mut aim)) = local.single_mut() else {
+        return;
+    };
     if levels.level(chosen) != level {
         levels.set(chosen, level);
         inventory.add(chosen, 50);
     }
     *weapon = chosen;
-    if let Some(rover) = rover.iter().next() {
-        let p = rover.translation + rover.forward().with_y(0.0).normalize_or(Vec3::NEG_Z) * 18.0;
-        aim.position = Vec3::new(p.x, terrain.height_at(p.x, p.z), p.z);
-    }
+    let p = rover.translation + rover.forward().with_y(0.0).normalize_or(Vec3::NEG_Z) * 18.0;
+    aim.position = Vec3::new(p.x, terrain.height_at(p.x, p.z), p.z);
     // Пулемёт и лазер держат спуск, остальное — нажатие раз в 0,7 с.
     if matches!(chosen, W::MachineGun | W::Laser) {
         mouse.press(MouseButton::Left);
@@ -332,12 +340,17 @@ fn stage_airstrike(
     time: Res<Time<Real>>,
     debug: Res<DebugShot>,
     state: Res<State<GameState>>,
-    mut inventory: ResMut<crate::arsenal::Inventory>,
-    mut weapon: ResMut<crate::weapons::CurrentWeapon>,
+    mut local: Query<
+        (&mut crate::arsenal::Inventory, &mut crate::weapons::CurrentWeapon),
+        With<crate::player::LocalPlayer>,
+    >,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
     mut since: Local<Option<f32>>,
     mut step: Local<u8>,
 ) {
+    let Ok((mut inventory, mut weapon)) = local.single_mut() else {
+        return;
+    };
     if debug.scene.as_deref() != Some("airstrike") || *state.get() != GameState::Playing {
         return;
     }
@@ -361,7 +374,7 @@ fn stage_gameover(
     time: Res<Time<Real>>,
     debug: Res<DebugShot>,
     state: Res<State<GameState>>,
-    rover: Query<Entity, With<Rover>>,
+    rover: Query<Entity, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut damage: MessageWriter<crate::combat::Damage>,
     mut since: Local<Option<f32>>,
     mut done: Local<bool>,
@@ -378,6 +391,45 @@ fn stage_gameover(
         info!("Сцена gameover: луноход гибнет");
         damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
     }
+}
+
+/// Сцена `downed` (с `--players=2`, без `--immortal`): на 2-й секунде забега свой луноход подбит,
+/// бот едет его поднимать. С `SPACE_GUARD_DOWN=bot` подбит бот, отъехавший на 70 м восточнее: у края
+/// экрана видна стрелка к нему, его полоса мигает.
+fn stage_downed(
+    time: Res<Time<Real>>,
+    debug: Res<DebugShot>,
+    state: Res<State<GameState>>,
+    terrain: Res<Terrain>,
+    local: Query<(Entity, &Transform), (With<Rover>, With<crate::player::LocalPlayer>)>,
+    mut bots: Query<(Entity, &mut Transform), (With<crate::coop::Bot>, Without<crate::player::LocalPlayer>)>,
+    mut damage: MessageWriter<crate::combat::Damage>,
+    mut since: Local<Option<f32>>,
+    mut done: Local<bool>,
+) {
+    if *done || debug.scene.as_deref() != Some("downed") || *state.get() != GameState::Playing {
+        return;
+    }
+    let now = time.elapsed_secs();
+    if now - *since.get_or_insert(now) < 2.0 {
+        return;
+    }
+    let Ok((me, at)) = local.single() else {
+        return;
+    };
+    *done = true;
+    let target = if std::env::var("SPACE_GUARD_DOWN").is_ok_and(|v| v == "bot") {
+        let Some((bot, mut transform)) = bots.iter_mut().next() else {
+            return;
+        };
+        let p = at.translation + Vec3::new(70.0, 0.0, 0.0);
+        transform.translation = Vec3::new(p.x, terrain.height_at(p.x, p.z) + 1.0, p.z);
+        bot
+    } else {
+        me
+    };
+    info!("Сцена downed: луноход {target:?} подбит");
+    damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
 }
 
 /// Сцена `collapse`: луноход встаёт у ближайшего дома, потом дом рушится.

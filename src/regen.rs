@@ -32,14 +32,16 @@ impl Default for RegenSettings {
     }
 }
 
-/// Состояние восстановления в забеге.
+/// Состояние восстановления своего лунохода: полоса здоровья пульсирует.
 #[derive(Resource, Debug, Default)]
 pub struct Regen {
-    /// Секунд с последнего урона лунохода.
-    since_hit: f32,
-    /// Восстановление идёт сейчас: полоса здоровья пульсирует.
+    /// Восстановление своего лунохода идёт сейчас.
     pub active: bool,
 }
+
+/// Секунд с последнего урона лунохода: у каждого лунохода свой отсчёт.
+#[derive(Component, Debug, Default)]
+pub struct RegenClock(f32);
 
 /// Плагин самовосстановления.
 pub struct RegenPlugin;
@@ -65,9 +67,18 @@ fn reset_regen(
     difficulty: Option<Res<RunDifficulty>>,
     mut regen: ResMut<Regen>,
     mut settings: ResMut<RegenSettings>,
+    mut commands: Commands,
+    added: Query<Entity, Added<Rover>>,
+    mut clocks: Query<&mut RegenClock>,
 ) {
+    for rover in &added {
+        commands.entity(rover).insert(RegenClock::default());
+    }
     if rebuilt.read().last().is_some() {
         *regen = Regen::default();
+        for mut clock in &mut clocks {
+            clock.0 = 0.0;
+        }
         *settings = difficulty.map_or_else(RegenSettings::default, |d| d.0.regen());
     }
 }
@@ -86,26 +97,25 @@ fn regenerate(
     settings: Res<RegenSettings>,
     mut regen: ResMut<Regen>,
     mut damages: MessageReader<Damage>,
-    rover: Query<(Entity, &Health), With<Rover>>,
+    mut rovers: Query<(Entity, &Health, &mut RegenClock, Has<crate::player::LocalPlayer>), With<Rover>>,
     mut heals: MessageWriter<Heal>,
 ) {
-    let Ok((rover, health)) = rover.single() else {
-        damages.clear();
-        regen.active = false;
-        return;
-    };
-    let hit = damages
-        .read()
-        .any(|damage| damage.target == rover && damage.amount > 0.0);
+    let hits: Vec<Entity> = damages.read().filter(|damage| damage.amount > 0.0).map(|damage| damage.target).collect();
     let dt = time.delta_secs();
-    regen.since_hit = if hit { 0.0 } else { regen.since_hit + dt };
-    let amount = regen_amount(&settings, regen.since_hit, health, dt);
-    regen.active = amount > 0.0;
-    if regen.active {
-        heals.write(Heal {
-            target: rover,
-            amount,
-        });
+    let mut local_active = false;
+    for (rover, health, mut clock, local) in &mut rovers {
+        clock.0 = if hits.contains(&rover) { 0.0 } else { clock.0 + dt };
+        let amount = regen_amount(&settings, clock.0, health, dt);
+        if amount > 0.0 {
+            local_active |= local;
+            heals.write(Heal {
+                target: rover,
+                amount,
+            });
+        }
+    }
+    if regen.active != local_active {
+        regen.active = local_active;
     }
 }
 

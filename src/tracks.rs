@@ -877,7 +877,7 @@ fn emit_dust(
     quality: Res<Quality>,
     pools: Res<LavaPools>,
     puddles: Res<Puddles>,
-    rover: Query<&GlobalTransform, With<Rover>>,
+    rover: Query<&GlobalTransform, (With<Rover>, With<crate::player::LocalPlayer>)>,
     vehicles: Query<(&GroundVehicle, &GlobalTransform)>,
     mut dust: Query<(&ChildOf, &mut EffectSpawner), With<WheelDust>>,
 ) {

@@ -100,6 +100,27 @@ pub mod balance {
         (4.0 + 3.0 * threat).floor() as u32
     }
 
+    /// Множитель бюджета волны (а с ним и числа врагов) и предела живых врагов по числу игроков
+    /// забега: от одного до четырёх. Один игрок — 1, одиночный баланс не меняется.
+    pub const PLAYER_SCALE: [f32; 4] = [1.0, 1.6, 2.2, 2.8];
+
+    /// Множитель здоровья врагов по числу игроков забега.
+    pub const PLAYER_HEALTH: [f32; 4] = [1.0, 1.1, 1.2, 1.3];
+
+    /// Множитель из таблицы `table` для `players` игроков (1–4).
+    pub fn per_players(table: [f32; 4], players: u8) -> f32 {
+        table[(players.clamp(1, 4) - 1) as usize]
+    }
+
+    /// Бюджет волны при угрозе `threat` и `players` игроках.
+    pub fn team_budget(threat: f32, players: u8) -> u32 {
+        let budget = wave_budget(threat);
+        if players <= 1 {
+            return budget;
+        }
+        (budget as f32 * per_players(PLAYER_SCALE, players)).round() as u32
+    }
+
     /// Насколько быстрее растёт вес дорогого типа за единицу угрозы сверх [`TANK_THREAT`]
     /// и за каждое очко его стоимости сверх одного.
     pub const WEIGHT_GROWTH: f32 = 0.25;
@@ -303,9 +324,15 @@ fn available_kinds(threat: f32) -> Vec<(EnemyKind, u32)> {
 
 /// Состав волны: случайные покупки из доступных типов с весами [`balance::kind_weight`],
 /// пока хватает бюджета. `roll` выдаёт случайное число от 0 до 1.
-fn buy_wave(threat: f32, mut roll: impl FnMut() -> f32) -> Vec<EnemyKind> {
+#[cfg(test)]
+fn buy_wave(threat: f32, roll: impl FnMut() -> f32) -> Vec<EnemyKind> {
+    buy_team_wave(threat, 1, roll)
+}
+
+/// Состав волны для `players` игроков: бюджет растёт по [`balance::PLAYER_SCALE`].
+fn buy_team_wave(threat: f32, players: u8, mut roll: impl FnMut() -> f32) -> Vec<EnemyKind> {
     let kinds = available_kinds(threat);
-    let mut budget = balance::wave_budget(threat);
+    let mut budget = balance::team_budget(threat, players);
     let mut wave = Vec::new();
     loop {
         let affordable: Vec<_> = kinds.iter().filter(|(_, cost)| *cost <= budget).collect();
@@ -444,6 +471,7 @@ fn direct_waves(
     mut director: ResMut<Director>,
     mut dice: ResMut<GameRng>,
     rover: Query<&Health, With<Rover>>,
+    players: Res<crate::player::PlayerCount>,
     // Капсула в полёте — враг, который вот-вот появится: тоже в пределе одновременных.
     // Перехватчики не входят в предел: у них свой — размер звена.
     enemies: Query<(), (Or<(With<Enemy>, With<Capsule>)>, Without<Interceptor>)>,
@@ -451,7 +479,7 @@ fn direct_waves(
     mut spawn: MessageWriter<SpawnEnemy>,
     mut capsules: MessageWriter<DropCapsule>,
     mut bosses: MessageWriter<SpawnBoss>,
-    rover_place: Query<&Transform, With<Rover>>,
+    rover_place: crate::coop::TargetRovers,
     houses: Query<(Entity, &House, &Transform), Without<Rover>>,
     settlements: Res<Settlements>,
 ) {
@@ -466,7 +494,7 @@ fn direct_waves(
             if *remaining > 0.0 {
                 return;
             }
-            let wave = buy_wave(threat.value(), || dice.range(0.0, 1.0));
+            let wave = buy_team_wave(threat.value(), players.0, || dice.range(0.0, 1.0));
             // Волна приходит с одной-трёх сторон.
             let directions: Vec<f32> = (0..1 + dice.below(3)).map(|_| dice.range(0.0, TAU)).collect();
             let queue = wave
@@ -483,11 +511,12 @@ fn direct_waves(
         }
         Phase::Spawning { queue, timer } => {
             *timer -= dt;
-            if *timer <= 0.0 && enemies.iter().count() < balance::MAX_ALIVE {
+            let max_alive = (balance::MAX_ALIVE as f32 * balance::per_players(balance::PLAYER_SCALE, players.0)) as usize;
+            if *timer <= 0.0 && enemies.iter().count() < max_alive {
                 if let Some((angle, kind)) = queue.pop() {
-                    let house = rover_place.iter().next().and_then(|rover| {
+                    let house = crate::coop::anchor_for(angle, &rover_place).and_then(|rover| {
                         (dice.range(0.0, 1.0) < balance::HOUSE_SHARE)
-                            .then(|| house_in_sector(rover.translation, angle, &houses, &settlements))
+                            .then(|| house_in_sector(rover, angle, &houses, &settlements))
                             .flatten()
                     });
                     if let Some(house) = house {
@@ -598,6 +627,28 @@ fn fade_banners(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn вчетвером_врагов_больше_а_в_одиночку_волна_прежняя() {
+        let even = |seed: u32| {
+            let mut n = seed;
+            move || {
+                n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (n >> 16) as f32 / 65_536.0
+            }
+        };
+        // Один игрок: тот же состав, что прежде.
+        for threat in [0.0, 1.0, 2.5, 4.0] {
+            assert_eq!(buy_team_wave(threat, 1, even(7)), buy_wave(threat, even(7)));
+            assert_eq!(balance::team_budget(threat, 1), balance::wave_budget(threat));
+        }
+        // Вторая волна (угроза около 1): вчетвером врагов заметно больше.
+        let solo = buy_team_wave(1.0, 1, even(3)).len();
+        let four = buy_team_wave(1.0, 4, even(3)).len();
+        assert!(four as f32 >= solo as f32 * 2.0, "{solo} → {four}");
+        assert_eq!(balance::per_players(balance::PLAYER_HEALTH, 1), 1.0);
+        assert!(balance::per_players(balance::PLAYER_HEALTH, 4) > 1.0);
+    }
 
     #[test]
     fn угроза_двух_минут_на_лёгкой_полтора() {

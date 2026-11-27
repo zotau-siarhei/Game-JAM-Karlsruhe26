@@ -1,15 +1,15 @@
 //! Оружие лунохода: выбор оружия, башня, которая смотрит на точку прицела, и пулемёт.
 //!
-//! Выбранное оружие лежит в ресурсе [`CurrentWeapon`]. Каждое оружие само проверяет,
-//! выбрано ли оно, прежде чем стрелять по левой кнопке мыши.
+//! Выбранное оружие лежит в компоненте лунохода [`CurrentWeapon`]. Каждое оружие само проверяет,
+//! выбрано ли оно у этого лунохода, прежде чем стрелять по спуску его [`PlayerInput`].
 
 use bevy::prelude::*;
 
-use crate::aim::AimPoint;
 use crate::bullet::FireBullet;
 use crate::combat::{Health, Team};
 use crate::frame::GameSet;
 use crate::models::Models;
+use crate::player::{InputWrite, PlayerInput};
 use crate::rng::GameRng;
 use crate::rover::{self, Rover};
 use crate::upgrades::{self, WeaponLevels};
@@ -58,8 +58,7 @@ pub struct WeaponsPlugin;
 
 impl Plugin for WeaponsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CurrentWeapon>()
-            .add_systems(
+        app.add_systems(
                 Update,
                 (
                     attach_turret.in_set(GameSet::Reset),
@@ -67,6 +66,7 @@ impl Plugin for WeaponsPlugin {
                     show_barrels.after(show_weapon).in_set(GameSet::Presentation),
                     (aim_turret, fire_machine_gun)
                         .chain()
+                        .after(InputWrite)
                         .after(rover::drive_rover)
                         .in_set(GameSet::Input),
                 ),
@@ -74,8 +74,8 @@ impl Plugin for WeaponsPlugin {
     }
 }
 
-/// Оружие, которым сейчас стреляет левая кнопка мыши.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Оружие, которым сейчас стреляет спуск лунохода: компонент лунохода.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CurrentWeapon {
     #[default]
     MachineGun,
@@ -122,8 +122,10 @@ impl CurrentWeapon {
 }
 
 /// Башня лунохода: вращается к точке прицела независимо от корпуса.
-#[derive(Component, Default)]
+#[derive(Component)]
 pub(crate) struct Turret {
+    /// Луноход башни.
+    rover: Entity,
     /// Поворот башни относительно корпуса вокруг его оси «вверх», рад. Ноль — вперёд.
     yaw: f32,
 }
@@ -131,6 +133,7 @@ pub(crate) struct Turret {
 /// Место насадки оружия на башне. Пока модель грузится или без неё насадка — простой ствол.
 #[derive(Component)]
 struct WeaponMount {
+    rover: Entity,
     barrel: Handle<Mesh>,
     material: Handle<StandardMaterial>,
 }
@@ -142,9 +145,9 @@ struct MachineGun {
     next_barrel: u8,
 }
 
-/// Ствол пулемёта на башне: `0` — основной, `1` — второй, виден со второго уровня.
+/// Ствол пулемёта на башне: `0` — основной, `1` — второй, виден со второго уровня; и его луноход.
 #[derive(Component)]
-struct Barrel(u8);
+struct Barrel(u8, Entity);
 
 /// Сдвиг стволов спаренного пулемёта вбок от оси башни, м в мерах модели.
 const BARREL_SPACING: f32 = 0.1;
@@ -181,7 +184,7 @@ fn attach_turret(
         commands.entity(rover).insert(MachineGun::default()).with_children(|parent| {
             parent
                 .spawn((
-                    Turret::default(),
+                    Turret { rover, yaw: 0.0 },
                     Mesh3d(base),
                     MeshMaterial3d(material.clone()),
                     Transform::from_translation(TURRET_BASE),
@@ -189,6 +192,7 @@ fn attach_turret(
                 .with_children(|turret| {
                     turret.spawn((
                         WeaponMount {
+                            rover,
                             barrel: barrel.clone(),
                             material: barrel_material.clone(),
                         },
@@ -197,7 +201,7 @@ fn attach_turret(
                     ));
                     // Второй ствол спаренного пулемёта: виден со второго уровня (`show_barrels`).
                     turret.spawn((
-                        Barrel(1),
+                        Barrel(1, rover),
                         Mesh3d(barrel.clone()),
                         MeshMaterial3d(barrel_material.clone()),
                         Transform::from_xyz(0.0, MUZZLE_HEIGHT - TURRET_HEIGHT, -MUZZLE_FORWARD * 0.5)
@@ -212,11 +216,14 @@ fn attach_turret(
 /// Ставит на башню насадку выбранного оружия: модель из списка, пока её нет — ствол.
 fn show_weapon(
     mut commands: Commands,
-    current: Res<CurrentWeapon>,
+    rovers: Query<Ref<CurrentWeapon>>,
     mut models: Models,
     mounts: Query<(Entity, Ref<WeaponMount>)>,
 ) {
     for (entity, mount) in &mounts {
+        let Ok(current) = rovers.get(mount.rover) else {
+            continue;
+        };
         if !current.is_changed() && !mount.is_added() {
             continue;
         }
@@ -230,7 +237,7 @@ fn show_weapon(
             models.spawn_visual(parent, id, at, |spare| {
                 // Цилиндр стоит вдоль Y: кладём его стволом вперёд, на -Z.
                 spare.spawn((
-                    Barrel(0),
+                    Barrel(0, mount.rover),
                     Mesh3d(mount.barrel.clone()),
                     MeshMaterial3d(mount.material.clone()),
                     Transform::from_xyz(0.0, MUZZLE_HEIGHT - TURRET_HEIGHT, -MUZZLE_FORWARD * 0.5)
@@ -248,17 +255,16 @@ fn show_weapon(
 /// догоняет прицел по кратчайшей дуге.
 fn aim_turret(
     time: Res<Time>,
-    aim: Res<AimPoint>,
-    rover: Query<&Transform, (With<Rover>, Without<Turret>)>,
+    rovers: Query<(&Transform, &PlayerInput), (With<Rover>, Without<Turret>)>,
     mut turrets: Query<(&mut Turret, &mut Transform)>,
 ) {
-    let Some(rover) = rover.iter().next() else {
-        return;
-    };
-    let Some(target) = turret_yaw_towards(rover, aim.position) else {
-        return;
-    };
     for (mut turret, mut transform) in &mut turrets {
+        let Ok((rover, input)) = rovers.get(turret.rover) else {
+            continue;
+        };
+        let Some(target) = turret_yaw_towards(rover, input.aim) else {
+            continue;
+        };
         turret.yaw = vehicle::steer(turret.yaw, target, TURRET_TURN_SPEED * time.delta_secs());
         transform.rotation = Quat::from_rotation_y(turret.yaw);
     }
@@ -306,13 +312,15 @@ fn barrel_offset(barrels: u8, index: u8) -> f32 {
 /// Основной ствол — запасной облик насадки пулемёта (`show_weapon`), он есть, пока модели нет;
 /// второй ствол стоит на башне всегда и виден только у выбранного пулемёта.
 fn show_barrels(
-    levels: Res<WeaponLevels>,
-    current: Res<CurrentWeapon>,
+    rovers: Query<(&WeaponLevels, &CurrentWeapon)>,
     mut barrels: Query<(&Barrel, &mut Transform, &mut Visibility)>,
 ) {
-    let count = upgrades::machine_gun(levels.level(CurrentWeapon::MachineGun)).barrels;
-    let machine_gun = *current == CurrentWeapon::MachineGun;
     for (barrel, mut transform, mut visibility) in &mut barrels {
+        let Ok((levels, current)) = rovers.get(barrel.1) else {
+            continue;
+        };
+        let count = upgrades::machine_gun(levels.level(CurrentWeapon::MachineGun)).barrels;
+        let machine_gun = *current == CurrentWeapon::MachineGun;
         transform.translation.x = barrel_offset(count, barrel.0);
         let shown = barrel.0 == 0 || (machine_gun && barrel.0 < count);
         let wanted = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -322,42 +330,38 @@ fn show_barrels(
     }
 }
 
-/// Пулемётная очередь, пока зажата левая кнопка мыши и выбран пулемёт. Число стволов, темп, урон
-/// и тяжесть пуль — по уровню (`upgrades::machine_gun`); выстрелы чередуют стволы.
-#[allow(clippy::too_many_arguments)]
+/// Пулемётная очередь каждого лунохода, пока зажат его спуск и выбран пулемёт. Число стволов,
+/// темп, урон и тяжесть пуль — по уровню (`upgrades::machine_gun`); выстрелы чередуют стволы.
+/// Подбитый луноход не стреляет.
 fn fire_machine_gun(
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    levels: Res<WeaponLevels>,
-    aim: Res<AimPoint>,
     mut dice: ResMut<GameRng>,
-    mut rover: Query<(&Transform, &Health, &mut MachineGun), With<Rover>>,
+    mut rovers: Query<
+        (&Transform, &Health, &mut MachineGun, &PlayerInput, &CurrentWeapon, &WeaponLevels),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
     mut bullets: MessageWriter<FireBullet>,
 ) {
-    let Some((transform, health, mut gun)) = rover.iter_mut().next() else {
-        return;
-    };
-    let trigger = mouse.pressed(MouseButton::Left)
-        && *weapon == CurrentWeapon::MachineGun
-        && !health.is_dead();
-    let level = upgrades::machine_gun(levels.level(CurrentWeapon::MachineGun));
-    for _ in 0..gun.shots(time.delta_secs(), trigger, level.rate) {
-        // Пуля вылетает из ствола: ось башни позади центра лунохода.
-        let pivot = transform.translation + transform.rotation * TURRET_OFFSET;
-        let (origin, direction) = machine_gun_shot(pivot, aim.position);
-        let barrel = gun.next_barrel % level.barrels.max(1);
-        gun.next_barrel = gun.next_barrel.wrapping_add(1);
-        let side = Vec3::Y.cross(direction.with_y(0.0)).normalize_or_zero();
-        let origin = origin - side * barrel_offset(level.barrels, barrel) * crate::rover::ROVER_SCALE;
-        let spread = Quat::from_rotation_y(dice.range(-MG_SPREAD, MG_SPREAD));
-        bullets.write(FireBullet {
-            origin,
-            direction: spread * direction,
-            team: Team::Player,
-            damage: level.damage,
-            heavy: level.heavy,
-        });
+    for (transform, health, mut gun, input, weapon, levels) in &mut rovers {
+        let trigger = input.trigger() && *weapon == CurrentWeapon::MachineGun && !health.is_dead();
+        let level = upgrades::machine_gun(levels.level(CurrentWeapon::MachineGun));
+        for _ in 0..gun.shots(time.delta_secs(), trigger, level.rate) {
+            // Пуля вылетает из ствола: ось башни позади центра лунохода.
+            let pivot = transform.translation + transform.rotation * TURRET_OFFSET;
+            let (origin, direction) = machine_gun_shot(pivot, input.aim);
+            let barrel = gun.next_barrel % level.barrels.max(1);
+            gun.next_barrel = gun.next_barrel.wrapping_add(1);
+            let side = Vec3::Y.cross(direction.with_y(0.0)).normalize_or_zero();
+            let origin = origin - side * barrel_offset(level.barrels, barrel) * crate::rover::ROVER_SCALE;
+            let spread = Quat::from_rotation_y(dice.range(-MG_SPREAD, MG_SPREAD));
+            bullets.write(FireBullet {
+                origin,
+                direction: spread * direction,
+                team: Team::Player,
+                damage: level.damage,
+                heavy: level.heavy,
+            });
+        }
     }
 }
 

@@ -91,7 +91,7 @@ fn pick_captions(
     mut bullets: MessageReader<FireBullet>,
     mut lasers: MessageReader<FireLaser>,
     mut denied: MessageReader<WeaponDenied>,
-    rover: Query<&Transform, With<Rover>>,
+    rover: Query<(Entity, &Transform), With<Rover>>,
     mut shown: MessageWriter<ComicShown>,
 ) {
     if started.read().count() > 0 {
@@ -125,10 +125,9 @@ fn pick_captions(
             }
         }
     }
-    let rover = rover.iter().next().map(|t| t.translation);
-    for _ in denied.read() {
-        if let Some(p) = rover {
-            wanted.push((4, p + Vec3::Y * 2.0));
+    for denied in denied.read() {
+        if let Ok((_, p)) = rover.get(denied.rover) {
+            wanted.push((4, p.translation + Vec3::Y * 2.0));
         }
     }
     for (index, world) in wanted {
@@ -171,8 +170,8 @@ fn spawn_caption(commands: &mut Commands, text: &str, color: Color, world: Vec3,
 fn upgrade_captions(mut commands: Commands, mut upgraded: MessageReader<WeaponUpgraded>) {
     for u in upgraded.read() {
         let (text, position) = match *u {
-            WeaponUpgraded::Level { weapon, level, position } => (upgrades::title(weapon, level), position),
-            WeaponUpgraded::Refill { position } => ("ПОЛНЫЙ БОЕЗАПАС!", position),
+            WeaponUpgraded::Level { weapon, level, position, .. } => (upgrades::title(weapon, level), position),
+            WeaponUpgraded::Refill { position, .. } => ("ПОЛНЫЙ БОЕЗАПАС!", position),
         };
         spawn_caption(&mut commands, text, UPGRADE_COLOR, position + Vec3::Y * 3.0, 0.0, UPGRADE_LIFETIME, 52.0);
     }

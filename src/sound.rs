@@ -193,8 +193,8 @@ impl PlaySound {
 #[derive(Component)]
 pub struct SoundListener;
 
-/// Делает слушателем луноход, как только он появился.
-fn attach_listener(mut commands: Commands, rovers: Query<Entity, Added<Rover>>) {
+/// Делает слушателем свой луноход, как только он появился: громкость — по расстоянию до него.
+fn attach_listener(mut commands: Commands, rovers: Query<Entity, (Added<Rover>, With<crate::player::LocalPlayer>)>) {
     for rover in &rovers {
         commands.entity(rover).insert(SoundListener);
     }
@@ -349,7 +349,7 @@ fn drive_engine(
     settings: Res<Settings>,
     state: Res<State<GameState>>,
     time: Res<Time<Virtual>>,
-    rover: Query<(&RoverMotion, &Health), With<Rover>>,
+    rover: Query<(&RoverMotion, &Health), (With<Rover>, With<crate::player::LocalPlayer>)>,
     started: Query<(), With<EngineSound>>,
     mut engine: Query<&mut AudioSink, With<EngineSound>>,
 ) {

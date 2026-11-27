@@ -7,6 +7,7 @@ use bevy_trauma_shake::{Shake, ShakeSettings, TraumaPlugin};
 use crate::camera::GameCamera;
 use crate::explosion::Explosion;
 use crate::frame::GameSet;
+use crate::player::{LocalPlayer, PlayerCount};
 use crate::rover::Rover;
 use crate::run::{GameState, WorldRebuilt};
 
@@ -91,7 +92,7 @@ pub fn trauma(power: f32, distance: f32) -> f32 {
 
 fn shake_on_explosion(
     mut explosions: MessageReader<Explosion>,
-    rover: Single<&Transform, With<Rover>>,
+    rover: Single<&Transform, (With<Rover>, With<LocalPlayer>)>,
     mut shake: Single<&mut Shake>,
 ) {
     for e in explosions.read() {
@@ -102,12 +103,18 @@ fn shake_on_explosion(
     }
 }
 
-/// Замедляет время на мощном взрыве рядом с луноходом.
+/// Замедляет время на мощном взрыве рядом со своим луноходом. В команде время не замедляется:
+/// другие игроки продолжают бой в обычном темпе.
 fn start_slowmo(
     mut explosions: MessageReader<Explosion>,
     mut slowmo: ResMut<SlowMotion>,
-    rover: Single<&Transform, With<Rover>>,
+    count: Res<PlayerCount>,
+    rover: Single<&Transform, (With<Rover>, With<LocalPlayer>)>,
 ) {
+    if count.team() {
+        explosions.clear();
+        return;
+    }
     if explosions.read().any(|e| slows_time(e.power, e.position.distance(rover.translation))) {
         slowmo.try_start();
     }
@@ -134,7 +141,7 @@ fn run_slowmo(
     mut time: ResMut<Time<Virtual>>,
     mut slowmo: ResMut<SlowMotion>,
     state: Res<State<GameState>>,
-    targeting: Res<crate::airstrike::Targeting>,
+    targeting: Single<&crate::airstrike::Targeting, With<LocalPlayer>>,
 ) {
     // В наведении авиаудара скоростью времени владеет он.
     if *state.get() == GameState::Paused || targeting.active() {
