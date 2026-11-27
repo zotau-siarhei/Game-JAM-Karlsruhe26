@@ -160,7 +160,14 @@ fn paint_rovers(
     >,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut paints: Local<Paints>,
+    added: Query<(), Added<Mesh3d>>,
+    mut flash_ended: RemovedComponents<crate::combat::FlashedMesh>,
 ) {
+    // Обход потомков — только в кадр, когда появились меши (загрузилась модель, сменилось
+    // оружие) или кончилась вспышка попадания, пережидавшая покраску.
+    if added.is_empty() && flash_ended.read().count() == 0 {
+        return;
+    }
     for (rover, player) in &rovers {
         for entity in children.iter_descendants(rover) {
             let Ok(mut material) = meshes.get_mut(entity) else {
