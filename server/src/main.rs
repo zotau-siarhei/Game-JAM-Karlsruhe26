@@ -7,6 +7,9 @@
 //! `SPACE_GUARD_GOOGLE_CLIENT_SECRET` или файл `google-auth.txt` в корне репозитория.
 
 mod google_id;
+#[path = "../../src/net/protocol.rs"]
+mod protocol;
+mod rooms;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
