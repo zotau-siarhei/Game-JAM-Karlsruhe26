@@ -26,6 +26,11 @@ meshopt = "0.7"
 # Вход через Google в мультиплеере (`src/google_auth.rs`): HTTPS на rustls с ring и корнями webpki —
 # одинаково на всех нативных платформах. В браузере сети нет.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Сетевая игра (`src/rooms.rs`, `src/net/`): узел iroh (QUIC), рантайм tokio в своём потоке, пакеты
+# postcard. Сторонние службы n0 выключены; в браузере сети нет.
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 # Браузерная сборка (`scripts/build-web.sh`): частицы bevy_hanabi считаются вычислительными
 # шейдерами, поэтому нужен WebGPU, а не WebGL2. На нативную сборку секция не влияет.

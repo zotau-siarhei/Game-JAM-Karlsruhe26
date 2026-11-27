@@ -39,6 +39,9 @@ mod fire;
 mod frame;
 mod gamepad;
 mod google_auth;
+#[cfg(not(target_arch = "wasm32"))]
+mod net;
+mod rooms;
 mod haptics;
 mod hq;
 mod grass;
@@ -289,7 +292,7 @@ fn game_plugins(app: &mut App) {
     // Профиль платформы — первым: из него берут значения настройки, качество и меню.
     app.add_plugins(profile::ProfilePlugin);
     // Настройки игрока и сложность: из них берут начальные значения качество и меню.
-    app.add_plugins((settings::SettingsPlugin, difficulty::DifficultyPlugin, menu::MenuPlugin, google_auth::GoogleAuthPlugin));
+    app.add_plugins((settings::SettingsPlugin, difficulty::DifficultyPlugin, menu::MenuPlugin, google_auth::GoogleAuthPlugin, rooms::RoomsPlugin));
     // Порядок кадра и игровой генератор случайных чисел.
     app.add_plugins((
         frame::FramePlugin,

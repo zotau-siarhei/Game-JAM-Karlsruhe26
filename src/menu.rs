@@ -19,6 +19,7 @@ use crate::difficulty::{Difficulty, RunDifficulty};
 use crate::fade::Appear;
 use crate::gamepad::InputDevice;
 use crate::google_auth::{AuthRequest, SignIn};
+use crate::rooms::{CODE_LENGTH, CodeEntry, Room, RoomRequest};
 use crate::touch::{TouchSwipe, TouchTap, nearest_row, node_contains};
 use crate::frame::GameSet;
 use crate::quality::Quality;
@@ -70,8 +71,10 @@ pub enum MenuPage {
     /// Таблица рекордов этого уровня: переключается стрелками, уровень для игры не меняет.
     Records(Difficulty),
     Authors,
-    /// Мультиплеер: вход через Google.
+    /// Мультиплеер: вход через Google и комнаты.
     Online,
+    /// Ввод кода комнаты.
+    JoinCode,
 }
 
 /// Ввод, отрисовка и подсветка меню.
@@ -83,6 +86,26 @@ pub struct MenuInput;
 pub struct Menu {
     pub page: MenuPage,
     pub selected: usize,
+}
+
+/// Действие с комнатой на экране мультиплеера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomAction {
+    Create,
+    /// Открыть ввод кода.
+    OpenJoin,
+    Quick,
+    /// Войти по набранному коду.
+    SubmitCode,
+    Leave,
+}
+
+/// Что показывает экран мультиплеера: вход, комната и набираемый код.
+#[derive(Clone, Copy)]
+struct Online<'a> {
+    sign_in: &'a SignIn,
+    room: &'a Room,
+    code: &'a str,
 }
 
 /// Строка настроек.
@@ -108,6 +131,8 @@ enum Item {
     Online,
     /// Действие входа на экране мультиплеера.
     Auth(AuthRequest),
+    /// Действие с комнатой.
+    Room(RoomAction),
     OpenDifficulty,
     OpenSettings,
     OpenRecords,
@@ -133,9 +158,10 @@ fn main_items() -> Vec<Item> {
 /// Строки страницы по порядку выделения. `pad` — подключён геймпад: без него строки вибрации нет;
 /// `touch` — игрок пользуется касаниями: тогда есть строки сенсорных элементов; `online` — состояние
 /// входа для экрана мультиплеера.
-fn items(page: MenuPage, pad: bool, touch: bool, online: &SignIn) -> Vec<Item> {
+fn items(page: MenuPage, pad: bool, touch: bool, online: Online) -> Vec<Item> {
     match page {
         MenuPage::Online => online_items(online),
+        MenuPage::JoinCode => vec![Item::Room(RoomAction::SubmitCode), Item::Back],
         MenuPage::Main => main_items(),
         MenuPage::Difficulty => {
             let mut items: Vec<Item> = Difficulty::ALL.iter().map(|d| Item::Choose(*d)).collect();
@@ -170,23 +196,35 @@ fn items(page: MenuPage, pad: bool, touch: bool, online: &SignIn) -> Vec<Item> {
     }
 }
 
-/// Строки экрана мультиплеера по состоянию входа.
-fn online_items(online: &SignIn) -> Vec<Item> {
-    match online {
+/// Строки экрана мультиплеера по состоянию входа и комнаты.
+fn online_items(online: Online) -> Vec<Item> {
+    match online.sign_in {
         SignIn::Unsupported | SignIn::NotConfigured => vec![Item::Back],
         SignIn::SignedOut | SignIn::Failed(_) => vec![Item::Auth(AuthRequest::SignIn), Item::Back],
         SignIn::Requesting => vec![Item::Auth(AuthRequest::Cancel)],
         SignIn::Waiting { .. } => vec![Item::Auth(AuthRequest::OpenPage), Item::Auth(AuthRequest::Cancel)],
-        SignIn::SignedIn(_) => vec![Item::Auth(AuthRequest::SignOut), Item::Back],
+        SignIn::SignedIn(_) => match online.room {
+            Room::NoServer => vec![Item::Auth(AuthRequest::SignOut), Item::Back],
+            Room::Connecting | Room::InRoom { .. } => vec![Item::Room(RoomAction::Leave), Item::Back],
+            Room::Idle | Room::Failed(_) => vec![
+                Item::Room(RoomAction::Create),
+                Item::Room(RoomAction::OpenJoin),
+                Item::Room(RoomAction::Quick),
+                Item::Auth(AuthRequest::SignOut),
+                Item::Back,
+            ],
+        },
     }
 }
 
-/// Строка, которая выделяется, когда сменилось состояние входа. После входа — «Назад», а не «Выйти»:
-/// иначе Enter, нажатый в этот миг, сразу вышел бы из аккаунта.
-fn online_default(online: &SignIn) -> usize {
+/// Строка, которая выделяется, когда сменилось состояние входа или комнаты. Если первая строка —
+/// «Выйти», то «Назад»: иначе Enter, нажатый в этот миг, сразу вышел бы из аккаунта или комнаты.
+fn online_default(online: Online) -> usize {
     let list = online_items(online);
-    match online {
-        SignIn::SignedIn(_) => list.iter().position(|item| *item == Item::Back).unwrap_or(0),
+    match list.first() {
+        Some(Item::Auth(AuthRequest::SignOut) | Item::Room(RoomAction::Leave)) => {
+            list.iter().position(|item| *item == Item::Back).unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -233,7 +271,7 @@ fn stepped_opacity(opacity: u8, step: i32, wrap: bool) -> u8 {
 fn back_to_main(from: MenuPage) -> Menu {
     let item = match from {
         MenuPage::Main => Item::Single,
-        MenuPage::Online => Item::Online,
+        MenuPage::Online | MenuPage::JoinCode => Item::Online,
         MenuPage::Difficulty => Item::OpenDifficulty,
         MenuPage::Settings => Item::OpenSettings,
         MenuPage::Records(_) => Item::OpenRecords,
@@ -293,11 +331,12 @@ fn menu_input(
     mut run_difficulty: ResMut<RunDifficulty>,
     mut world: RunWorld,
     (mut sounds, mut exit, mut auth): (MessageWriter<PlaySound>, MessageWriter<AppExit>, MessageWriter<AuthRequest>),
-    (online, mut last_online, mut last_page): (
+    (sign_in, mut last_online, mut last_page): (
         Res<SignIn>,
-        Local<Option<std::mem::Discriminant<SignIn>>>,
+        Local<Option<(std::mem::Discriminant<SignIn>, std::mem::Discriminant<Room>)>>,
         Local<Option<MenuPage>>,
     ),
+    (room, mut room_requests, mut code): (Res<Room>, MessageWriter<RoomRequest>, ResMut<CodeEntry>),
 ) {
     if world.busy() {
         return;
@@ -305,26 +344,46 @@ fn menu_input(
     // Экран мультиплеера открылся у вошедшего игрока: вход проверяется в фоне свежим id_token.
     if last_page.replace(menu.page) != Some(MenuPage::Online)
         && menu.page == MenuPage::Online
-        && matches!(*online, SignIn::SignedIn(_))
+        && matches!(*sign_in, SignIn::SignedIn(_))
     {
         auth.write(AuthRequest::Check);
     }
-    // Состояние входа сменилось: на экране мультиплеера другие строки, выделяется подходящая.
-    let kind = std::mem::discriminant(&*online);
+    let code_text = code.0.clone();
+    let online = Online { sign_in: &sign_in, room: &room, code: &code_text };
+    // Состояние входа или комнаты сменилось: на экране мультиплеера другие строки, выделяется подходящая.
+    let kind = (std::mem::discriminant(&*sign_in), std::mem::discriminant(&*room));
     if last_online.replace(kind).is_some_and(|last| last != kind) && menu.page == MenuPage::Online {
         menu.set_if_neq(Menu {
-            selected: online_default(&online),
+            selected: online_default(online),
             ..*menu
         });
+    }
+    // Ввод кода: буквы и цифры набирают код, Backspace стирает. W, A, S, D и пробел здесь — знаки.
+    let typing = menu.page == MenuPage::JoinCode;
+    if typing {
+        let mut typed = code.0.clone();
+        for key in keys.get_just_pressed() {
+            if *key == KeyCode::Backspace {
+                typed.pop();
+            } else if let Some(sign) = code_sign(*key)
+                && typed.len() < CODE_LENGTH
+            {
+                typed.push(sign);
+            }
+        }
+        if typed != code.0 {
+            code.0 = typed;
+            sounds.write(PlaySound::new("ui_click"));
+        }
     }
     // Геймпад подключили или отключили: строка вибрации появилась или исчезла, выделение
     // остаётся на той же строке, а с исчезнувшей встаёт на соседнюю выше.
     let pad = !gamepads.is_empty();
     let touch = *device == InputDevice::Touch;
     let was_pad = last_pad.replace(pad).unwrap_or(pad);
-    let list = items(menu.page, pad, touch, &online);
+    let list = items(menu.page, pad, touch, online);
     if was_pad != pad {
-        let old = items(menu.page, was_pad, touch, &online);
+        let old = items(menu.page, was_pad, touch, online);
         let item = old.get(menu.selected).copied();
         let selected = item
             .and_then(|item| list.iter().position(|i| *i == item))
@@ -365,10 +424,10 @@ fn menu_input(
     {
         next.selected = row;
     }
-    if keys.any_just_pressed([KeyCode::ArrowUp, KeyCode::KeyW]) {
+    if keys.just_pressed(KeyCode::ArrowUp) || (!typing && keys.just_pressed(KeyCode::KeyW)) {
         next.selected = moved(next.selected, -1, list.len());
     }
-    if keys.any_just_pressed([KeyCode::ArrowDown, KeyCode::KeyS]) {
+    if keys.just_pressed(KeyCode::ArrowDown) || (!typing && keys.just_pressed(KeyCode::KeyS)) {
         next.selected = moved(next.selected, 1, list.len());
     }
     if next.selected != menu.selected {
@@ -377,8 +436,8 @@ fn menu_input(
     let selected = list.get(next.selected.min(list.len().saturating_sub(1))).copied();
 
     // Влево-вправо: значение настройки или таблица рекордов.
-    let mut side = i32::from(keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::KeyD]))
-        - i32::from(keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::KeyA]));
+    let mut side = i32::from(keys.just_pressed(KeyCode::ArrowRight) || (!typing && keys.just_pressed(KeyCode::KeyD)))
+        - i32::from(keys.just_pressed(KeyCode::ArrowLeft) || (!typing && keys.just_pressed(KeyCode::KeyA)));
     if let Some((_, step)) = tapped_value {
         side = step;
     } else if swipe.0 != 0 && matches!(menu.page, MenuPage::Records(_)) {
@@ -407,7 +466,10 @@ fn menu_input(
         next.selected = hovered.unwrap_or(next.selected);
     }
     let by_tap = tapped.is_some() && tapped_value.is_none();
-    let chosen = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) || by_mouse || by_tap;
+    let chosen = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
+        || (!typing && keys.just_pressed(KeyCode::Space))
+        || by_mouse
+        || by_tap;
     let bench_start = bench.is_some_and(|b| b.on) && real.elapsed_secs() > 1.0 && menu.page == MenuPage::Main;
     let activated = if bench_start {
         Some(Item::Single)
@@ -427,11 +489,38 @@ fn menu_input(
             Item::Online => {
                 next = Menu {
                     page: MenuPage::Online,
-                    selected: online_default(&online),
+                    selected: online_default(online),
                 };
             }
             Item::Auth(request) => {
+                if request == AuthRequest::SignOut {
+                    room_requests.write(RoomRequest::Leave);
+                }
                 auth.write(request);
+            }
+            Item::Room(action) => {
+                let difficulty = settings.difficulty.index() as u8;
+                match action {
+                    RoomAction::Create => {
+                        room_requests.write(RoomRequest::Create { difficulty });
+                    }
+                    RoomAction::Quick => {
+                        room_requests.write(RoomRequest::Quick { difficulty });
+                    }
+                    RoomAction::Leave => {
+                        room_requests.write(RoomRequest::Leave);
+                    }
+                    RoomAction::OpenJoin => {
+                        code.0.clear();
+                        next = Menu { page: MenuPage::JoinCode, selected: 0 };
+                    }
+                    RoomAction::SubmitCode => {
+                        if crate::rooms::valid_code(&code.0) {
+                            room_requests.write(RoomRequest::Join { code: code.0.clone() });
+                            next = Menu { page: MenuPage::Online, selected: 0 };
+                        }
+                    }
+                }
             }
             Item::OpenDifficulty => {
                 next = Menu {
@@ -466,6 +555,7 @@ fn menu_input(
                     next.page = MenuPage::Records(shown.step(1));
                 }
             }
+            Item::Back if menu.page == MenuPage::JoinCode => next = Menu { page: MenuPage::Online, selected: 0 },
             Item::Back => next = back_to_main(menu.page),
         }
     }
@@ -474,8 +564,10 @@ fn menu_input(
     // «назад» там сворачивает игру: `android::back_to_background`).
     // Во время входа Esc сначала отменяет вход, а экран мультиплеера остаётся.
     if keys.just_pressed(KeyCode::Escape) && menu.page != MenuPage::Main {
-        if menu.page == MenuPage::Online && online.in_progress() {
+        if menu.page == MenuPage::Online && sign_in.in_progress() {
             auth.write(AuthRequest::Cancel);
+        } else if menu.page == MenuPage::JoinCode {
+            next = Menu { page: MenuPage::Online, selected: 0 };
         } else {
             next = back_to_main(menu.page);
         }
@@ -488,6 +580,24 @@ fn menu_input(
     if click {
         sounds.write(PlaySound::new("ui_click"));
     }
+}
+
+/// Знак кода комнаты по клавише: буквы и цифры (алфавит проверяется при входе).
+fn code_sign(key: KeyCode) -> Option<char> {
+    const LETTERS: [KeyCode; 26] = [
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG,
+        KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM, KeyCode::KeyN,
+        KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU,
+        KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        KeyCode::Digit0, KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5,
+        KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,
+    ];
+    if let Some(index) = LETTERS.iter().position(|letter| *letter == key) {
+        return Some((b'A' + index as u8) as char);
+    }
+    DIGITS.iter().position(|digit| *digit == key).map(|index| (b'0' + index as u8) as char)
 }
 
 /// Строка-подпись: подсвечивается, если это выбираемая строка.
@@ -637,13 +747,14 @@ fn draw_menu(
     records: Res<RecordsTable>,
     gamepads: Query<(), With<Gamepad>>,
     device: Res<InputDevice>,
-    online: Res<SignIn>,
+    (sign_in, room, code): (Res<SignIn>, Res<Room>, Res<CodeEntry>),
     old: Query<Entity, With<MenuScreen>>,
-    mut shown: Local<Option<(MenuPage, Settings, bool, bool, SignIn)>>,
+    mut shown: Local<Option<(MenuPage, Settings, bool, bool, SignIn, Room, CodeEntry)>>,
 ) {
     let pad = !gamepads.is_empty();
     let touch = *device == InputDevice::Touch;
-    let wanted = Some((menu.page, settings.clone(), pad, touch, online.clone()));
+    let online = Online { sign_in: &sign_in, room: &room, code: &code.0 };
+    let wanted = Some((menu.page, settings.clone(), pad, touch, sign_in.clone(), room.clone(), code.clone()));
     if !old.is_empty() && *shown == wanted && !records.is_changed() {
         return;
     }
@@ -654,7 +765,7 @@ fn draw_menu(
     }
     *shown = wanted;
 
-    let list = items(menu.page, pad, touch, &online);
+    let list = items(menu.page, pad, touch, online);
     let index_of = |item: Item| list.iter().position(|i| *i == item).unwrap_or(0);
     commands
         .spawn((MenuScreen, run::screen_root(0.45), appear))
@@ -770,7 +881,8 @@ fn draw_menu(
                     "SWIPE OR TAP THE TITLE - DIFFICULTY",
                 );
             }
-            MenuPage::Online => draw_online(screen, &online, &list),
+            MenuPage::Online => draw_online(screen, online, &list),
+            MenuPage::JoinCode => draw_join_code(screen, online.code, &list),
             MenuPage::Authors => {
                 screen.spawn(run::screen_line("AUTHORS", 56.0, TITLE_COLOR));
                 spacer(screen, 4.0);
@@ -786,7 +898,8 @@ fn draw_menu(
 }
 
 /// Экран мультиплеера: состояние входа и его строки.
-fn draw_online(screen: &mut ChildSpawnerCommands, online: &SignIn, list: &[Item]) {
+fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
+    let online = view.sign_in;
     screen.spawn(run::screen_line("MULTIPLAYER", 56.0, TITLE_COLOR));
     spacer(screen, 4.0);
     let line = |screen: &mut ChildSpawnerCommands, text: &str, size: f32, color: Color| {
@@ -823,7 +936,27 @@ fn draw_online(screen: &mut ChildSpawnerCommands, online: &SignIn, list: &[Item]
                 line(screen, &account.email, 20.0, HINT_COLOR);
             }
             spacer(screen, 4.0);
-            line(screen, "ONLINE PLAY IS COMING SOON", 22.0, TITLE_COLOR);
+            match view.room {
+                Room::NoServer => {
+                    line(screen, "NO GAME SERVER IN THIS BUILD", 22.0, TITLE_COLOR);
+                    line(screen, "SET SPACE_GUARD_SERVER=<ENDPOINT ID>@<IP:PORT>", 16.0, HINT_COLOR);
+                }
+                Room::Idle => line(screen, "PLAY TOGETHER: CREATE A ROOM OR JOIN BY CODE", 22.0, Color::WHITE),
+                Room::Connecting => line(screen, "CONNECTING TO THE SERVER...", 22.0, Color::WHITE),
+                Room::Failed(reason) => line(screen, reason, 22.0, TITLE_COLOR),
+                Room::InRoom { code, player, host, quick, .. } => {
+                    line(screen, if *quick { "QUICK GAME ROOM" } else { "ROOM CODE" }, 18.0, HINT_COLOR);
+                    line(screen, code, 64.0, TITLE_COLOR);
+                    line(screen, &format!("YOU ARE PLAYER {}", player + 1), 22.0, Color::WHITE);
+                    let host_line = if player == host {
+                        "YOU ARE THE HOST".to_string()
+                    } else {
+                        format!("HOST: PLAYER {}", host + 1)
+                    };
+                    line(screen, &host_line, 20.0, HINT_COLOR);
+                    line(screen, "THE RUN ITSELF COMES WITH NETWORK PLAY (NET-COOP)", 16.0, HINT_COLOR);
+                }
+            }
         }
         SignIn::Failed(reason) => {
             line(screen, reason, 26.0, TITLE_COLOR);
@@ -840,6 +973,11 @@ fn draw_online(screen: &mut ChildSpawnerCommands, online: &SignIn, list: &[Item]
             Item::Auth(AuthRequest::OpenPage) => "OPEN THE PAGE AGAIN",
             Item::Auth(AuthRequest::Cancel) => "CANCEL",
             Item::Auth(AuthRequest::SignOut) => "SIGN OUT",
+            Item::Room(RoomAction::Create) => "CREATE GAME",
+            Item::Room(RoomAction::OpenJoin) => "JOIN BY CODE",
+            Item::Room(RoomAction::Quick) => "QUICK GAME",
+            Item::Room(RoomAction::Leave) if matches!(view.room, Room::Connecting) => "CANCEL",
+            Item::Room(RoomAction::Leave) => "LEAVE THE ROOM",
             _ => "BACK",
         };
         spawn_row(screen, row, label, None, None);
@@ -850,6 +988,29 @@ fn draw_online(screen: &mut ChildSpawnerCommands, online: &SignIn, list: &[Item]
         "D-PAD - SELECT     {A} - CHOOSE     {B} - BACK",
         "TAP A LINE - CHOOSE",
     );
+}
+
+/// Экран ввода кода комнаты: набранные знаки и прочерки на месте недостающих.
+fn draw_join_code(screen: &mut ChildSpawnerCommands, code: &str, list: &[Item]) {
+    screen.spawn(run::screen_line("JOIN BY CODE", 56.0, TITLE_COLOR));
+    spacer(screen, 4.0);
+    let shown: String = (0..CODE_LENGTH)
+        .map(|index| code.chars().nth(index).map_or("_".to_string(), |sign| sign.to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    screen.spawn(run::screen_line(shown, 64.0, Color::WHITE));
+    let note = if code.len() == CODE_LENGTH && !crate::rooms::valid_code(code) {
+        "NO SUCH CODE: CODES HAVE NO O, 0, I, 1, L OR U"
+    } else {
+        "TYPE THE 4 CHARACTERS THE HOST SEES"
+    };
+    screen.spawn(run::screen_line(note, 18.0, HINT_COLOR));
+    spacer(screen, 4.0);
+    for (row, item) in list.iter().enumerate() {
+        let label = if *item == Item::Back { "BACK" } else { "JOIN" };
+        spawn_row(screen, row, label, None, None);
+    }
+    back_hint(screen, "LETTERS, DIGITS - TYPE     BACKSPACE - ERASE     ENTER - JOIN     ESC - BACK", "{B} - BACK", "TAP BACK");
 }
 
 /// Подсказка внизу подэкрана.
@@ -883,9 +1044,13 @@ fn highlight_rows(
 mod tests {
     use super::*;
 
+    fn view(sign_in: &SignIn) -> Online<'_> {
+        Online { sign_in, room: &Room::Idle, code: "" }
+    }
+
     #[test]
     fn трижды_вниз_и_enter_открывают_настройки() {
-        let list = items(MenuPage::Main, false, false, &SignIn::SignedOut);
+        let list = items(MenuPage::Main, false, false, view(&SignIn::SignedOut));
         let selected = moved(moved(moved(0, 1, list.len()), 1, list.len()), 1, list.len());
         assert_eq!(list[selected], Item::OpenSettings);
     }
@@ -903,14 +1068,20 @@ mod tests {
             name: "ROVER".into(),
             email: String::new(),
         });
-        assert_eq!(online_items(&account)[online_default(&account)], Item::Back);
-        assert_eq!(online_items(&SignIn::NotConfigured), [Item::Back]);
-        assert!(!online_items(&SignIn::Requesting).contains(&Item::Back));
+        let no_server = Online { sign_in: &account, room: &Room::NoServer, code: "" };
+        assert_eq!(online_items(no_server)[online_default(no_server)], Item::Back);
+        assert_eq!(online_items(view(&SignIn::NotConfigured)), [Item::Back]);
+        assert!(!online_items(view(&SignIn::Requesting)).contains(&Item::Back));
+        // С сервером первая строка — «Создать игру», в комнате выделено «Назад», а не «Покинуть».
+        assert_eq!(online_items(view(&account))[online_default(view(&account))], Item::Room(RoomAction::Create));
+        let room = Room::InRoom { code: "KX7Q".into(), player: 0, host: 0, epoch: 1, quick: false, difficulty: 1 };
+        let inside = Online { sign_in: &account, room: &room, code: "" };
+        assert_eq!(online_items(inside)[online_default(inside)], Item::Back);
     }
 
     #[test]
     fn список_пунктов_замкнут_в_кольцо() {
-        let count = items(MenuPage::Main, false, false, &SignIn::SignedOut).len();
+        let count = items(MenuPage::Main, false, false, view(&SignIn::SignedOut)).len();
         assert_eq!(count, 7);
         assert_eq!(moved(0, -1, count), count - 1);
         assert_eq!(moved(count - 1, 1, count), 0);
@@ -931,11 +1102,18 @@ mod tests {
     }
 
     #[test]
+    fn клавиши_кода_комнаты() {
+        assert_eq!(code_sign(KeyCode::KeyK), Some('K'));
+        assert_eq!(code_sign(KeyCode::Digit7), Some('7'));
+        assert_eq!(code_sign(KeyCode::Space), None);
+    }
+
+    #[test]
     fn без_геймпада_строки_вибрации_нет() {
         let vibration = Item::Setting(Setting::Vibration);
-        assert!(items(MenuPage::Settings, true, false, &SignIn::SignedOut).contains(&vibration));
-        assert!(!items(MenuPage::Settings, false, false, &SignIn::SignedOut).contains(&vibration));
-        assert_eq!(items(MenuPage::Settings, false, false, &SignIn::SignedOut).last(), Some(&Item::Back));
+        assert!(items(MenuPage::Settings, true, false, view(&SignIn::SignedOut)).contains(&vibration));
+        assert!(!items(MenuPage::Settings, false, false, view(&SignIn::SignedOut)).contains(&vibration));
+        assert_eq!(items(MenuPage::Settings, false, false, view(&SignIn::SignedOut)).last(), Some(&Item::Back));
     }
 
     #[test]
