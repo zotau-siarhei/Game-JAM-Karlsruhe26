@@ -146,7 +146,7 @@ mod link {
     use super::{Room, RoomRequest};
     use crate::google_auth::TokenError;
     use crate::net::protocol::{
-        DeviceClass, FromService, MAX_FRAME, PROTOCOL, ROOMS_ALPN, RoomError, ServiceDatagram, ServiceError,
+        FromService, MAX_FRAME, PROTOCOL, ROOMS_ALPN, RoomError, ServiceDatagram, ServiceError,
         ToService, decode, encode_frame,
     };
 
@@ -356,17 +356,6 @@ mod link {
         decode(&body).ok()
     }
 
-    /// Класс устройства по профилю платформы: по нему служба выбирает нового хоста.
-    pub(super) fn device_class(profile: &str) -> DeviceClass {
-        let phone = profile.starts_with("android") || profile.starts_with("ios") || profile.starts_with("web-mobile");
-        match () {
-            _ if !phone => DeviceClass::Computer,
-            _ if profile.ends_with("-high") => DeviceClass::PhoneHigh,
-            _ if profile.ends_with("-low") || profile.starts_with("web-mobile") => DeviceClass::PhoneLow,
-            _ => DeviceClass::Phone,
-        }
-    }
-
     /// Свежий `id_token`, свой узел iroh, соединение и `Hello`. Ответ — `Welcome` или причина отказа.
     async fn connect() -> Result<(Session, mpsc::UnboundedReceiver<FromService>), String> {
         let Some((service_id, service_addr)) = super::server_text().as_deref().and_then(parse_server) else {
@@ -404,7 +393,7 @@ mod link {
             .map_err(|_| no_server("5 с без ответа".into()))?
             .map_err(|error| no_server(error.to_string()))?;
         let (mut send, mut recv) = connection.open_bi().await.map_err(|error| no_server(error.to_string()))?;
-        let device_class = device_class(&crate::profile::get().name);
+        let device_class = crate::net::device_class(&crate::profile::get().name);
         let hello = ToService::Hello {
             protocol: PROTOCOL,
             id_token,
@@ -430,19 +419,5 @@ mod link {
             }
         });
         Ok((Session { _endpoint: endpoint, connection, send }, frames))
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::link::device_class;
-    use crate::net::protocol::DeviceClass;
-
-    #[test]
-    fn класс_устройства_по_профилю() {
-        assert_eq!(device_class("linux"), DeviceClass::Computer);
-        assert_eq!(device_class("android-high"), DeviceClass::PhoneHigh);
-        assert_eq!(device_class("ios-phone-low"), DeviceClass::PhoneLow);
-        assert_eq!(device_class("android"), DeviceClass::Phone);
     }
 }
