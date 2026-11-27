@@ -11,6 +11,8 @@
 //!   получает у Google свежий `id_token` по токену обновления, как игра перед подключением, и проверяет
 //!   его так же, как служба. Клиент Google — переменные `SPACE_GUARD_GOOGLE_CLIENT_ID` и
 //!   `SPACE_GUARD_GOOGLE_CLIENT_SECRET` или файл `google-auth.txt` в корне репозитория.
+//! - `space_guard_server probe ENDPOINT_ID IP:ПОРТ` — тот же вход у запущенной службы: `Hello` со
+//!   свежим `id_token`, новая комната, выход. Сквозная проверка службы с настоящим Google.
 
 mod certs;
 mod google_id;
@@ -41,7 +43,8 @@ const USAGE: &str = "использование:
   space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС] [--quic АДРЕС] [--google-client ID]... [--no-relay]
   space_guard_server make-root ПАПКА
   space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]
-  space_guard_server check-account [путь/account.json]";
+  space_guard_server check-account [путь/account.json]
+  space_guard_server probe ENDPOINT_ID IP:ПОРТ";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,6 +60,7 @@ fn main() -> ExitCode {
         },
         Some("issue-cert") => issue_cert(&args[1..]),
         Some("check-account") => check_account(args.get(1).map(PathBuf::from)),
+        Some("probe") => probe(&args[1..]),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -195,8 +199,9 @@ fn run(args: &[String]) -> Result<(), String> {
     })
 }
 
-/// Вход игры → свежий `id_token` → проверка, как у службы комнат.
-fn check_account(path: Option<PathBuf>) -> Result<(), String> {
+/// Свежий `id_token` по входу игры на этом компьютере, как его получает игра перед подключением.
+/// Возвращает токен, идентификатор из `account.json` и клиента Google.
+fn account_token(path: Option<PathBuf>) -> Result<(String, String, String), String> {
     let path = path.or_else(default_account_path).ok_or("не найден каталог данных игры")?;
     let stored: Value = serde_json::from_str(
         &std::fs::read_to_string(&path).map_err(|error| format!("{}: {error} — сначала войдите в игре", path.display()))?,
@@ -226,14 +231,72 @@ fn check_account(path: Option<PathBuf>) -> Result<(), String> {
     let id_token = reply["id_token"]
         .as_str()
         .ok_or_else(|| format!("Google не дал id_token ({status}): {}", reply["error"]))?;
-    println!("id_token получен по токену обновления");
+    Ok((id_token.to_string(), stored["id"].as_str().unwrap_or_default().to_string(), client_id))
+}
 
+/// Вход игры → свежий `id_token` → проверка, как у службы комнат.
+fn check_account(path: Option<PathBuf>) -> Result<(), String> {
+    let (id_token, stored_id, client_id) = account_token(path)?;
+    println!("id_token получен по токену обновления");
     let mut keys = google_id::KeyCache::new();
-    let identity = keys.verify(id_token, &[client_id.as_str()]).map_err(|error| format!("id_token отклонён: {error:?}"))?;
+    let identity = keys.verify(&id_token, &[client_id.as_str()]).map_err(|error| format!("id_token отклонён: {error:?}"))?;
     println!("id_token проверен по ключам Google: sub {}", identity.sub);
-    let same = stored["id"].as_str() == Some(identity.sub.as_str());
+    let same = stored_id == identity.sub;
     println!("совпадает с идентификатором в account.json: {}", if same { "да" } else { "НЕТ" });
     if same { Ok(()) } else { Err("sub не совпал".into()) }
+}
+
+/// Игрок этого компьютера у запущенной службы: `Hello` со свежим `id_token`, новая комната, выход.
+fn probe(args: &[String]) -> Result<(), String> {
+    use iroh::endpoint::presets;
+    use protocol::{DeviceClass, FromService, PROTOCOL, ROOMS_ALPN, ToService, encode_frame};
+
+    let id: iroh::EndpointId = args.first().ok_or(USAGE)?.parse().map_err(|error| format!("EndpointId: {error}"))?;
+    let addr: SocketAddr = args.get(1).ok_or(USAGE)?.parse().map_err(|error| format!("адрес: {error}"))?;
+    let (id_token, stored_id, _) = account_token(None)?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let fail = |error: &dyn std::fmt::Display| error.to_string();
+        let endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .map_err(|error| fail(&error))?;
+        let service = iroh::EndpointAddr::new(id).with_ip_addr(addr);
+        let connection = endpoint.connect(service, ROOMS_ALPN).await.map_err(|error| fail(&error))?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(|error| fail(&error))?;
+        let mut exchange = async |packet: ToService| -> Result<FromService, String> {
+            send.write_all(&encode_frame(&packet).map_err(|error| fail(&error))?).await.map_err(|error| fail(&error))?;
+            let mut length = [0u8; 4];
+            recv.read_exact(&mut length).await.map_err(|error| fail(&error))?;
+            let mut body = vec![0u8; u32::from_le_bytes(length) as usize];
+            recv.read_exact(&mut body).await.map_err(|error| fail(&error))?;
+            protocol::decode(&body).map_err(|error| fail(&error))
+        };
+        let hello = ToService::Hello {
+            protocol: PROTOCOL,
+            id_token,
+            device_class: DeviceClass::Computer,
+            addr: endpoint.id().as_bytes().to_vec(),
+        };
+        let welcome = exchange(hello).await?;
+        println!("служба ответила на Hello: {welcome:?}");
+        if welcome != FromService::Welcome {
+            return Err("вход не принят".into());
+        }
+        match exchange(ToService::CreateRoom { difficulty: 1 }).await? {
+            FromService::RoomJoined { code, player, epoch, .. } => {
+                println!("комната {code}: игрок {player}, хост, эпоха {epoch} (sub игрока в account.json: {stored_id})");
+            }
+            other => return Err(format!("комната не создана: {other:?}")),
+        }
+        let _ = send.write_all(&encode_frame(&ToService::Leave).map_err(|error| fail(&error))?).await;
+        let _ = send.finish();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        connection.close(0u32.into(), b"probe done");
+        endpoint.close().await;
+        Ok(())
+    })
 }
 
 /// `account.json` игры на этом компьютере: рядом с настройками и рекордами (`records::records_path`).

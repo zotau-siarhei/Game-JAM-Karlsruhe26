@@ -1,0 +1,33 @@
+# Сервер Space Guard: служба комнат (UDP 7447) и ретранслятор (TCP 443, UDP 7842).
+# Ставится scripts/deploy-server.sh. Данные — /var/lib/space-guard: ключ службы service.key, сертификат
+# ретранслятора relay.pem/relay.key/root.pem, клиенты Google игры google-clients.txt.
+[Unit]
+Description=Space Guard rooms service and relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/space_guard_server run --data /var/lib/space-guard
+# Свой пользователь без входа в систему (создаёт scripts/deploy-server.sh); каталог данных — его.
+User=space-guard
+Group=space-guard
+StateDirectory=space-guard
+StateDirectoryMode=0700
+# Порт 443 без root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

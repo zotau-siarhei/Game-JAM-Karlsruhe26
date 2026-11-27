@@ -110,6 +110,18 @@
   `target/`): проверка `id_token` по ключам Google — `server/src/google_id.rs`; вход этого компьютера
   проверяется так же, как его проверит служба комнат: `cd server && cargo run -- check-account`. Войти
   заново, не трогая свой вход, — запуск с `XDG_DATA_HOME=<пустая папка>`.
+- Сервер (`server/`, изменение `room-server`): один процесс — служба комнат (узел iroh, ALPN
+  `space-guard/rooms/1`, UDP 7447) и ретранслятор `iroh-relay` (TCP 443, UDP 7842). Протокол — `src/net/protocol.rs`
+  (сервер подключает его через `#[path]`), логика комнат без сети — `server/src/rooms.rs` (тесты со временем
+  снаружи), сеть — `service.rs`, ретранслятор — `relay.rs`, сертификаты — `certs.rs`. Игрок — `sub` Google,
+  проверка `id_token` — `google_id.rs`; ретранслятор пускает только вошедших. Каталог данных — `/var/lib/space-guard`:
+  `service.key` (ключ службы, её `EndpointId` будет зашит в игру), `relay.pem`/`relay.key`/`root.pem`,
+  `google-clients.txt`. Свой корень (`cargo run -- make-root ПАПКА`) хранить вне сервера и вне репозитория,
+  сертификат на IP — `issue-cert IP --root ПАПКА --data ПАПКА`. Локально: `cargo run -- run --data /tmp/sg --service
+  127.0.0.1:17447 --https 127.0.0.1:18443 --quic 127.0.0.1:17842` (клиент Google берётся из `google-auth.txt`), затем
+  `cargo run -- probe <EndpointId> 127.0.0.1:17447` — вход этого компьютера у службы и новая комната. Выкладка —
+  `scripts/deploy-server.sh root@IP [--certs ПАПКА] [--google-client ID] [--firewall]`, юнит
+  `server/space-guard-server.service`. Тесты — `cd server && cargo test` (сетевые на 127.0.0.1).
 - Мини-карта — `src/minimap.rs`: новой сущности с меткой добавь запрос в `update_markers`.
 - Меню — `src/menu.rs` (главное меню и подэкраны: сложность, настройки, рекорды, авторы). Настройки
   (качество, громкости, субтитры, вибрация, выбранная сложность) — ресурс `Settings` из `src/settings.rs`,
