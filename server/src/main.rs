@@ -1,30 +1,63 @@
-//! Сервер Space Guard (`openspec/changes/room-server`). Служба комнат и ретранслятор появятся здесь;
-//! пока есть проверка игрока — аккаунта Google ([`google_id`]) и отладочная команда к ней.
+//! Сервер Space Guard (`openspec/changes/room-server`): служба комнат и ретранслятор в одном процессе.
 //!
-//! `space_guard_server check-account [путь/account.json]` — берёт вход игры с этого компьютера,
-//! получает у Google свежий `id_token` по токену обновления, как игра перед подключением, и проверяет
-//! его так, как будет проверять служба. Клиент Google — переменные `SPACE_GUARD_GOOGLE_CLIENT_ID` и
-//! `SPACE_GUARD_GOOGLE_CLIENT_SECRET` или файл `google-auth.txt` в корне репозитория.
+//! - `space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС]
+//!   [--quic АДРЕС] [--google-client ID]… [--no-relay]` — служба комнат (UDP 7447) и ретранслятор
+//!   (TCP 443, UDP 7842). Каталог данных по умолчанию `/var/lib/space-guard`: ключ службы
+//!   `service.key` (создаётся при первом запуске), сертификат ретранслятора `relay.pem`/`relay.key`,
+//!   клиенты Google игры — `google-clients.txt` (по строке) или `--google-client`.
+//! - `space_guard_server make-root ПАПКА` — свой корень сертификатов (хранить вне сервера).
+//! - `space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]` — сертификат ретранслятора на IP.
+//! - `space_guard_server check-account [путь/account.json]` — берёт вход игры с этого компьютера,
+//!   получает у Google свежий `id_token` по токену обновления, как игра перед подключением, и проверяет
+//!   его так же, как служба. Клиент Google — переменные `SPACE_GUARD_GOOGLE_CLIENT_ID` и
+//!   `SPACE_GUARD_GOOGLE_CLIENT_SECRET` или файл `google-auth.txt` в корне репозитория.
 
+mod certs;
 mod google_id;
 #[path = "../../src/net/protocol.rs"]
 mod protocol;
+mod relay;
 mod rooms;
+mod service;
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
 /// Файл клиента Google для отладки (в `.gitignore`).
 const CLIENT_FILE: &str = "google-auth.txt";
+/// Каталог данных на VPS.
+const DEFAULT_DATA: &str = "/var/lib/space-guard";
+/// Ключ узла службы: от него `EndpointId`, зашитый в игру.
+const SERVICE_KEY: &str = "service.key";
+/// Клиенты Google игры, чьи `id_token` принимаются (`aud`).
+const GOOGLE_CLIENTS: &str = "google-clients.txt";
+
+const USAGE: &str = "использование:
+  space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС] [--quic АДРЕС] [--google-client ID]... [--no-relay]
+  space_guard_server make-root ПАПКА
+  space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]
+  space_guard_server check-account [путь/account.json]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("run") => run(&args[1..]),
+        Some("make-root") => match args.get(1) {
+            Some(dir) => certs::make_root(Path::new(dir)).map(|fingerprint| {
+                println!("корень в {dir}: {}, {}", certs::ROOT_CERT, certs::ROOT_KEY);
+                println!("отпечаток корня SHA-256: {fingerprint}");
+                println!("{} — в игру, {} — хранить вне сервера", certs::ROOT_CERT, certs::ROOT_KEY);
+            }),
+            None => Err(USAGE.into()),
+        },
+        Some("issue-cert") => issue_cert(&args[1..]),
         Some("check-account") => check_account(args.get(1).map(PathBuf::from)),
-        _ => Err("использование: space_guard_server check-account [путь/account.json]".to_string()),
+        _ => Err(USAGE.into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -33,6 +66,133 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Значение флага `--name ЗНАЧЕНИЕ` (все вхождения).
+fn flag_values<'a>(args: &'a [String], name: &str) -> Vec<&'a str> {
+    args.windows(2).filter(|pair| pair[0] == name).map(|pair| pair[1].as_str()).collect()
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    flag_values(args, name).last().copied()
+}
+
+fn address(args: &[String], name: &str, default: &str) -> Result<SocketAddr, String> {
+    flag(args, name).unwrap_or(default).parse().map_err(|error| format!("{name}: {error}"))
+}
+
+fn data_dir(args: &[String]) -> PathBuf {
+    PathBuf::from(flag(args, "--data").unwrap_or(DEFAULT_DATA))
+}
+
+fn issue_cert(args: &[String]) -> Result<(), String> {
+    let ip = args.first().ok_or(USAGE)?.parse().map_err(|error| format!("IP: {error}"))?;
+    let root = flag(args, "--root").ok_or("нужен --root ПАПКА с корнем (make-root)")?;
+    let data = data_dir(args);
+    let fingerprint = certs::issue_cert(Path::new(root), &data, ip)?;
+    println!("сертификат ретранслятора на {ip} в {}: отпечаток SHA-256 {fingerprint}", data.display());
+    Ok(())
+}
+
+/// Ключ службы из каталога данных; при первом запуске создаётся (только для владельца).
+fn service_key(data: &Path) -> Result<iroh::SecretKey, String> {
+    let path = data.join(SERVICE_KEY);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let bytes: [u8; 32] = bytes.try_into().map_err(|_| format!("{}: не 32 байта", path.display()))?;
+            Ok(iroh::SecretKey::from_bytes(&bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            std::fs::create_dir_all(data).map_err(|error| format!("{}: {error}", data.display()))?;
+            let key = iroh::SecretKey::generate();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
+                .open(&path)
+                .and_then(|mut file| file.write_all(&key.to_bytes()))
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(key)
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// Клиенты Google игры: флаги, файл в каталоге данных, для отладки — клиент из `google-auth.txt`.
+fn google_clients(args: &[String], data: &Path) -> Vec<String> {
+    let mut clients: Vec<String> = flag_values(args, "--google-client").into_iter().map(str::to_string).collect();
+    if let Ok(text) = std::fs::read_to_string(data.join(GOOGLE_CLIENTS)) {
+        clients.extend(text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_string));
+    }
+    if clients.is_empty()
+        && let Some((id, _)) = client()
+    {
+        clients.push(id);
+    }
+    clients
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                // Адреса и ключи узлов iroh пишет на debug/info: в журнал сервера — только warn.
+                "info,iroh=warn,iroh_relay=warn,iroh_base=warn,noq=warn,noq_proto=warn,portmapper=warn".into()
+            }),
+        )
+        .init();
+    let data = data_dir(args);
+    let secret_key = service_key(&data)?;
+    let clients = google_clients(args, &data);
+    if clients.is_empty() {
+        return Err(format!("нет клиентов Google: {GOOGLE_CLIENTS} в {} или --google-client", data.display()));
+    }
+    let service_addr = address(args, "--service", "0.0.0.0:7447")?;
+    let ports = relay::RelayPorts {
+        https: address(args, "--https", "0.0.0.0:443")?,
+        http: address(args, "--http", "127.0.0.1:3340")?,
+        quic: address(args, "--quic", "0.0.0.0:7842")?,
+    };
+    let no_relay = args.iter().any(|arg| arg == "--no-relay");
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    runtime.block_on(async move {
+        let allowed = relay::Allowed::default();
+        let relay = if no_relay {
+            None
+        } else {
+            let server = relay::spawn(&data, ports, allowed.clone()).await?;
+            let root = certs::load_certs(&data.join(certs::ROOT_CERT))?;
+            tracing::info!(
+                "ретранслятор: https {:?}, quic {:?}, корень SHA-256 {}",
+                server.https_addr(),
+                server.quic_addr(),
+                certs::fingerprint(root.last().expect("есть"))
+            );
+            Some(Arc::new(server))
+        };
+        let relay_bytes = relay.clone().map(|server| Box::new(move || relay::bytes(&server)) as Box<dyn Fn() -> u64 + Send>);
+        let endpoint = service::start(service::ServiceConfig {
+            secret_key,
+            bind: service_addr,
+            verifier: Arc::new(google_id::Google::new(clients.clone())),
+            allowed,
+            relay_bytes,
+        })
+        .await?;
+        tracing::info!(
+            "служба комнат: EndpointId {}, адрес {:?}, клиентов Google {}",
+            endpoint.id(),
+            endpoint.bound_sockets(),
+            clients.len()
+        );
+        tokio::signal::ctrl_c().await.map_err(|error| error.to_string())?;
+        tracing::info!("остановка");
+        endpoint.close().await;
+        Ok::<(), String>(())
+    })
 }
 
 /// Вход игры → свежий `id_token` → проверка, как у службы комнат.

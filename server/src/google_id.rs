@@ -114,6 +114,35 @@ impl GoogleKeys {
     }
 }
 
+/// Проверка входа для службы: `id_token` → `sub`. В тестах службы подменяется.
+pub trait Verify: Send + Sync + 'static {
+    /// Блокирует поток (может скачивать ключи Google): звать из `spawn_blocking`.
+    fn verify(&self, token: &str) -> Result<String, IdError>;
+}
+
+/// Проверка ключами Google для клиентов игры `audiences`.
+pub struct Google {
+    cache: std::sync::Mutex<KeyCache>,
+    audiences: Vec<String>,
+}
+
+impl Google {
+    pub fn new(audiences: Vec<String>) -> Self {
+        Self {
+            cache: std::sync::Mutex::new(KeyCache::new()),
+            audiences,
+        }
+    }
+}
+
+impl Verify for Google {
+    fn verify(&self, token: &str) -> Result<String, IdError> {
+        let audiences: Vec<&str> = self.audiences.iter().map(String::as_str).collect();
+        let mut cache = self.cache.lock().map_err(|_| IdError::KeysUnavailable("кэш ключей отравлен".into()))?;
+        cache.verify(token, &audiences).map(|identity| identity.sub)
+    }
+}
+
 /// Длина «заголовок.полезная часть» — то, что подписано.
 fn header_and_payload_len(token: &str) -> usize {
     token.rfind('.').unwrap_or(token.len())
