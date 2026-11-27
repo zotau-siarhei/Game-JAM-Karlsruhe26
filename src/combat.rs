@@ -83,6 +83,13 @@ impl Health {
         self.current = (self.current + amount.max(0.0)).clamp(0.0, self.max);
     }
 
+    /// Поднимает подбитого: здоровье `amount`, не выше максимума. Только для погибшего.
+    pub fn revive(&mut self, amount: f32) {
+        if self.is_dead() {
+            self.current = amount.clamp(0.0, self.max);
+        }
+    }
+
     /// Доля оставшегося здоровья от 0 до 1.
     pub fn fraction(&self) -> f32 {
         if self.max <= 0.0 {
@@ -195,10 +202,15 @@ pub struct Heal {
 }
 
 /// Применяет лечение. Стоит в `GameSet::Damage`: после ремонта и подбора аптечек, до урона.
-pub fn apply_heal(mut heals: MessageReader<Heal>, mut targets: Query<&mut Health>) {
+/// Подбитый луноход (`coop::Downed`) лечение поднимает: так его поднимает ремонт напарника.
+pub fn apply_heal(mut heals: MessageReader<Heal>, mut targets: Query<(&mut Health, Has<crate::coop::Downed>)>) {
     for heal in heals.read() {
-        if let Ok(mut health) = targets.get_mut(heal.target) {
-            health.heal(heal.amount);
+        if let Ok((mut health, downed)) = targets.get_mut(heal.target) {
+            if downed && health.is_dead() {
+                health.revive(heal.amount);
+            } else {
+                health.heal(heal.amount);
+            }
         }
     }
 }
@@ -365,7 +377,7 @@ impl Immortal {
     }
 }
 
-fn apply_damage(
+pub(crate) fn apply_damage(
     mut commands: Commands,
     immortal: Option<Res<Immortal>>,
     difficulty: Option<Res<crate::difficulty::RunDifficulty>>,
@@ -479,6 +491,18 @@ mod tests {
         assert!(blast_distance(body, under, false) > 10.0);
         // Сверху — как у всех.
         assert_eq!(blast_distance(body, Vec3::new(0.0, 14.0, 0.0), true), 4.0);
+    }
+
+    #[test]
+    fn пуля_игрока_не_ранит_напарника_а_свой_взрыв_ранит_его_как_самого_стрелявшего() {
+        use super::*;
+        // Пуля пролетает сквозь луноход своей команды: напарника она не задевает.
+        assert!(!Team::Player.hostile_to(Team::Player));
+        assert!(Team::Player.hostile_to(Team::Enemy));
+        // Взрыв напарника — та же малая доля, что и по самому стрелявшему.
+        let to_mate = explosion_damage_to(Team::Player, Team::Player, 1.4, 5.0, 2.0);
+        assert!(to_mate > 0.0);
+        assert!((to_mate - blast_damage(1.4, 5.0, 2.0, true)).abs() < 1e-4);
     }
 
     #[test]

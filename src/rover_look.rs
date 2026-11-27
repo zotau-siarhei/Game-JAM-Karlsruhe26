@@ -15,6 +15,9 @@
 //! больше, чем быстрее едет луноход. С потерей здоровья корпус покрывается копотью, а ниже
 //! половины здоровья луноход дымит, тем гуще, чем меньше здоровья осталось. Частиц — по доле
 //! ступени качества.
+//!
+//! Луноходы игроков различаются цветом: материалы игрока — копии исходных, перекрашенные
+//! [`player_paint`] (`paint_rovers`). Первый игрок — исходный облик.
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -24,6 +27,7 @@ use bevy_hanabi::prelude::*;
 
 use crate::combat::Health;
 use crate::models::{FallbackSpawner, Models};
+use crate::player::{Player, player_color};
 use crate::quality::Quality;
 use crate::rover::{MAX_FORWARD_SPEED, RIDE_HEIGHT, ROVER_SCALE, Rover, RoverMotion};
 use crate::terrain::Terrain;
@@ -110,10 +114,76 @@ impl Plugin for RoverLookPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             Update,
-            (attach_look, run_tracks, fit_suspension, emit_dust_and_smoke, apply_soot)
+            (attach_look, paint_rovers, run_tracks, fit_suspension, emit_dust_and_smoke, apply_soot)
                 .chain()
                 .in_set(crate::frame::GameSet::Presentation),
         );
+    }
+}
+
+/// Материал лунохода игрока из исходного материала модели или запасного облика: единственное место,
+/// где игроки получают свой облик. Сейчас — подкраска цветом игрока, позже — текстура-скин.
+/// Флаги материала не меняются: класс конвейера тот же, прогрев шейдеров его уже собрал.
+pub fn player_paint(player: Player, original: &StandardMaterial) -> StandardMaterial {
+    let mut painted = original.clone();
+    if player.0 > 0 {
+        let tint = Color::WHITE.mix(&player_color(player), 0.7).to_linear();
+        let base = original.base_color.to_linear();
+        painted.base_color = Color::LinearRgba(LinearRgba::new(
+            base.red * tint.red,
+            base.green * tint.green,
+            base.blue * tint.blue,
+            base.alpha,
+        ));
+    }
+    painted
+}
+
+/// Меш лунохода уже в материале своего игрока: копоть трогает только такие.
+#[derive(Component)]
+struct Painted;
+
+/// Перекрашенные материалы: по игроку и исходному материалу. Модель одна на всех луноходов,
+/// поэтому копия для игрока создаётся один раз.
+#[derive(Default)]
+struct Paints(HashMap<(Player, AssetId<StandardMaterial>), Handle<StandardMaterial>>);
+
+/// Ставит мешам лунохода материалы его игрока, как только меши появились (модель грузится позже
+/// лунохода). Первому игроку — исходные материалы. Меш во вспышке попадания ждёт её конца.
+fn paint_rovers(
+    mut commands: Commands,
+    rovers: Query<(Entity, &Player), With<Rover>>,
+    children: Query<&Children>,
+    mut meshes: Query<
+        &mut MeshMaterial3d<StandardMaterial>,
+        (Without<Painted>, Without<crate::combat::FlashedMesh>),
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut paints: Local<Paints>,
+) {
+    for (rover, player) in &rovers {
+        for entity in children.iter_descendants(rover) {
+            let Ok(mut material) = meshes.get_mut(entity) else {
+                continue;
+            };
+            if player.0 > 0 {
+                let id = material.id();
+                let handle = match paints.0.get(&(*player, id)) {
+                    Some(handle) => handle.clone(),
+                    None => {
+                        let Some(original) = materials.get(id) else {
+                            continue;
+                        };
+                        let painted = player_paint(*player, original);
+                        let handle = materials.add(painted);
+                        paints.0.insert((*player, id), handle.clone());
+                        handle
+                    }
+                };
+                material.0 = handle;
+            }
+            commands.entity(entity).try_insert(Painted);
+        }
     }
 }
 
@@ -455,16 +525,16 @@ pub fn suspension_pose(front: f32, back: f32, length: f32) -> (f32, f32) {
 fn fit_suspension(
     time: Res<Time>,
     terrain: Res<Terrain>,
-    rover: Query<&Transform, With<Rover>>,
-    mut frames: Query<(&TrackSide, &mut Transform), Without<Rover>>,
+    rovers: Query<&Transform, With<Rover>>,
+    mut frames: Query<(&TrackSide, &ChildOf, &mut Transform), Without<Rover>>,
 ) {
-    let Some(rover) = rover.iter().next() else {
-        return;
-    };
-    let to_local = rover.compute_affine().inverse();
     let reach = TRACK_HALF_STRAIGHT + TRACK_RADIUS * 0.5;
     let blend = 1.0 - (-SUSPENSION_SMOOTHING * time.delta_secs()).exp();
-    for (side, mut frame) in &mut frames {
+    for (side, parent, mut frame) in &mut frames {
+        let Ok(rover) = rovers.get(parent.parent()) else {
+            continue;
+        };
+        let to_local = rover.compute_affine().inverse();
         // Высота земли под концом блока над землёй корпуса, в метрах мира.
         let ground = |z: f32| {
             let world = rover.transform_point(Vec3::new(side.0 * TRACK_X, -RIDE_HEIGHT, z));
@@ -485,27 +555,34 @@ fn emit_dust_and_smoke(
     quality: Res<Quality>,
     pools: Res<crate::lava::LavaPools>,
     puddles: Res<crate::puddles::Puddles>,
-    rover: Query<(&RoverMotion, &Health, &Transform), With<Rover>>,
-    mut dust: Query<&mut EffectSpawner, (With<DustEmitter>, Without<SmokeEmitter>)>,
-    mut smoke: Query<&mut EffectSpawner, (With<SmokeEmitter>, Without<DustEmitter>)>,
+    rovers: Query<(&RoverMotion, &Health, &Transform), With<Rover>>,
+    mut dust: Query<(&ChildOf, &mut EffectSpawner), (With<DustEmitter>, Without<SmokeEmitter>)>,
+    mut smoke: Query<(&ChildOf, &mut EffectSpawner), (With<SmokeEmitter>, Without<DustEmitter>)>,
 ) {
-    let Some((motion, health, transform)) = rover.iter().next() else {
-        return;
-    };
     let share = quality.particle_share();
-    let dusty = *quality != Quality::Low
-        && !crate::lava::is_lava(&pools, transform.translation)
-        && !puddles.at(transform.translation.xz());
+    let dusty = |transform: &Transform| {
+        *quality != Quality::Low
+            && !crate::lava::is_lava(&pools, transform.translation)
+            && !puddles.at(transform.translation.xz())
+    };
     let set = |spawner: &mut EffectSpawner, rate: f32| {
         let count = rate * share * EMIT_PERIOD;
         if spawner.settings.count() != count.into() {
             spawner.settings.set_count(count.into());
         }
     };
-    for mut spawner in &mut dust {
-        set(&mut spawner, if dusty { dust_rate(motion.speed) } else { 0.0 });
+    // Эмиттеры — дети своего лунохода: пыль по его скорости, дым по его здоровью. Подбитый дымит
+    // в полную силу: здоровье у него ноль.
+    for (parent, mut spawner) in &mut dust {
+        let Ok((motion, _, transform)) = rovers.get(parent.parent()) else {
+            continue;
+        };
+        set(&mut spawner, if dusty(transform) { dust_rate(motion.speed) } else { 0.0 });
     }
-    for mut spawner in &mut smoke {
+    for (parent, mut spawner) in &mut smoke {
+        let Ok((_, health, _)) = rovers.get(parent.parent()) else {
+            continue;
+        };
         set(&mut spawner, smoke_rate(health.fraction()));
     }
 }
@@ -513,68 +590,71 @@ fn emit_dust_and_smoke(
 /// Копоть: материалы корпуса и гусениц темнеют по доле потерянного здоровья. Материалы
 /// модели появляются, когда она загрузится, поэтому новые подхватываются по ходу.
 fn apply_soot(
-    rover: Query<(Entity, &Health), With<Rover>>,
+    rovers: Query<(Entity, &Health), With<Rover>>,
     children: Query<&Children>,
-    meshes: Query<&MeshMaterial3d<StandardMaterial>>,
+    meshes: Query<&MeshMaterial3d<StandardMaterial>, With<Painted>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut soot: Local<Soot>,
+    mut soots: Local<HashMap<Entity, Soot>>,
 ) {
-    let Some((rover, health)) = rover.iter().next() else {
-        return;
-    };
-    let mut found = false;
-    for entity in children.iter_descendants(rover) {
-        let Ok(material) = meshes.get(entity) else {
-            continue;
-        };
-        let id = material.id();
-        if !soot.base.contains_key(&id)
-            && let Some(loaded) = materials.get(id)
-        {
-            soot.base.insert(id, loaded.base_color);
-            found = true;
+    // У каждого игрока свои материалы (`paint_rovers`): копоть одного не пачкает другого.
+    for (rover, health) in &rovers {
+        let soot = soots.entry(rover).or_default();
+        let mut found = false;
+        for entity in children.iter_descendants(rover) {
+            let Ok(material) = meshes.get(entity) else {
+                continue;
+            };
+            let id = material.id();
+            if !soot.base.contains_key(&id)
+                && let Some(loaded) = materials.get(id)
+            {
+                soot.base.insert(id, loaded.base_color);
+                found = true;
+            }
         }
-    }
-    let share = soot_share(health.fraction());
-    if !found && (share - soot.applied).abs() < SOOT_STEP && (share > 0.0 || soot.applied == 0.0) {
-        return;
-    }
-    soot.applied = share;
-    for (id, base) in &soot.base {
-        if let Some(mut material) = materials.get_mut(*id) {
-            material.base_color = base.mix(&SOOT_COLOR, share);
+        let share = soot_share(health.fraction());
+        if !found && (share - soot.applied).abs() < SOOT_STEP && (share > 0.0 || soot.applied == 0.0) {
+            continue;
+        }
+        soot.applied = share;
+        for (id, base) in &soot.base {
+            if let Some(mut material) = materials.get_mut(*id) {
+                material.base_color = base.mix(&SOOT_COLOR, share);
+            }
         }
     }
 }
 
 /// Считает путь лент по движению лунохода и раскладывает грунтозацепы по контуру.
 fn run_tracks(
-    mut rover: Query<(&Transform, &mut TrackDrive), With<Rover>>,
-    sides: Query<&TrackSide>,
+    mut rovers: Query<(&Transform, &mut TrackDrive), With<Rover>>,
+    sides: Query<(&TrackSide, &ChildOf)>,
     mut grousers: Query<(&ChildOf, &Grouser, &mut Transform), Without<Rover>>,
 ) {
-    let Some((transform, mut drive)) = rover.iter_mut().next() else {
-        return;
-    };
-    let position = transform.translation;
-    let forward = transform.forward().as_vec3();
-    if let Some((last_position, last_forward)) = drive.last {
-        let step = (position - last_position).dot(forward);
-        let flat = |v: Vec3| Vec2::new(v.x, v.z).normalize_or_zero();
-        // Поворот влево — против часовой стрелки сверху: курс растёт.
-        let turn = -flat(last_forward).angle_to(flat(forward));
-        if step.abs() < MAX_STEP {
-            let travel = track_travel(step, turn, TRACK_X);
-            drive.travel[0] += travel[0];
-            drive.travel[1] += travel[1];
+    for (transform, mut drive) in &mut rovers {
+        let position = transform.translation;
+        let forward = transform.forward().as_vec3();
+        if let Some((last_position, last_forward)) = drive.last {
+            let step = (position - last_position).dot(forward);
+            let flat = |v: Vec3| Vec2::new(v.x, v.z).normalize_or_zero();
+            // Поворот влево — против часовой стрелки сверху: курс растёт.
+            let turn = -flat(last_forward).angle_to(flat(forward));
+            if step.abs() < MAX_STEP {
+                let travel = track_travel(step, turn, TRACK_X);
+                drive.travel[0] += travel[0];
+                drive.travel[1] += travel[1];
+            }
         }
+        drive.last = Some((position, forward));
     }
-    drive.last = Some((position, forward));
 
     let length = track_length(TRACK_HALF_STRAIGHT, TRACK_RADIUS);
     let spacing = length / GROUSERS as f32;
     for (parent, grouser, mut transform) in &mut grousers {
-        let Ok(side) = sides.get(parent.parent()) else {
+        let Ok((side, frame)) = sides.get(parent.parent()) else {
+            continue;
+        };
+        let Ok((_, drive)) = rovers.get(frame.parent()) else {
             continue;
         };
         let travel = drive.travel[if side.0 < 0.0 { 0 } else { 1 }];

@@ -16,6 +16,8 @@ use crate::combat::{Collider, Damage, Health, Team};
 use crate::enemy::{Enemy, EnemyKind, INTERCEPTOR_SPEED, SpawnEnemy, SpawnPlace};
 use crate::frame::{GameSet, RunMessages};
 use crate::rng::GameRng;
+use crate::coop::{Downed, TargetRovers, nearest_target};
+use crate::player::Player;
 use crate::rover::{Impact, Rover, RoverMotion};
 use crate::run::WorldRebuilt;
 use crate::steering::Steering;
@@ -187,12 +189,13 @@ fn reset_flight(mut rebuilt: MessageReader<WorldRebuilt>, mut flight: ResMut<Fli
 fn track_flight(
     time: Res<Time>,
     mut flight: ResMut<Flight>,
-    rover: Query<(&Transform, &Health), With<Rover>>,
+    rover: Query<(&Transform, &Health, &Player), (With<Rover>, Without<Downed>)>,
     enemies: Query<&Transform, (With<Enemy>, Without<Interceptor>)>,
     mut started: MessageWriter<InterceptStarted>,
 ) {
     flight.started = false;
-    let Some((rover, health)) = rover.iter().next() else {
+    // Бегство одно на забег: следится за неподбитым луноходом с меньшим номером игрока.
+    let Some((rover, health, _)) = rover.iter().filter(|(_, h, _)| !h.is_dead()).min_by_key(|(_, _, p)| **p).or(rover.iter().next()) else {
         return;
     };
     if health.is_dead() {
@@ -377,13 +380,12 @@ pub fn gadfly_step(state: Gadfly, dt: f32, rover: Vec3, near: bool) -> Gadfly {
 /// Ведёт оводов: круг, разгон на месте лицом к луноходу, рывок по прямой без упреждения, отход.
 pub fn drive_gadflies(
     time: Res<Time>,
-    rover: Query<(&Transform, &Health), With<Rover>>,
+    rovers: TargetRovers,
     mut drones: Query<(&Transform, &GroundVehicle, &mut Steering, &mut Gadfly), Without<Rover>>,
 ) {
     let dt = time.delta_secs();
-    let rover = rover.iter().next().filter(|(_, health)| !health.is_dead());
     for (transform, vehicle, mut steering, mut gadfly) in &mut drones {
-        let Some((rover, _)) = rover else {
+        let Some((_, rover, _, _)) = nearest_target(transform.translation, &rovers) else {
             steering.speed = 0.0;
             continue;
         };
@@ -501,13 +503,17 @@ fn lead_point(rover: Vec3, velocity: Vec3, me: Vec3) -> Vec3 {
 pub fn drive_interceptors(
     time: Res<Time>,
     flight: Res<Flight>,
-    rover: Query<(&Transform, &RoverMotion, &Health), With<Rover>>,
+    rover: Query<(&Transform, &RoverMotion, &Health), (With<Rover>, Without<Downed>)>,
     mut interceptors: Query<(&Transform, &GroundVehicle, &mut Steering, &mut Interceptor), (Without<Rover>, Without<Gadfly>)>,
 ) {
     let dt = time.delta_secs();
-    let rover = rover.iter().next().filter(|(_, _, health)| !health.is_dead());
     for (transform, vehicle, mut steering, mut interceptor) in &mut interceptors {
-        let Some((rover, motion, _)) = rover else {
+        let here = transform.translation.xz();
+        let nearest = rover
+            .iter()
+            .filter(|(_, _, health)| !health.is_dead())
+            .min_by(|a, b| a.0.translation.xz().distance(here).total_cmp(&b.0.translation.xz().distance(here)));
+        let Some((rover, motion, _)) = nearest else {
             steering.speed = 0.0;
             continue;
         };
@@ -573,7 +579,7 @@ fn segment_contact(center: Vec2, forward: Vec2, rover: Vec2, rover_radius: f32) 
 /// на время упирается в потолок, перехватчик выталкивается и уходит на новый заход.
 #[allow(clippy::type_complexity)]
 pub fn ram_by_interceptors(
-    mut rover: Query<(Entity, &Transform, &Collider, &Health, &mut RoverMotion, &mut Impact), With<Rover>>,
+    mut rovers: Query<(Entity, &Transform, &Collider, &Health, &mut RoverMotion, &mut Impact), (With<Rover>, Without<Downed>)>,
     mut interceptors: Query<
         (Entity, &mut Transform, &GroundVehicle, &mut Interceptor, Option<&mut Gadfly>),
         Without<Rover>,
@@ -581,47 +587,46 @@ pub fn ram_by_interceptors(
     mut damage: MessageWriter<Damage>,
     mut hits: MessageWriter<InterceptorHit>,
 ) {
-    let Some((entity, rover, collider, health, mut motion, mut impact)) = rover.iter_mut().next() else {
-        return;
-    };
-    if health.is_dead() {
-        return;
-    }
-    let center = Vec2::new(rover.translation.x, rover.translation.z);
-    for (drone, mut transform, vehicle, mut interceptor, gadfly) in &mut interceptors {
-        let me = Vec2::new(transform.translation.x, transform.translation.z);
-        let forward = vehicle.forward();
-        let forward = Vec2::new(forward.x, forward.z).normalize_or(Vec2::NEG_Y);
-        let Some((normal, depth)) = segment_contact(me, forward, center, collider.radius) else {
+    for (entity, rover, collider, health, mut motion, mut impact) in &mut rovers {
+        if health.is_dead() {
             continue;
-        };
-        if depth > 0.0 {
-            transform.translation += Vec3::new(normal.x, 0.0, normal.y) * depth;
         }
-        // Овод бьёт только в рывке, потом отходит; перехватчик — в атаке, потом отскакивает.
-        if let Some(mut gadfly) = gadfly {
-            if !matches!(*gadfly, Gadfly::Dash { .. }) {
+        let center = Vec2::new(rover.translation.x, rover.translation.z);
+        for (drone, mut transform, vehicle, mut interceptor, gadfly) in &mut interceptors {
+            let me = Vec2::new(transform.translation.x, transform.translation.z);
+            let forward = vehicle.forward();
+            let forward = Vec2::new(forward.x, forward.z).normalize_or(Vec2::NEG_Y);
+            let Some((normal, depth)) = segment_contact(me, forward, center, collider.radius) else {
                 continue;
+            };
+            if depth > 0.0 {
+                transform.translation += Vec3::new(normal.x, 0.0, normal.y) * depth;
             }
-            *gadfly = Gadfly::Retreat(balance::GADFLY_RETREAT);
-        } else if interceptor.behaviour != Behaviour::Attack {
-            continue;
-        } else {
-            interceptor.behaviour = Behaviour::Recoil(balance::RAM_COOLDOWN);
+            // Овод бьёт только в рывке, потом отходит; перехватчик — в атаке, потом отскакивает.
+            if let Some(mut gadfly) = gadfly {
+                if !matches!(*gadfly, Gadfly::Dash { .. }) {
+                    continue;
+                }
+                *gadfly = Gadfly::Retreat(balance::GADFLY_RETREAT);
+            } else if interceptor.behaviour != Behaviour::Attack {
+                continue;
+            } else {
+                interceptor.behaviour = Behaviour::Recoil(balance::RAM_COOLDOWN);
+            }
+            motion.speed *= balance::HIT_SPEED_KEEP;
+            impact.hit();
+            damage.write(Damage {
+                target: entity,
+                amount: enemy_damage::INTERCEPTOR_RAM,
+                source_team: Team::Enemy,
+            });
+            let at = center + normal * collider.radius;
+            hits.write(InterceptorHit {
+                position: Vec3::new(at.x, rover.translation.y, at.y),
+                prongs: prong_tips(&transform),
+                drone,
+            });
         }
-        motion.speed *= balance::HIT_SPEED_KEEP;
-        impact.hit();
-        damage.write(Damage {
-            target: entity,
-            amount: enemy_damage::INTERCEPTOR_RAM,
-            source_team: Team::Enemy,
-        });
-        let at = center + normal * collider.radius;
-        hits.write(InterceptorHit {
-            position: Vec3::new(at.x, rover.translation.y, at.y),
-            prongs: prong_tips(&transform),
-            drone,
-        });
     }
 }
 
@@ -689,12 +694,16 @@ fn spawn_zaps(
     mut hits: MessageReader<InterceptorHit>,
     assets: Res<crate::shock::ShockAssets>,
     material: Res<ZapAssets>,
-    rover: Query<&Transform, With<Rover>>,
+    rovers: Query<&Transform, With<Rover>>,
 ) {
-    let Some(rover) = rover.iter().next() else {
-        return;
-    };
     for (n, hit) in hits.read().enumerate() {
+        // Молния бьёт в луноход, которого коснулся дрон: ближайший к месту удара.
+        let Some(rover) = rovers
+            .iter()
+            .min_by(|a, b| a.translation.distance(hit.position).total_cmp(&b.translation.distance(hit.position)))
+        else {
+            continue;
+        };
         for (i, from) in hit.prongs.into_iter().enumerate() {
             let reach = from.with_y(0.0).distance(rover.translation.with_y(0.0));
             if reach > ZAP_REACH {
@@ -777,7 +786,10 @@ fn draw_zaps(
         if let Ok(drone) = drones.get(zap.drone) {
             zap.from = prong_tips(drone)[zap.prong];
         }
-        if let Ok(rover) = rover.single() {
+        if let Some(rover) = rover
+            .iter()
+            .min_by(|a, b| a.translation.distance(zap.to).total_cmp(&b.translation.distance(zap.to)))
+        {
             zap.to = zap_target(rover, zap.from);
         }
         let axis = zap.to - zap.from;
@@ -812,15 +824,15 @@ fn draw_zaps(
 /// Уехавшие перехватчики исчезают за [`balance::LEAVE_DISTANCE`].
 fn remove_departed(
     mut commands: Commands,
-    rover: Query<&Transform, With<Rover>>,
+    rovers: Query<&Transform, With<Rover>>,
     interceptors: Query<(Entity, &Transform, &Interceptor)>,
 ) {
-    let Some(rover) = rover.iter().next() else {
+    if rovers.is_empty() {
         return;
-    };
+    }
     for (entity, transform, interceptor) in &interceptors {
         if interceptor.behaviour == Behaviour::Leave
-            && transform.translation.distance(rover.translation) > balance::LEAVE_DISTANCE
+            && rovers.iter().all(|rover| transform.translation.distance(rover.translation) > balance::LEAVE_DISTANCE)
         {
             commands.entity(entity).try_despawn();
         }

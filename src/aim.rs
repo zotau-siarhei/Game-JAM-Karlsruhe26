@@ -1,6 +1,7 @@
 //! Прицел: точка на поверхности рельефа под курсором и маркер-кольцо в ней.
 //!
-//! Оружие берёт цель из ресурса `AimPoint`. Точка ищется шагом по лучу из камеры над картой
+//! Прицел своего лунохода — компонент `AimPoint` у `LocalPlayer`; оружие берёт цель из
+//! `PlayerInput::aim`, куда её переписывает `player::write_local_input`. Точка ищется шагом по лучу из камеры над картой
 //! высот, поэтому на склоне и на дне кратера она лежит там, где поверхность видна под курсором.
 
 use bevy::camera::visibility::NoFrustumCulling;
@@ -9,7 +10,7 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::camera::GameCamera;
 use crate::frame::GameSet;
-use crate::rover::Rover;
+use crate::player::LocalPlayer;
 use crate::run::GameState;
 use crate::terrain::Terrain;
 
@@ -49,8 +50,8 @@ const MARKER_LIMIT_COLOR: Color = Color::srgb(1.0, 0.55, 0.1);
 /// Цвет маркера, когда прицел стиком поймал врага.
 const MARKER_LOCKED_COLOR: Color = Color::srgb(1.0, 0.15, 0.1);
 
-/// Точка прицела на поверхности рельефа.
-#[derive(Resource, Clone, Copy, Debug, Default)]
+/// Точка прицела на поверхности рельефа: компонент лунохода.
+#[derive(Component, Clone, Copy, Debug, Default)]
 pub struct AimPoint {
     /// Точка на поверхности, куда ударит оружие.
     pub position: Vec3,
@@ -77,8 +78,7 @@ pub struct AimPlugin;
 
 impl Plugin for AimPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AimPoint>()
-            .add_systems(Startup, (spawn_marker, confine_cursor))
+        app.add_systems(Startup, (spawn_marker, confine_cursor))
             .add_systems(
                 Update,
                 (
@@ -156,13 +156,12 @@ fn confine_cursor(mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>) {
 /// С геймпада прицел ставит правый стик (`stick_aim::aim_with_stick`), курсор не трогает его.
 pub fn update_aim_point(
     device: Res<crate::gamepad::InputDevice>,
-    mut aim: ResMut<AimPoint>,
     terrain: Res<Terrain>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &Transform), With<GameCamera>>,
-    rover: Single<&Transform, With<Rover>>,
-    targeting: Res<crate::airstrike::Targeting>,
+    rover: Single<(&Transform, &mut AimPoint, &crate::airstrike::Targeting), (With<LocalPlayer>, Without<GameCamera>)>,
 ) {
+    let (rover, mut aim, targeting) = rover.into_inner();
     if device.stick() {
         return;
     }
@@ -222,8 +221,7 @@ fn spawn_marker(
 fn update_marker(
     state: Res<State<GameState>>,
     device: Res<crate::gamepad::InputDevice>,
-    aim: Res<AimPoint>,
-    weapon: Res<crate::weapons::CurrentWeapon>,
+    local: Single<(&AimPoint, &crate::weapons::CurrentWeapon), With<LocalPlayer>>,
     terrain: Res<Terrain>,
     materials: Res<MarkerMaterials>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -241,6 +239,7 @@ fn update_marker(
     mut drawn_at: Local<Option<Vec3>>,
 ) {
     let (mut transform, mesh, mut material, mut visibility) = marker.into_inner();
+    let (aim, weapon) = *local;
     let mortar = *state.get() == GameState::Playing
         && (*weapon == crate::weapons::CurrentWeapon::Mortar || device.stick());
     visibility.set_if_neq(if mortar {

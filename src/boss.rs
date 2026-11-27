@@ -22,6 +22,7 @@ use crate::obstacles::Obstacle;
 use crate::pickups::{SpawnCrate, SpawnUpgrade};
 use crate::rng::GameRng;
 use crate::rockets::FireRocket;
+use crate::coop::{TargetRovers, group_center, nearest_target};
 use crate::rover::Rover;
 use crate::run::RunScoped;
 use crate::terrain::Terrain;
@@ -289,9 +290,13 @@ fn start_warning(
     mut commands: Commands,
     mut requests: MessageReader<SpawnBoss>,
     mut dice: ResMut<GameRng>,
-    rover: Single<&Transform, With<Rover>>,
+    rovers: TargetRovers,
     present: Query<(), Or<(With<Boss>, With<BossWarning>)>>,
 ) {
+    // Босс высаживается у группы: в одиночной игре — у лунохода.
+    let Some(center) = group_center(&rovers) else {
+        return;
+    };
     let mut busy = !present.is_empty();
     for _ in requests.read() {
         if busy {
@@ -299,7 +304,7 @@ fn start_warning(
         }
         busy = true;
         let angle = dice.range(0.0, TAU);
-        let landing = rover.translation + Vec3::new(angle.cos(), 0.0, angle.sin()) * LANDING_DISTANCE;
+        let landing = center + Vec3::new(angle.cos(), 0.0, angle.sin()) * LANDING_DISTANCE;
         commands
             .spawn((
                 BossWarning {
@@ -335,10 +340,12 @@ fn run_warning(
     time: Res<Time>,
     assets: Res<BossAssets>,
     threat: Res<Threat>,
+    players: Res<crate::player::PlayerCount>,
     terrain: Res<Terrain>,
     mut models: Models,
     mut warnings: Query<(Entity, &mut BossWarning, &mut Visibility)>,
 ) {
+    let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players.0);
     for (entity, mut warning, mut visibility) in &mut warnings {
         warning.remaining -= time.delta_secs();
         *visibility = if (warning.remaining * 6.0).fract() < 0.6 {
@@ -352,7 +359,7 @@ fn run_warning(
         commands.entity(entity).despawn();
         let mut landing = warning.landing;
         landing.y = terrain.height_at(landing.x, landing.z) + RIDE_HEIGHT + FALL_HEIGHT;
-        spawn_boss(&mut commands, &assets, &mut models, landing, boss_health(threat.value()));
+        spawn_boss(&mut commands, &assets, &mut models, landing, boss_health(threat.value()) * scale);
         spawn_health_bar(&mut commands);
     }
 }
@@ -504,8 +511,8 @@ fn fall(
     mut commands: Commands,
     time: Res<Time>,
     terrain: Res<Terrain>,
-    rover: Single<&Transform, (With<Rover>, Without<Boss>)>,
-    mut bosses: Query<(Entity, &mut Transform, &mut Boss)>,
+    rovers: TargetRovers,
+    mut bosses: Query<(Entity, &mut Transform, &mut Boss), Without<Rover>>,
     mut explosions: MessageWriter<Explosion>,
 ) {
     for (entity, mut transform, mut boss) in &mut bosses {
@@ -527,7 +534,8 @@ fn fall(
             power: LANDING_BLAST.1,
             source_team: Team::Enemy,
         });
-        let heading = vehicle::heading_towards(rover.translation - transform.translation);
+        let target = nearest_target(transform.translation, &rovers).map_or(Vec3::ZERO, |t| t.1.translation);
+        let heading = vehicle::heading_towards(target - transform.translation);
         transform.rotation = Quat::from_rotation_y(heading);
         commands.entity(entity).try_insert((
             GroundVehicle::new(heading, RIDE_HEIGHT, Vec2::new(BODY.x, BODY.z) * 0.4),
@@ -547,16 +555,20 @@ fn ram_hits(distance: f32, rover_radius: f32) -> bool {
 fn fight(
     time: Res<Time>,
     mut dice: ResMut<GameRng>,
-    rover: Single<(Entity, &Transform, &Health, &Collider), (With<Rover>, Without<Boss>)>,
-    mut bosses: Query<(&Transform, &mut GroundVehicle, &mut Boss)>,
+    rovers: TargetRovers,
+    mut bosses: Query<(&Transform, &mut GroundVehicle, &mut Boss), Without<Rover>>,
     mut shells: MessageWriter<FireShell>,
     mut rockets: MessageWriter<FireRocket>,
     mut damage: MessageWriter<Damage>,
 ) {
-    let (rover_entity, rover, rover_health, rover_collider) = *rover;
     let dt = time.delta_secs();
     for (transform, mut vehicle, mut boss) in &mut bosses {
         let me = transform.translation;
+        // Цель — ближайший живой неподбитый луноход. Нет такого — стоит.
+        let Some((rover_entity, rover, rover_health, rover_collider)) = nearest_target(me, &rovers) else {
+            vehicle.speed = 0.0;
+            continue;
+        };
         let to_rover = (rover.translation - me).with_y(0.0);
         let face = vehicle::heading_towards(to_rover);
         match boss.phase {

@@ -315,55 +315,56 @@ pub struct Rammed {
 /// поворачивает его от себя: крупное — сильнее.
 fn ram_obstacles(
     mut commands: Commands,
-    rover: Single<(&mut Transform, &mut RoverMotion, Option<&Collider>), With<Rover>>,
+    mut rovers: Query<(&mut Transform, &mut RoverMotion, Option<&Collider>), With<Rover>>,
     grid: Res<ObstacleGrid>,
     obstacles: Query<(Entity, &Obstacle, &Health), Without<Enemy>>,
     mut damages: MessageWriter<Damage>,
     mut rammed: MessageWriter<Rammed>,
 ) {
-    let (mut transform, mut motion, collider) = rover.into_inner();
-    let radius = collider.map_or(DEFAULT_VEHICLE_RADIUS, |c| c.radius);
-    let mut p = Vec2::new(transform.translation.x, transform.translation.z);
-    let near: Vec<Entity> = grid.near(p, radius).collect();
-    for (entity, obstacle, health) in near.into_iter().filter_map(|e| obstacles.get(e).ok()) {
-        if health.is_dead() {
-            continue;
+    for (mut transform, mut motion, collider) in &mut rovers {
+        let radius = collider.map_or(DEFAULT_VEHICLE_RADIUS, |c| c.radius);
+        let mut p = Vec2::new(transform.translation.x, transform.translation.z);
+        let near: Vec<Entity> = grid.near(p, radius).collect();
+        for (entity, obstacle, health) in near.into_iter().filter_map(|e| obstacles.get(e).ok()) {
+            if health.is_dead() {
+                continue;
+            }
+            let (center, r) = obstacle.shape.bounds();
+            if center.distance_squared(p) > (r + radius).powi(2) {
+                continue;
+            }
+            let Some(push) = obstacle.shape.push_out(p, radius) else {
+                continue;
+            };
+            // Доля выталкивания и поворот от препятствия растут с его размером.
+            let weight = (0.1 + 0.06 * r).min(0.5);
+            p += push * weight;
+            if let Some(away) = push.try_normalize() {
+                let wanted = (-away.x).atan2(-away.y);
+                let diff = (wanted - motion.heading + PI).rem_euclid(TAU) - PI;
+                motion.heading += diff.clamp(-1.0, 1.0) * weight * 0.4;
+            }
+            motion.speed *= 1.0 - weight * 0.5;
+            commands
+                .entity(entity)
+                .try_remove::<Obstacle>()
+                .try_insert((
+                    crate::props::PropBlastFrom(transform.translation),
+                    crate::buildings::BlastFrom(transform.translation),
+                ));
+            damages.write(Damage {
+                target: entity,
+                amount: health.current + 1.0,
+                source_team: Team::Player,
+            });
+            rammed.write(Rammed {
+                position: Vec3::new(center.x, transform.translation.y, center.y),
+                radius: r,
+            });
         }
-        let (center, r) = obstacle.shape.bounds();
-        if center.distance_squared(p) > (r + radius).powi(2) {
-            continue;
-        }
-        let Some(push) = obstacle.shape.push_out(p, radius) else {
-            continue;
-        };
-        // Доля выталкивания и поворот от препятствия растут с его размером.
-        let weight = (0.1 + 0.06 * r).min(0.5);
-        p += push * weight;
-        if let Some(away) = push.try_normalize() {
-            let wanted = (-away.x).atan2(-away.y);
-            let diff = (wanted - motion.heading + PI).rem_euclid(TAU) - PI;
-            motion.heading += diff.clamp(-1.0, 1.0) * weight * 0.4;
-        }
-        motion.speed *= 1.0 - weight * 0.5;
-        commands
-            .entity(entity)
-            .try_remove::<Obstacle>()
-            .try_insert((
-                crate::props::PropBlastFrom(transform.translation),
-                crate::buildings::BlastFrom(transform.translation),
-            ));
-        damages.write(Damage {
-            target: entity,
-            amount: health.current + 1.0,
-            source_team: Team::Player,
-        });
-        rammed.write(Rammed {
-            position: Vec3::new(center.x, transform.translation.y, center.y),
-            radius: r,
-        });
+        transform.translation.x = p.x;
+        transform.translation.z = p.y;
     }
-    transform.translation.x = p.x;
-    transform.translation.z = p.y;
 }
 
 fn push_vehicles_out(

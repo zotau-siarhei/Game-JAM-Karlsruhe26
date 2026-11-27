@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 
 use crate::frame::GameSet;
+use crate::player::{InputWrite, LocalPlayer, Player, PlayerCount, PlayerInput};
 use crate::run::WorldRebuilt;
 use crate::waves::balance;
 use crate::terrain::Terrain;
@@ -39,9 +40,20 @@ const WHEEL_POINTS: [Vec2; 4] = [
     Vec2::new(0.6, 0.9),
 ];
 
-/// Луноход, которым управляет игрок.
+/// Луноход игрока. Чей он — [`Player`]; свой луноход устройства — [`LocalPlayer`].
 #[derive(Component, Default)]
 pub struct Rover;
+
+/// Место лунохода игрока на старте относительно начала координат (x, z), м: первый — в начале,
+/// остальные — по бокам и позади.
+pub fn start_offset(player: Player) -> Vec2 {
+    match player.0 {
+        0 => Vec2::ZERO,
+        1 => Vec2::new(-7.0, 6.0),
+        2 => Vec2::new(7.0, 6.0),
+        _ => Vec2::new(0.0, 12.0),
+    }
+}
 
 /// Состояние движения лунохода.
 #[derive(Component, Default, Debug)]
@@ -90,26 +102,50 @@ impl Plugin for RoverPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, spawn_rover)
             // Вне забега луноходом не управляют: в меню он спрятан и стоит на старте.
-            .add_systems(Update, (reset_impact.in_set(GameSet::Reset), drive_rover.in_set(GameSet::Input)));
+            .add_systems(
+                Update,
+                (reset_impact.in_set(GameSet::Reset), drive_rover.after(InputWrite).in_set(GameSet::Input)),
+            );
     }
 }
 
-/// Ставит луноход на поверхность в начале координат. Облик добавляет `rover_look`.
-fn spawn_rover(mut commands: Commands, terrain: Res<Terrain>) {
-    let up = terrain.normal_at(0.0, 0.0);
-    let y = terrain.height_at(0.0, 0.0) + RIDE_HEIGHT * ROVER_SCALE;
-    commands.spawn((
-        Rover,
-        RoverMotion {
-            up,
-            ..default()
-        },
-        Impact::default(),
-        Transform::from_xyz(0.0, y, 0.0)
-            .with_rotation(Quat::from_rotation_arc(Vec3::Y, up))
-            .with_scale(Vec3::splat(ROVER_SCALE)),
-        Visibility::default(),
-    ));
+/// Ставит луноходы всех игроков на поверхность у начала координат. Облик добавляет `rover_look`.
+/// У первого — [`LocalPlayer`], остальными в этом изменении управляет бот (`--players=N`).
+fn spawn_rover(mut commands: Commands, terrain: Res<Terrain>, count: Res<PlayerCount>) {
+    for index in 0..count.0 {
+        let player = Player(index);
+        let at = start_offset(player);
+        let up = terrain.normal_at(at.x, at.y);
+        let y = terrain.height_at(at.x, at.y) + RIDE_HEIGHT * ROVER_SCALE;
+        let mut rover = commands.spawn((
+            Rover,
+            player,
+            PlayerInput::default(),
+            (
+                crate::weapons::CurrentWeapon::default(),
+                crate::arsenal::Inventory::default(),
+                crate::arsenal::LastInventory::default(),
+                crate::arsenal::ScrollCooldown::default(),
+                crate::upgrades::WeaponLevels::default(),
+                crate::aim::AimPoint::default(),
+                crate::airstrike::Targeting::default(),
+            ),
+            RoverMotion {
+                up,
+                ..default()
+            },
+            Impact::default(),
+            Transform::from_xyz(at.x, y, at.y)
+                .with_rotation(Quat::from_rotation_arc(Vec3::Y, up))
+                .with_scale(Vec3::splat(ROVER_SCALE)),
+            Visibility::default(),
+        ));
+        if index == 0 {
+            rover.insert(LocalPlayer);
+        } else {
+            rover.insert(crate::coop::Bot::default());
+        }
+    }
 }
 
 /// Новый мир: замедление от удара прошлого забега снято.
@@ -120,13 +156,6 @@ fn reset_impact(mut rebuilt: MessageReader<WorldRebuilt>, mut rover: Query<&mut 
     for mut impact in &mut rover {
         impact.left = 0.0;
     }
-}
-
-/// Ось управления по двум клавишам с запасными стрелками: от -1 до 1.
-fn axis(keys: &ButtonInput<KeyCode>, plus: [KeyCode; 2], minus: [KeyCode; 2]) -> f32 {
-    let plus = keys.any_pressed(plus) as i32 as f32;
-    let minus = keys.any_pressed(minus) as i32 as f32;
-    plus - minus
 }
 
 /// Угол между курсом и целью, при котором стик крутит корпус в полную силу, рад.
@@ -147,28 +176,49 @@ pub fn steer_towards(heading: f32, target: Vec2) -> (f32, f32) {
     (throttle, turn)
 }
 
-/// Танковое управление с клавиатуры, езда по направлению левого стика геймпада, посадка на
-/// рельеф и наклон по склону.
+/// Езда каждого лунохода по его вводу: танковое управление с клавиатуры, езда по направлению
+/// стика, посадка на рельеф и наклон по склону. Подбитый луноход не едет, но садится на рельеф.
 pub fn drive_rover(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    pad: Res<crate::gamepad::PadInput>,
     terrain: Res<Terrain>,
-    rover: Single<(&mut Transform, &mut RoverMotion, Option<&SpeedFactor>, Option<&mut Impact>), With<Rover>>,
+    mut rovers: Query<
+        (
+            &mut Transform,
+            &mut RoverMotion,
+            &PlayerInput,
+            Option<&SpeedFactor>,
+            Option<&mut Impact>,
+            Has<crate::coop::Downed>,
+        ),
+        With<Rover>,
+    >,
 ) {
-    let (mut transform, mut motion, speed_factor, mut impact) = rover.into_inner();
     let dt = time.delta_secs();
-    let cap = speed_cap(speed_factor, impact.as_deref());
-    if let Some(impact) = impact.as_mut() {
-        impact.left = (impact.left - dt).max(0.0);
+    for (mut transform, mut motion, input, speed_factor, mut impact, downed) in &mut rovers {
+        let cap = speed_cap(speed_factor, impact.as_deref());
+        if let Some(impact) = impact.as_mut() {
+            impact.left = (impact.left - dt).max(0.0);
+        }
+        let (throttle, turn) = if downed {
+            (0.0, 0.0)
+        } else {
+            let (pad_throttle, pad_turn) = steer_towards(motion.heading, input.drive);
+            ((input.throttle + pad_throttle).clamp(-1.0, 1.0), (input.turn + pad_turn).clamp(-1.0, 1.0))
+        };
+        drive_one(&terrain, dt, cap, throttle, turn, &mut transform, &mut motion);
     }
+}
 
-    let mut throttle = axis(&keys, [KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
-    let mut turn = axis(&keys, [KeyCode::KeyA, KeyCode::ArrowLeft], [KeyCode::KeyD, KeyCode::ArrowRight]);
-    let (pad_throttle, pad_turn) = steer_towards(motion.heading, pad.drive_world);
-    throttle = (throttle + pad_throttle).clamp(-1.0, 1.0);
-    turn = (turn + pad_turn).clamp(-1.0, 1.0);
-
+/// Шаг езды одного лунохода с газом `throttle` и поворотом `turn` при потолке скорости `cap`.
+fn drive_one(
+    terrain: &Terrain,
+    dt: f32,
+    cap: f32,
+    throttle: f32,
+    turn: f32,
+    transform: &mut Transform,
+    motion: &mut RoverMotion,
+) {
     // Танковый поворот: A всегда крутит корпус против часовой стрелки, даже на заднем ходу.
     motion.heading += turn * TURN_SPEED * dt;
 

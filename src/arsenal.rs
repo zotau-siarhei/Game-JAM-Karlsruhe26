@@ -1,14 +1,16 @@
 //! Арсенал: что есть у лунохода, сколько осталось и какое оружие выбрано, плюс панель
 //! оружия внизу экрана.
 //!
-//! Вид оружия — [`CurrentWeapon`]: он же выбран сейчас. Боезапас — ресурс [`Inventory`].
+//! Вид оружия — [`CurrentWeapon`]: он же выбран сейчас. Боезапас — [`Inventory`]. Оба —
+//! компоненты лунохода: у каждого игрока свои. Панель показывает их у `LocalPlayer`.
 //! Оружие перед выстрелом проверяет `inventory.usable(вид)`, после выстрела зовёт
 //! `inventory.spend(вид)`. Ящики и трофеи пополняют запас через `inventory.add`.
 
-use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 
 use crate::frame::{GameSet, RunMessages};
+use crate::player::{InputWrite, LocalPlayer, PlayerInput};
+use crate::rover::Rover;
 use crate::run::{GameState, WorldRebuilt};
 use crate::upgrades::{MAX_LEVEL, WeaponLevels, WeaponUpgraded};
 use crate::weapons::CurrentWeapon;
@@ -98,15 +100,14 @@ pub struct ArsenalPlugin;
 
 impl Plugin for ArsenalPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Inventory>()
-            .add_run_message::<WeaponDenied>()
+        app.add_run_message::<WeaponDenied>()
             .add_run_message::<AmmoRanOut>()
             .add_systems(Startup, spawn_panel)
             .add_systems(
                 Update,
                 (
                     reset_inventory.in_set(GameSet::Reset),
-                    (select_weapon, fall_back_to_machine_gun).chain().in_set(GameSet::Input),
+                    (select_weapon, fall_back_to_machine_gun).chain().after(InputWrite).in_set(GameSet::Input),
                     // После всех выстрелов кадра: оружие тратит заряды в `GameSet::Input`.
                     report_empty.in_set(GameSet::Simulation),
                     update_panel.in_set(GameSet::Presentation),
@@ -115,8 +116,8 @@ impl Plugin for ArsenalPlugin {
     }
 }
 
-/// Боезапас лунохода по видам оружия в порядке [`CurrentWeapon::ALL`].
-#[derive(Resource, Debug, Clone, PartialEq)]
+/// Боезапас лунохода по видам оружия в порядке [`CurrentWeapon::ALL`]: компонент лунохода.
+#[derive(Component, Debug, Clone, PartialEq)]
 pub struct Inventory {
     ammo: [Option<u16>; CurrentWeapon::ALL.len()],
 }
@@ -186,11 +187,18 @@ impl Inventory {
 
 /// Игрок попробовал выбрать оружие, из которого нечем стрелять: ячейка мигает.
 #[derive(Message, Debug, Clone, Copy)]
-pub struct WeaponDenied(pub CurrentWeapon);
+pub struct WeaponDenied {
+    pub weapon: CurrentWeapon,
+    /// Чей луноход.
+    pub rover: Entity,
+}
 
 /// Боезапас вида кончился: потрачен последний заряд. По нему штаб замечает, что стрелять нечем.
 #[derive(Message, Debug, Clone, Copy)]
-pub struct AmmoRanOut;
+pub struct AmmoRanOut {
+    /// Чей луноход.
+    pub rover: Entity,
+}
 
 /// Виды, у которых боезапас был и кончился между `before` и `after`.
 fn ran_out(before: &Inventory, after: &Inventory) -> Vec<CurrentWeapon> {
@@ -200,75 +208,94 @@ fn ran_out(before: &Inventory, after: &Inventory) -> Vec<CurrentWeapon> {
         .collect()
 }
 
-/// Сравнивает боезапас с прошлым кадром и сообщает о кончившемся.
-fn report_empty(inventory: Res<Inventory>, mut last: Local<Option<Inventory>>, mut out: MessageWriter<AmmoRanOut>) {
-    if let Some(before) = last.as_ref() {
-        if !ran_out(before, &inventory).is_empty() {
-            out.write(AmmoRanOut);
+/// Сравнивает боезапас каждого лунохода с прошлым кадром и сообщает о кончившемся.
+fn report_empty(
+    mut rovers: Query<(Entity, &Inventory, &mut LastInventory)>,
+    mut out: MessageWriter<AmmoRanOut>,
+) {
+    for (rover, inventory, mut last) in &mut rovers {
+        if let Some(before) = last.0.as_ref() {
+            if !ran_out(before, inventory).is_empty() {
+                out.write(AmmoRanOut { rover });
+            }
         }
-    }
-    if last.as_ref() != Some(&*inventory) {
-        *last = Some(inventory.clone());
+        if last.0.as_ref() != Some(inventory) {
+            last.0 = Some(inventory.clone());
+        }
     }
 }
 
+/// Боезапас лунохода в прошлом кадре: по нему видно, что заряды кончились.
+#[derive(Component, Default)]
+pub struct LastInventory(Option<Inventory>);
+
+/// Новый мир: у всех луноходов боезапас начала забега и пулемёт в руках.
 fn reset_inventory(
     mut rebuilt: MessageReader<WorldRebuilt>,
-    mut inventory: ResMut<Inventory>,
-    mut weapon: ResMut<CurrentWeapon>,
+    mut rovers: Query<(&mut Inventory, &mut CurrentWeapon, &mut ScrollCooldown), With<Rover>>,
 ) {
     if rebuilt.read().last().is_some() {
-        *inventory = Inventory::default();
-        *weapon = CurrentWeapon::MachineGun;
+        for (mut inventory, mut weapon, mut cooldown) in &mut rovers {
+            *inventory = Inventory::default();
+            *weapon = CurrentWeapon::MachineGun;
+            cooldown.0 = 0.0;
+        }
     }
 }
 
+/// Пауза до следующего переключения колесом у лунохода, с.
+#[derive(Component, Default)]
+pub struct ScrollCooldown(f32);
+
 /// Клавиши 1–6 выбирают оружие, колесо, бамперы и крестовина геймпада листают по кругу только
-/// то, из чего можно стрелять.
+/// то, из чего можно стрелять. У каждого лунохода — по его вводу.
 fn select_weapon(
-    keys: Res<ButtonInput<KeyCode>>,
-    pad: Res<crate::gamepad::PadInput>,
-    scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
-    inventory: Res<Inventory>,
-    mut cooldown: Local<f32>,
-    mut weapon: ResMut<CurrentWeapon>,
+    mut rovers: Query<(
+        Entity,
+        &PlayerInput,
+        &Inventory,
+        &mut CurrentWeapon,
+        &mut ScrollCooldown,
+        &crate::airstrike::Targeting,
+    )>,
     mut denied: MessageWriter<WeaponDenied>,
-    targeting: Res<crate::airstrike::Targeting>,
 ) {
-    // В наведении авиаудара колесо и бамперы поворачивают серию.
-    if targeting.open {
-        return;
-    }
-    *cooldown = (*cooldown - time.delta_secs()).max(0.0);
-    let mut chosen = *weapon;
-    if let Some(&pressed) = CurrentWeapon::ALL
-        .iter()
-        .find(|w| keys.just_pressed(spec(**w).key))
-    {
-        if inventory.usable(pressed) {
-            chosen = pressed;
-        } else if inventory.owns(pressed) {
-            denied.write(WeaponDenied(pressed));
+    for (rover, input, inventory, mut weapon, mut cooldown, targeting) in &mut rovers {
+        // В наведении авиаудара колесо и бамперы поворачивают серию.
+        if targeting.open {
+            continue;
         }
-    } else if pad.weapon_step != 0 {
-        chosen = inventory.cycled(*weapon, pad.weapon_step);
-    } else if scroll.delta.y != 0.0 {
-        // Пока колесо крутится, пауза продлевается: переключение только в начале прокрутки.
-        if *cooldown == 0.0 {
-            chosen = inventory.cycled(*weapon, if scroll.delta.y > 0.0 { -1 } else { 1 });
+        let cooldown = &mut cooldown.0;
+        *cooldown = (*cooldown - time.delta_secs()).max(0.0);
+        let mut chosen = *weapon;
+        if let Some(pressed) = input.select {
+            if inventory.usable(pressed) {
+                chosen = pressed;
+            } else if inventory.owns(pressed) {
+                denied.write(WeaponDenied { weapon: pressed, rover });
+            }
+        } else if input.weapon_step != 0 {
+            chosen = inventory.cycled(*weapon, input.weapon_step);
+        } else if input.scroll != 0.0 {
+            // Пока колесо крутится, пауза продлевается: переключение только в начале прокрутки.
+            if *cooldown == 0.0 {
+                chosen = inventory.cycled(*weapon, if input.scroll > 0.0 { -1 } else { 1 });
+            }
+            *cooldown = SCROLL_COOLDOWN;
         }
-        *cooldown = SCROLL_COOLDOWN;
-    }
-    if chosen != *weapon {
-        *weapon = chosen;
+        if chosen != *weapon {
+            *weapon = chosen;
+        }
     }
 }
 
 /// Опустевшее оружие сменяется пулемётом.
-fn fall_back_to_machine_gun(inventory: Res<Inventory>, mut weapon: ResMut<CurrentWeapon>) {
-    if !inventory.usable(*weapon) {
-        *weapon = CurrentWeapon::MachineGun;
+fn fall_back_to_machine_gun(mut rovers: Query<(&Inventory, &mut CurrentWeapon)>) {
+    for (inventory, mut weapon) in &mut rovers {
+        if !inventory.usable(*weapon) {
+            *weapon = CurrentWeapon::MachineGun;
+        }
     }
 }
 
@@ -408,9 +435,7 @@ fn spawn_panel(mut commands: Commands) {
 fn update_panel(
     time: Res<Time>,
     state: Res<State<GameState>>,
-    inventory: Res<Inventory>,
-    levels: Res<WeaponLevels>,
-    weapon: Res<CurrentWeapon>,
+    local: Query<(Entity, &Inventory, &WeaponLevels, &CurrentWeapon), With<LocalPlayer>>,
     device: Res<crate::gamepad::InputDevice>,
     ui_scale: Res<UiScale>,
     mut denied: MessageReader<WeaponDenied>,
@@ -433,12 +458,15 @@ fn update_panel(
             *visibility = wanted;
         }
     }
-    let denied: Vec<CurrentWeapon> = denied.read().map(|d| d.0).collect();
+    let Ok((me, inventory, levels, weapon)) = local.single() else {
+        return;
+    };
+    let denied: Vec<CurrentWeapon> = denied.read().filter(|d| d.rover == me).map(|d| d.weapon).collect();
     let upgraded: Vec<CurrentWeapon> = upgraded
         .read()
         .filter_map(|u| match u {
-            WeaponUpgraded::Level { weapon, .. } => Some(*weapon),
-            WeaponUpgraded::Refill { .. } => None,
+            WeaponUpgraded::Level { weapon, rover, .. } if *rover == me => Some(*weapon),
+            _ => None,
         })
         .collect();
     let dt = time.delta_secs();

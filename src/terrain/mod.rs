@@ -58,16 +58,26 @@ pub struct ChunkMesh(pub IVec2);
 #[derive(Component, Default)]
 pub struct ChunkDirty;
 
+/// Центры подгрузки помимо [`Focus`]: в командном забеге — все луноходы (пишет
+/// `coop::gather_stream_foci`). Загружается объединение квадратов вокруг всех центров.
+#[derive(Resource, Default, Debug)]
+pub struct StreamFoci(pub Vec<Vec3>);
+
 /// Участки, которые сейчас в сцене.
 #[derive(Resource, Default)]
 pub struct VisibleChunks {
-    /// Участок под фокусом на момент последней подгрузки.
-    center: Option<IVec2>,
+    /// Участки под центрами подгрузки (фокус и [`StreamFoci`]) на момент последней подгрузки.
+    centers: Vec<IVec2>,
     /// Сущности мешей по координатам участков.
     entities: HashMap<IVec2, Entity>,
 }
 
 impl VisibleChunks {
+    /// Участки под центрами подгрузки: под фокусом первым.
+    pub fn centers(&self) -> &[IVec2] {
+        &self.centers
+    }
+
     /// Сущность меша участка, если участок сейчас в сцене.
     pub fn entity(&self, coord: IVec2) -> Option<Entity> {
         self.entities.get(&coord).copied()
@@ -107,6 +117,7 @@ pub struct TerrainPlugin;
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VisibleChunks>()
+            .init_resource::<StreamFoci>()
             .add_systems(PreStartup, (init_terrain, init_material))
             .add_systems(
                 Update,
@@ -135,7 +146,21 @@ fn init_material(mut commands: Commands, mut materials: ResMut<Assets<StandardMa
     commands.insert_resource(TerrainMaterial(material));
 }
 
-/// Добавляет участки вокруг фокуса и убирает дальние. Данные участков остаются в хранилище.
+/// Участки под центрами подгрузки: фокус первым, затем остальные без повторов.
+fn stream_centers(focus: Vec3, foci: &[Vec3]) -> Vec<IVec2> {
+    let mut centers = vec![chunk_coord_at(focus.x, focus.z)];
+    for p in foci {
+        let coord = chunk_coord_at(p.x, p.z);
+        if !centers.contains(&coord) {
+            centers.push(coord);
+        }
+    }
+    centers[1..].sort_by_key(|c| (c.x, c.y));
+    centers
+}
+
+/// Добавляет участки вокруг фокуса и [`StreamFoci`] и убирает дальние ото всех. Данные участков
+/// остаются в хранилище.
 pub fn stream_chunks(
     mut commands: Commands,
     mut terrain: ResMut<Terrain>,
@@ -143,38 +168,41 @@ pub fn stream_chunks(
     mut meshes: ResMut<Assets<Mesh>>,
     material: Res<TerrainMaterial>,
     focus: Res<Focus>,
+    foci: Option<Res<StreamFoci>>,
 ) {
-    let center = chunk_coord_at(focus.0.x, focus.0.z);
-    if visible.center == Some(center) {
+    let centers = stream_centers(focus.0, foci.as_ref().map_or(&[][..], |f| &f.0));
+    if visible.centers == centers {
         return;
     }
-    visible.center = Some(center);
+    visible.centers = centers.clone();
 
     visible.entities.retain(|&coord, &mut entity| {
-        let far = (coord - center).abs().max_element() > UNLOAD_RADIUS;
+        let far = centers.iter().all(|center| (coord - *center).abs().max_element() > UNLOAD_RADIUS);
         if far {
             commands.entity(entity).despawn();
         }
         !far
     });
 
-    for dz in -LOAD_RADIUS..=LOAD_RADIUS {
-        for dx in -LOAD_RADIUS..=LOAD_RADIUS {
-            let coord = center + IVec2::new(dx, dz);
-            if visible.entities.contains_key(&coord) {
-                continue;
+    for center in &centers {
+        for dz in -LOAD_RADIUS..=LOAD_RADIUS {
+            for dx in -LOAD_RADIUS..=LOAD_RADIUS {
+                let coord = *center + IVec2::new(dx, dz);
+                if visible.entities.contains_key(&coord) {
+                    continue;
+                }
+                terrain.chunk(coord);
+                let origin = chunk_origin(coord);
+                let entity = commands
+                    .spawn((
+                        ChunkMesh(coord),
+                        Mesh3d(meshes.add(build_chunk_mesh(&terrain, coord))),
+                        MeshMaterial3d(material.0.clone()),
+                        Transform::from_xyz(origin.x, 0.0, origin.y),
+                    ))
+                    .id();
+                visible.entities.insert(coord, entity);
             }
-            terrain.chunk(coord);
-            let origin = chunk_origin(coord);
-            let entity = commands
-                .spawn((
-                    ChunkMesh(coord),
-                    Mesh3d(meshes.add(build_chunk_mesh(&terrain, coord))),
-                    MeshMaterial3d(material.0.clone()),
-                    Transform::from_xyz(origin.x, 0.0, origin.y),
-                ))
-                .id();
-            visible.entities.insert(coord, entity);
         }
     }
 }
@@ -247,6 +275,27 @@ mod tests {
         let terrain = app.world().resource::<Terrain>();
         assert_eq!(terrain.get_chunk(IVec2::ZERO).cloned(), start);
         assert!(app.world().resource::<VisibleChunks>().entity(IVec2::ZERO).is_some());
+    }
+
+    #[test]
+    fn второй_центр_подгружает_участки_вокруг_себя_и_выгружает_их_без_него() {
+        let mut app = headless_app();
+        app.init_resource::<StreamFoci>();
+        app.update();
+        let far = IVec2::new(8, 0);
+        assert_eq!(app.world().resource::<VisibleChunks>().entity(far), None);
+        // Напарник в 260 м восточнее: участки вокруг обоих.
+        app.world_mut().resource_mut::<StreamFoci>().0 = vec![Vec3::new(far.x as f32 * CHUNK_SIZE as f32 + 5.0, 0.0, 5.0)];
+        app.update();
+        let side = (2 * LOAD_RADIUS + 1) as usize;
+        assert!(app.world().resource::<VisibleChunks>().entity(far).is_some());
+        assert!(app.world().resource::<VisibleChunks>().entity(IVec2::ZERO).is_some());
+        assert_eq!(chunk_entities(&mut app), 2 * side * side);
+        // Напарника нет — его участки выгружены, свои на месте.
+        app.world_mut().resource_mut::<StreamFoci>().0.clear();
+        app.update();
+        assert_eq!(app.world().resource::<VisibleChunks>().entity(far), None);
+        assert_eq!(chunk_entities(&mut app), side * side);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::frame::GameSet;
-use crate::rover::Rover;
+use crate::player::LocalPlayer;
 use crate::run::GameState;
 use crate::terrain::Terrain;
 
@@ -119,8 +119,8 @@ impl Plugin for CameraPlugin {
     }
 }
 
-/// Вне меню фокус стоит на луноходе.
-fn focus_on_rover(mut focus: ResMut<Focus>, rover: Single<&Transform, With<Rover>>) {
+/// Вне меню фокус стоит на своём луноходе.
+fn focus_on_rover(mut focus: ResMut<Focus>, rover: Single<&Transform, With<LocalPlayer>>) {
     if focus.0 != rover.translation {
         focus.0 = rover.translation;
     }
@@ -206,7 +206,7 @@ pub fn follow_focus(
     real: Res<Time<Real>>,
     focus: Res<Focus>,
     terrain: Res<Terrain>,
-    targeting: Res<crate::airstrike::Targeting>,
+    targeting: Single<&crate::airstrike::Targeting, With<LocalPlayer>>,
     camera: Single<(&mut Transform, &mut GameCamera)>,
     mut was_targeting: Local<bool>,
 ) {

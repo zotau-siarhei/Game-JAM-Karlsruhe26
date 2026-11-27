@@ -15,6 +15,7 @@ use crate::enemy::Enemy;
 use crate::explosion::Explosion;
 use crate::frame::{GameSet, RunMessages};
 use crate::obstacles;
+use crate::player::PlayerInput;
 use crate::rover::{self, Rover};
 use crate::run::{GameState, RunScoped, WorldRebuilt};
 use crate::terrain::Terrain;
@@ -79,8 +80,7 @@ pub struct RocketsPlugin;
 
 impl Plugin for RocketsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Launchers>()
-            .add_run_message::<FireRocket>()
+        app.add_run_message::<FireRocket>()
             .add_systems(Startup, create_rocket_assets)
             .add_systems(
             Update,
@@ -89,6 +89,7 @@ impl Plugin for RocketsPlugin {
                 (fire_rockets, fire_homing)
                     .chain()
                     .after(rover::drive_rover)
+                    .after(crate::player::InputWrite)
                     .in_set(GameSet::Input),
                 (launch_requested, fly_rockets, burn_fires).chain().in_set(GameSet::Simulation),
                 (show_locks, fade_puffs).in_set(GameSet::Presentation),
@@ -97,17 +98,27 @@ impl Plugin for RocketsPlugin {
     }
 }
 
-/// Остаток перезарядки пусковых лунохода, с.
-#[derive(Resource, Default)]
+/// Остаток перезарядки пусковых лунохода, с: компонент лунохода.
+#[derive(Component, Default)]
 struct Launchers {
     rockets: f32,
     salvo: f32,
 }
 
 /// Мир перестроен: перезарядка прошлого забега не переходит в новый.
-fn reset_launchers(mut rebuilt: MessageReader<WorldRebuilt>, mut launchers: ResMut<Launchers>) {
+fn reset_launchers(
+    mut commands: Commands,
+    mut rebuilt: MessageReader<WorldRebuilt>,
+    added: Query<Entity, Added<Rover>>,
+    mut launchers: Query<&mut Launchers>,
+) {
+    for rover in &added {
+        commands.entity(rover).insert(Launchers::default());
+    }
     if rebuilt.read().last().is_some() {
-        *launchers = Launchers::default();
+        for mut launchers in &mut launchers {
+            *launchers = Launchers::default();
+        }
     }
 }
 
@@ -275,53 +286,51 @@ fn muzzle(rover: &Transform) -> Vec3 {
     rover.translation + Vec3::Y * 0.9
 }
 
-/// Обычные ракеты очередью, пока зажата кнопка. Число ракет за выстрел и боеголовка — по уровню
-/// (`upgrades::rockets`): спаренные летят рядом, каждая в свою точку сбоку от прицела.
-#[allow(clippy::too_many_arguments)]
+/// Обычные ракеты очередью, пока зажат спуск лунохода. Число ракет за выстрел и боеголовка —
+/// по уровню (`upgrades::rockets`): спаренные летят рядом, каждая в свою точку сбоку от прицела.
 fn fire_rockets(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    levels: Res<WeaponLevels>,
-    aim: Res<AimPoint>,
     assets: Res<RocketAssets>,
-    mut inventory: ResMut<Inventory>,
-    mut launchers: ResMut<Launchers>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
+    mut rovers: Query<
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
 ) {
-    let cooldown = &mut launchers.rockets;
-    *cooldown = (*cooldown - time.delta_secs()).max(0.0);
-    let (rover, health) = *rover;
-    let trigger = mouse.pressed(MouseButton::Left)
-        && *weapon == CurrentWeapon::Rockets
-        && inventory.usable(CurrentWeapon::Rockets)
-        && !health.is_dead();
-    if !trigger || *cooldown > 0.0 {
-        return;
-    }
-    *cooldown = ROCKET_RELOAD;
-    inventory.spend(CurrentWeapon::Rockets);
-    let level = upgrades::rockets(levels.level(CurrentWeapon::Rockets));
-    let origin = muzzle(rover);
-    let flat = (aim.position - origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
-    let side = Vec3::Y.cross(flat).normalize_or_zero();
-    for i in 0..level.per_shot {
-        let offset = side * pair_offset(level.per_shot, i);
-        spawn_rocket(
-            &mut commands,
-            &assets,
-            origin + offset * 0.4,
-            Rocket {
-                velocity: flat * ROCKET_SPEED,
-                team: Team::Player,
-                target: aim.position + offset,
-                travelled: 0.0,
-                puff: i as f32 * 0.01,
-                homing: None,
-                warhead: level.warhead,
-            },
-        );
+    for (rover, health, input, weapon, levels, mut inventory, mut launchers) in &mut rovers {
+        let cooldown = &mut launchers.rockets;
+        *cooldown = (*cooldown - time.delta_secs()).max(0.0);
+        let trigger = input.trigger()
+            && *weapon == CurrentWeapon::Rockets
+            && inventory.usable(CurrentWeapon::Rockets)
+            && !health.is_dead();
+        if !trigger || *cooldown > 0.0 {
+            continue;
+        }
+        *cooldown = ROCKET_RELOAD;
+        inventory.spend(CurrentWeapon::Rockets);
+        let level = upgrades::rockets(levels.level(CurrentWeapon::Rockets));
+        let aim = input.aim;
+        let origin = muzzle(rover);
+        let flat = (aim - origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
+        let side = Vec3::Y.cross(flat).normalize_or_zero();
+        for i in 0..level.per_shot {
+            let offset = side * pair_offset(level.per_shot, i);
+            spawn_rocket(
+                &mut commands,
+                &assets,
+                origin + offset * 0.4,
+                Rocket {
+                    velocity: flat * ROCKET_SPEED,
+                    team: Team::Player,
+                    target: aim + offset,
+                    travelled: 0.0,
+                    puff: i as f32 * 0.01,
+                    homing: None,
+                    warhead: level.warhead,
+                },
+            );
+        }
     }
 }
 
@@ -348,67 +357,66 @@ fn pick_targets(rover: Vec3, aim: Vec3, salvo: usize, enemies: impl Iterator<Ite
     (0..salvo).map(|i| near[i % near.len()].1).collect()
 }
 
-/// Залп самонаводящихся ракет по нажатию. Размер залпа и боеголовка — по уровню (`upgrades::homing`).
-#[allow(clippy::too_many_arguments)]
+/// Залп самонаводящихся ракет по спуску лунохода. Размер залпа и боеголовка — по уровню
+/// (`upgrades::homing`).
 fn fire_homing(
     mut commands: Commands,
     time: Res<Time>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    levels: Res<WeaponLevels>,
-    aim: Res<AimPoint>,
     assets: Res<RocketAssets>,
-    mut inventory: ResMut<Inventory>,
-    mut launchers: ResMut<Launchers>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
+    mut rovers: Query<
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
     enemies: Query<(Entity, &GlobalTransform, &Health), With<Enemy>>,
 ) {
-    let cooldown = &mut launchers.salvo;
-    *cooldown = (*cooldown - time.delta_secs()).max(0.0);
-    let (rover, health) = *rover;
-    let trigger = mouse.pressed(MouseButton::Left)
-        && *weapon == CurrentWeapon::HomingRockets
-        && inventory.usable(CurrentWeapon::HomingRockets)
-        && !health.is_dead();
-    if !trigger || *cooldown > 0.0 {
-        return;
-    }
-    *cooldown = SALVO_RELOAD;
-    inventory.spend(CurrentWeapon::HomingRockets);
-    let level = upgrades::homing(levels.level(CurrentWeapon::HomingRockets));
-    let salvo = level.salvo;
-    let targets = pick_targets(
-        rover.translation,
-        aim.position,
-        salvo,
-        enemies
-            .iter()
-            .filter(|(_, _, h)| !h.is_dead())
-            .map(|(e, t, _)| (e, t.translation())),
-    );
-    let origin = muzzle(rover);
-    let forward = (aim.position - origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
-    for i in 0..salvo {
-        let spread = (i as f32 / (salvo - 1) as f32 - 0.5) * 2.0 * FAN_ANGLE;
-        let side = Quat::from_rotation_y(spread) * forward;
-        let velocity = (Vec3::Y * 1.6 + side * 0.6).normalize() * HOMING_SPEED;
-        spawn_rocket(
-            &mut commands,
-            &assets,
-            origin,
-            Rocket {
-                velocity,
-                team: Team::Player,
-                target: aim.position,
-                travelled: 0.0,
-                puff: i as f32 * 0.005,
-                homing: Some(Homing {
-                    launch: LAUNCH_SECONDS,
-                    entity: targets.get(i).copied(),
-                }),
-                warhead: level.warhead,
-            },
+    for (rover, health, input, weapon, levels, mut inventory, mut launchers) in &mut rovers {
+        let cooldown = &mut launchers.salvo;
+        *cooldown = (*cooldown - time.delta_secs()).max(0.0);
+        let trigger = input.trigger()
+            && *weapon == CurrentWeapon::HomingRockets
+            && inventory.usable(CurrentWeapon::HomingRockets)
+            && !health.is_dead();
+        if !trigger || *cooldown > 0.0 {
+            continue;
+        }
+        *cooldown = SALVO_RELOAD;
+        inventory.spend(CurrentWeapon::HomingRockets);
+        let level = upgrades::homing(levels.level(CurrentWeapon::HomingRockets));
+        let salvo = level.salvo;
+        let aim = input.aim;
+        let targets = pick_targets(
+            rover.translation,
+            aim,
+            salvo,
+            enemies
+                .iter()
+                .filter(|(_, _, h)| !h.is_dead())
+                .map(|(e, t, _)| (e, t.translation())),
         );
+        let origin = muzzle(rover);
+        let forward = (aim - origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
+        for i in 0..salvo {
+            let spread = (i as f32 / (salvo - 1) as f32 - 0.5) * 2.0 * FAN_ANGLE;
+            let side = Quat::from_rotation_y(spread) * forward;
+            let velocity = (Vec3::Y * 1.6 + side * 0.6).normalize() * HOMING_SPEED;
+            spawn_rocket(
+                &mut commands,
+                &assets,
+                origin,
+                Rocket {
+                    velocity,
+                    team: Team::Player,
+                    target: aim,
+                    travelled: 0.0,
+                    puff: i as f32 * 0.005,
+                    homing: Some(Homing {
+                        launch: LAUNCH_SECONDS,
+                        entity: targets.get(i).copied(),
+                    }),
+                    warhead: level.warhead,
+                },
+            );
+        }
     }
 }
 
@@ -418,15 +426,13 @@ fn fire_homing(
 fn show_locks(
     mut commands: Commands,
     state: Res<State<GameState>>,
-    weapon: Res<CurrentWeapon>,
-    aim: Res<AimPoint>,
     assets: Res<RocketAssets>,
-    levels: Res<WeaponLevels>,
-    rover: Single<&Transform, With<Rover>>,
+    local: Single<(&Transform, &CurrentWeapon, &AimPoint, &WeaponLevels), (With<Rover>, With<crate::player::LocalPlayer>)>,
     enemies: Query<(Entity, &GlobalTransform, &Health), With<Enemy>>,
     mut markers: Query<(&LockMarker, &mut Transform, &mut Visibility), Without<Rover>>,
     mut spawned: Local<bool>,
 ) {
+    let (rover, weapon, aim, levels) = *local;
     if !*spawned {
         *spawned = true;
         // Колец — на самый большой залп: число целей растёт с уровнем.

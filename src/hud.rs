@@ -255,7 +255,13 @@ fn place_hud(
     }
 }
 
-fn update_weapon(weapon: Res<CurrentWeapon>, mut text: Query<&mut Text, With<WeaponText>>) {
+fn update_weapon(
+    weapon: Query<&CurrentWeapon, With<crate::player::LocalPlayer>>,
+    mut text: Query<&mut Text, With<WeaponText>>,
+) {
+    let Ok(weapon) = weapon.single() else {
+        return;
+    };
     for mut text in &mut text {
         if text.0 != weapon.name() {
             text.0 = weapon.name().to_string();
@@ -285,7 +291,7 @@ fn regen_glow(seconds: f32) -> f32 {
 fn update_health_bar(
     time: Res<Time>,
     regen: Res<Regen>,
-    rover: Query<&Health, With<Rover>>,
+    rover: Query<&Health, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut fill: Query<(&mut Node, &mut BackgroundColor), With<HealthFill>>,
     mut text: Query<&mut Text, With<HealthText>>,
 ) {

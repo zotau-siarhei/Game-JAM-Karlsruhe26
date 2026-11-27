@@ -10,16 +10,15 @@
 //! Длина серии и число самолётов — по уровню (`upgrades::airstrike`): на третьем уровне второй
 //! самолёт бомбит поперёк первого, линии кратеров пересекаются в точке прицела.
 
-use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
-use crate::aim::AimPoint;
 use crate::arsenal::Inventory;
 use crate::combat::{Health, Team};
 use crate::explosion::Explosion;
 use crate::frame::GameSet;
-use crate::gamepad::{DeviceHint, PadInput};
+use crate::gamepad::DeviceHint;
+use crate::player::{InputWrite, LocalPlayer, PlayerCount, PlayerInput};
 use crate::rover::{self, Rover};
 use crate::run::{GameState, RunScoped, WorldRebuilt};
 use crate::settlements::Footprint;
@@ -100,13 +99,12 @@ pub struct AirstrikePlugin;
 
 impl Plugin for AirstrikePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Targeting>()
-            .add_systems(Startup, create_airstrike_assets)
+        app.add_systems(Startup, create_airstrike_assets)
             .add_systems(
                 Update,
                 (
                     reset_targeting.in_set(GameSet::Reset),
-                    (call_airstrike, aim_strike).chain().after(rover::drive_rover).in_set(GameSet::Input),
+                    (call_airstrike, aim_strike).chain().after(InputWrite).after(rover::drive_rover).in_set(GameSet::Input),
                     (run_strikes, pulse_marks, drop_bombs).chain().in_set(GameSet::Simulation),
                     (blend_targeting, preview_strike, show_targeting_ui).chain().in_set(GameSet::Presentation),
                 ),
@@ -114,8 +112,9 @@ impl Plugin for AirstrikePlugin {
     }
 }
 
-/// Режим наведения авиаудара.
-#[derive(Resource, Default)]
+/// Режим наведения авиаудара: компонент лунохода. Камера, прицел и интерфейс читают его у
+/// `LocalPlayer`. В одиночной игре открытый режим замедляет время, в команде — нет.
+#[derive(Component, Default)]
 pub struct Targeting {
     /// Режим открыт: игрок выбирает место удара.
     pub open: bool,
@@ -241,28 +240,29 @@ fn footprint(center: Vec3, dir: Vec3, bombs: usize) -> Footprint {
 
 /// Выстрел авиаударом открывает режим наведения: заряд тратится только при ударе.
 fn call_airstrike(
-    mouse: Res<ButtonInput<MouseButton>>,
-    weapon: Res<CurrentWeapon>,
-    inventory: Res<Inventory>,
-    mut targeting: ResMut<Targeting>,
-    rover: Single<&Health, With<Rover>>,
+    mut rovers: Query<
+        (&PlayerInput, &CurrentWeapon, &Inventory, &mut Targeting, &Health),
+        (With<Rover>, Without<crate::coop::Downed>),
+    >,
 ) {
-    if targeting.open
-        || !mouse.just_pressed(MouseButton::Left)
-        || *weapon != CurrentWeapon::Airstrike
-        || !inventory.usable(CurrentWeapon::Airstrike)
-        || rover.is_dead()
-    {
-        return;
+    for (input, weapon, inventory, mut targeting, health) in &mut rovers {
+        if targeting.open
+            || !input.shot()
+            || *weapon != CurrentWeapon::Airstrike
+            || !inventory.usable(CurrentWeapon::Airstrike)
+            || health.is_dead()
+        {
+            continue;
+        }
+        *targeting = Targeting {
+            open: true,
+            blend: targeting.blend,
+            left: TARGET_SECONDS,
+            turns: 0,
+            scroll_cooldown: 0.0,
+            just_opened: true,
+        };
     }
-    *targeting = Targeting {
-        open: true,
-        blend: targeting.blend,
-        left: TARGET_SECONDS,
-        turns: 0,
-        scroll_cooldown: 0.0,
-        just_opened: true,
-    };
 }
 
 /// Направление серии: от лунохода к прицелу, повёрнутое на `turns` шагов.
@@ -272,112 +272,130 @@ fn strike_dir(rover: Vec3, point: Vec3, turns: i32) -> Vec3 {
 }
 
 /// Наведение: поворот серии, подтверждение, отмена и удар по истечении времени.
-#[allow(clippy::too_many_arguments)]
 fn aim_strike(
     mut commands: Commands,
     real: Res<Time<Real>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    scroll: Res<AccumulatedMouseScroll>,
-    pad: Res<PadInput>,
-    weapon: Res<CurrentWeapon>,
-    aim: Res<AimPoint>,
     assets: Res<AirstrikeAssets>,
     terrain: Res<Terrain>,
-    levels: Res<WeaponLevels>,
-    mut inventory: ResMut<Inventory>,
-    mut targeting: ResMut<Targeting>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
+    mut rovers: Query<
+        (
+            &Transform,
+            &Health,
+            &PlayerInput,
+            &CurrentWeapon,
+            &WeaponLevels,
+            &mut Inventory,
+            &mut Targeting,
+            Has<crate::coop::Downed>,
+        ),
+        With<Rover>,
+    >,
 ) {
-    if !targeting.open {
-        return;
-    }
-    let (rover, health) = *rover;
-    if health.is_dead() || *weapon != CurrentWeapon::Airstrike || !inventory.usable(CurrentWeapon::Airstrike) {
-        targeting.close();
-        return;
-    }
-    // Шаг ограничен: первый кадр после возврата из фона несёт всё время в фоне, и наведение
-    // кончилось бы сбросом раньше, чем забег встанет на паузу.
-    let dt = real.delta_secs().min(0.1);
-    targeting.scroll_cooldown = (targeting.scroll_cooldown - dt).max(0.0);
-    if pad.weapon_step != 0 {
-        targeting.turns += pad.weapon_step;
-    } else if scroll.delta.y != 0.0 {
-        if targeting.scroll_cooldown == 0.0 {
-            targeting.turns += if scroll.delta.y > 0.0 { 1 } else { -1 };
+    for (rover, health, input, weapon, levels, mut inventory, mut targeting, downed) in &mut rovers {
+        if !targeting.open {
+            continue;
         }
-        targeting.scroll_cooldown = SCROLL_COOLDOWN;
-    }
-    if mouse.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::Escape) {
+        if health.is_dead()
+            || downed
+            || *weapon != CurrentWeapon::Airstrike
+            || !inventory.usable(CurrentWeapon::Airstrike)
+        {
+            targeting.close();
+            continue;
+        }
+        // Шаг ограничен: первый кадр после возврата из фона несёт всё время в фоне, и наведение
+        // кончилось бы сбросом раньше, чем забег встанет на паузу.
+        let dt = real.delta_secs().min(0.1);
+        targeting.scroll_cooldown = (targeting.scroll_cooldown - dt).max(0.0);
+        if input.weapon_step != 0 {
+            targeting.turns += input.weapon_step;
+        } else if input.scroll != 0.0 {
+            if targeting.scroll_cooldown == 0.0 {
+                targeting.turns += if input.scroll > 0.0 { 1 } else { -1 };
+            }
+            targeting.scroll_cooldown = SCROLL_COOLDOWN;
+        }
+        if input.cancel {
+            targeting.close();
+            continue;
+        }
+        let confirmed = !targeting.just_opened && input.shot();
+        targeting.just_opened = false;
+        targeting.left -= dt;
+        if !confirmed && targeting.left > 0.0 {
+            continue;
+        }
+        inventory.spend(CurrentWeapon::Airstrike);
+        let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
+        let dir = strike_dir(rover.translation, input.aim, targeting.turns);
+        for plane in 0..level.planes {
+            // Второй самолёт — поперёк первого и чуть позже.
+            let dir = Quat::from_rotation_y(plane as f32 * std::f32::consts::FRAC_PI_2) * dir;
+            let delay = plane as f32 * SECOND_PLANE_DELAY;
+            spawn_strike(&mut commands, &assets, &terrain, input.aim, dir, level.bombs, delay);
+        }
         targeting.close();
-        return;
     }
-    let confirmed = !targeting.just_opened && mouse.just_pressed(MouseButton::Left);
-    targeting.just_opened = false;
-    targeting.left -= dt;
-    if !confirmed && targeting.left > 0.0 {
-        return;
-    }
-    inventory.spend(CurrentWeapon::Airstrike);
-    let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
-    let dir = strike_dir(rover.translation, aim.position, targeting.turns);
-    for plane in 0..level.planes {
-        // Второй самолёт — поперёк первого и чуть позже.
-        let dir = Quat::from_rotation_y(plane as f32 * std::f32::consts::FRAC_PI_2) * dir;
-        let delay = plane as f32 * SECOND_PLANE_DELAY;
-        spawn_strike(&mut commands, &assets, &terrain, aim.position, dir, level.bombs, delay);
-    }
-    targeting.close();
 }
 
-/// Новый мир: режим наведения закрыт, время обычное (его ставит `impact::reset_slowmo`).
-fn reset_targeting(mut rebuilt: MessageReader<WorldRebuilt>, mut targeting: ResMut<Targeting>) {
+/// Новый мир: режим наведения закрыт у всех, время обычное (его ставит `impact::reset_slowmo`).
+fn reset_targeting(mut rebuilt: MessageReader<WorldRebuilt>, mut targeting: Query<&mut Targeting>) {
     if rebuilt.read().count() > 0 {
-        *targeting = Targeting::default();
+        for mut targeting in &mut targeting {
+            *targeting = Targeting::default();
+        }
     }
 }
 
-/// Переход в режим наведения и обратно по реальному времени; режим владеет скоростью времени,
-/// пока открыт или возвращается. Пауза и выход из забега закрывают режим без удара.
+/// Переход в режим наведения и обратно по реальному времени. В одиночной игре режим своего
+/// лунохода владеет скоростью времени, пока открыт или возвращается; в команде время не
+/// трогается: другие игроки продолжают бой в обычном темпе. Пауза и выход из забега закрывают
+/// режим без удара.
 fn blend_targeting(
     real: Res<Time<Real>>,
     state: Res<State<GameState>>,
+    count: Res<PlayerCount>,
     mut time: ResMut<Time<Virtual>>,
-    mut targeting: ResMut<Targeting>,
+    mut rovers: Query<(&mut Targeting, Has<LocalPlayer>)>,
 ) {
-    if *state.get() != GameState::Playing {
-        if targeting.active() {
-            *targeting = Targeting::default();
-            time.set_relative_speed(1.0);
+    let owns_time = !count.team();
+    for (mut targeting, local) in &mut rovers {
+        let owns_time = owns_time && local;
+        if *state.get() != GameState::Playing {
+            if targeting.active() {
+                *targeting = Targeting::default();
+                if owns_time {
+                    time.set_relative_speed(1.0);
+                }
+            }
+            continue;
         }
-        return;
+        if !targeting.active() {
+            continue;
+        }
+        let step = real.delta_secs() / BLEND_SECONDS;
+        targeting.blend = if targeting.open {
+            (targeting.blend + step).min(1.0)
+        } else {
+            (targeting.blend - step).max(0.0)
+        };
+        if owns_time {
+            let k = targeting.blend * targeting.blend * (3.0 - 2.0 * targeting.blend);
+            time.set_relative_speed(1.0 + (TARGET_TIME - 1.0) * k);
+        }
     }
-    if !targeting.active() {
-        return;
-    }
-    let step = real.delta_secs() / BLEND_SECONDS;
-    targeting.blend = if targeting.open {
-        (targeting.blend + step).min(1.0)
-    } else {
-        (targeting.blend - step).max(0.0)
-    };
-    let k = targeting.blend * targeting.blend * (3.0 - 2.0 * targeting.blend);
-    time.set_relative_speed(1.0 + (TARGET_TIME - 1.0) * k);
 }
 
 /// Отметка будущего удара под прицелом: красная, если задевает луноход.
 #[allow(clippy::too_many_arguments)]
 fn preview_strike(
     mut commands: Commands,
-    targeting: Res<Targeting>,
-    aim: Res<AimPoint>,
     assets: Res<AirstrikeAssets>,
     terrain: Res<Terrain>,
-    levels: Res<WeaponLevels>,
-    rover: Single<&Transform, With<Rover>>,
+    rover: Single<(&Transform, &Targeting, &crate::aim::AimPoint, &WeaponLevels), With<LocalPlayer>>,
     shown: Query<Entity, With<Preview>>,
 ) {
+    let (rover, targeting, aim, levels) = *rover;
     for entity in &shown {
         commands.entity(entity).despawn();
     }
@@ -407,7 +425,7 @@ fn preview_strike(
 /// Полоса оставшегося времени и подсказка внизу экрана, пока открыт режим.
 fn show_targeting_ui(
     mut commands: Commands,
-    targeting: Res<Targeting>,
+    targeting: Single<&Targeting, With<LocalPlayer>>,
     ui: Query<Entity, With<TargetingUi>>,
     mut bar: Query<&mut Node, With<TargetingBar>>,
 ) {
@@ -573,12 +591,12 @@ fn spawn_strike(
     });
 }
 
-/// Отметка пульсирует и краснеет, если луноход внутри неё.
+/// Отметка пульсирует и краснеет, если свой луноход внутри неё.
 fn pulse_marks(
     time: Res<Time>,
     assets: Res<AirstrikeAssets>,
     strikes: Query<&Strike>,
-    rover: Single<&Transform, (With<Rover>, Without<Mark>)>,
+    rover: Single<&Transform, (With<Rover>, With<LocalPlayer>, Without<Mark>)>,
     mut marks: Query<(&Mark, &mut Transform, &mut MeshMaterial3d<StandardMaterial>), Without<Rover>>,
 ) {
     let pulse = 1.0 + (time.elapsed_secs() * 10.0).sin() * 0.25;
@@ -732,6 +750,28 @@ fn drop_bombs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Скорость времени после кадра с открытым наведением у своего лунохода при `players` игроках.
+    fn speed_while_targeting(players: u8) -> f32 {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<GameState>()
+            .insert_resource(PlayerCount(players))
+            .init_resource::<Time<Real>>()
+            .init_resource::<Time<Virtual>>()
+            .add_systems(Update, blend_targeting);
+        app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Playing);
+        app.update();
+        app.world_mut().spawn((LocalPlayer, Targeting { open: true, blend: 1.0, ..default() }));
+        app.update();
+        app.world().resource::<Time<Virtual>>().relative_speed()
+    }
+
+    #[test]
+    fn наведение_замедляет_время_только_в_одиночной_игре() {
+        assert!((speed_while_targeting(1) - TARGET_TIME).abs() < 1e-5);
+        assert_eq!(speed_while_targeting(2), 1.0);
+    }
 
     /// Самолёт появляется раньше точки сброса первой бомбы, и в первом кадре не падает ни одна.
     #[test]

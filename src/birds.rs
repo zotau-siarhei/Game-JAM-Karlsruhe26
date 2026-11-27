@@ -446,7 +446,7 @@ fn fly_flocks(
     visible: Res<VisibleChunks>,
     focus: Res<Focus>,
     mut birds: ResMut<Birds>,
-    rover: Query<&GlobalTransform, With<Rover>>,
+    rover: Query<&GlobalTransform, (With<Rover>, With<crate::player::LocalPlayer>)>,
     mut flocks: Query<(Entity, &mut Transform, &mut Flock)>,
 ) {
     let dt = time.delta_secs();

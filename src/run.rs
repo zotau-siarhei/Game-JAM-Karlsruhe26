@@ -153,11 +153,13 @@ pub struct RunScoped;
 
 /// Гибель лунохода в текущем забеге.
 #[derive(Resource, Default)]
-struct Death {
+pub(crate) struct Death {
     /// Сколько секунд осталось до экрана конца забега.
     countdown: Option<f32>,
     /// Где луноход погиб: там он и остаётся.
     position: Vec3,
+    /// Какой луноход погиб: в команде — последний неподбитый.
+    entity: Option<Entity>,
 }
 
 /// Итог последнего забега для экрана конца забега.
@@ -381,6 +383,7 @@ pub(crate) struct RunWorld<'w, 's> {
             &'static mut RoverMotion,
             &'static mut Health,
             &'static mut Visibility,
+            &'static crate::player::Player,
         ),
         With<Rover>,
     >,
@@ -404,9 +407,11 @@ impl RunWorld<'_, '_> {
         *self.visible = VisibleChunks::default();
 
         let start = Vec3::new(0.0, self.terrain.height_at(0.0, 0.0) + ROVER_RIDE_HEIGHT, 0.0);
-        let up = self.terrain.normal_at(0.0, 0.0);
-        for (mut transform, mut motion, mut health, mut visibility) in &mut self.rover {
-            transform.translation = start;
+        for (mut transform, mut motion, mut health, mut visibility, player) in &mut self.rover {
+            // Каждый игрок — на своём месте у старта (`rover::start_offset`).
+            let at = crate::rover::start_offset(*player);
+            let up = self.terrain.normal_at(at.x, at.y);
+            transform.translation = Vec3::new(at.x, self.terrain.height_at(at.x, at.y) + ROVER_RIDE_HEIGHT, at.y);
             transform.rotation = Quat::from_rotation_arc(Vec3::Y, up);
             *motion = RoverMotion { up, ..default() };
             *health = Health::new(ROVER_MAX_HEALTH);
@@ -633,21 +638,29 @@ pub(crate) fn hide_screen<T: Component>(mut commands: Commands, screens: Query<E
     }
 }
 
-/// Гибель лунохода: крупный взрыв, луноход исчезает, через секунду экран конца забега.
-fn watch_rover_death(
+/// Гибель лунохода: крупный взрыв, луноход исчезает, через секунду экран конца забега. В команде
+/// сюда доходит только гибель последнего: подбитых при живых напарниках `coop::down_rovers`
+/// отмечает в [`crate::coop::DownedThisFrame`].
+pub(crate) fn watch_rover_death(
     time: Res<Time>,
     mut died: MessageReader<Died>,
+    downed: Res<crate::coop::DownedThisFrame>,
     mut death: ResMut<Death>,
     mut rover: Query<(Entity, &Transform, &mut Visibility), With<Rover>>,
     mut next: ResMut<NextState<GameState>>,
     mut explosions: MessageWriter<Explosion>,
 ) {
-    let Some((entity, transform, mut visibility)) = rover.iter_mut().next() else {
-        return;
-    };
-    if died.read().any(|message| message.entity == entity) && death.countdown.is_none() {
+    let dead = died
+        .read()
+        .map(|message| message.entity)
+        .filter(|entity| !downed.0.contains(entity))
+        .find(|entity| rover.contains(*entity));
+    if let (Some(entity), None) = (dead, death.countdown)
+        && let Ok((_, transform, mut visibility)) = rover.get_mut(entity)
+    {
         death.countdown = Some(GAME_OVER_DELAY);
         death.position = transform.translation;
+        death.entity = Some(entity);
         *visibility = Visibility::Hidden;
         explosions.write(Explosion {
             position: transform.translation,
@@ -664,16 +677,18 @@ fn watch_rover_death(
     }
 }
 
-/// Погибший луноход не едет: управление его больше не двигает.
+/// Погибший луноход не едет: управление его больше не двигает. Подбитые напарники стоят и так.
 fn hold_dead_rover(
     death: Res<Death>,
-    mut rover: Query<(&mut Transform, &mut RoverMotion), With<Rover>>,
+    mut rover: Query<(Entity, &mut Transform, &mut RoverMotion), With<Rover>>,
 ) {
     if death.countdown.is_none() {
         return;
     }
-    for (mut transform, mut motion) in &mut rover {
-        transform.translation = death.position;
+    for (entity, mut transform, mut motion) in &mut rover {
+        if death.entity == Some(entity) {
+            transform.translation = death.position;
+        }
         motion.speed = 0.0;
     }
 }
@@ -683,12 +698,13 @@ fn prepare_result(
     survival: Res<SurvivalTime>,
     records: Res<RecordsTable>,
     difficulty: Res<RunDifficulty>,
+    count: Res<crate::player::PlayerCount>,
     mut result: ResMut<RunResult>,
     mut placed: MessageWriter<RecordPlaced>,
 ) {
-    // Таблица — уровня сложности этого забега.
+    // Таблица — уровня сложности этого забега. Забег с ботами (`--players`) в рекорды не пишется.
     let table = records.table(difficulty.0);
-    let place = table.place_for(f64::from(survival.0));
+    let place = if count.team() { None } else { table.place_for(f64::from(survival.0)) };
     *result = RunResult {
         seconds: survival.0,
         place,
@@ -897,7 +913,7 @@ fn pause_on_escape_or_blur(
     mut focus: MessageReader<WindowFocused>,
     mut lifecycle: MessageReader<bevy::window::AppLifecycle>,
     mut next: ResMut<NextState<GameState>>,
-    targeting: Res<crate::airstrike::Targeting>,
+    targeting: Query<&crate::airstrike::Targeting, With<crate::player::LocalPlayer>>,
     mut system: MessageReader<SystemPause>,
 ) {
     // В прогоне замера и при отладочном автозапуске окно может быть и не в фокусе.
@@ -914,7 +930,7 @@ fn pause_on_escape_or_blur(
         return;
     }
     // Esc в наведении авиаудара отменяет его, а не ставит паузу.
-    if blurred || (keys.just_pressed(KeyCode::Escape) && !targeting.open) {
+    if blurred || (keys.just_pressed(KeyCode::Escape) && !targeting.single().is_ok_and(|t| t.open)) {
         next.set(GameState::Paused);
     }
 }

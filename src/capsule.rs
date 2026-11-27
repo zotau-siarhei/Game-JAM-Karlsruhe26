@@ -12,7 +12,6 @@ use crate::enemy::{self, EnemyKind, SpawnEnemy, SpawnPlace};
 use crate::explosion::Explosion;
 use crate::frame::{GameSet, RunMessages};
 use crate::rng::GameRng;
-use crate::rover::Rover;
 use crate::run::RunScoped;
 use crate::terrain::Terrain;
 
@@ -133,14 +132,15 @@ fn mark_landings(
     mut dice: ResMut<GameRng>,
     assets: Res<CapsuleAssets>,
     terrain: Res<Terrain>,
-    rover: Query<&Transform, With<Rover>>,
+    rovers: crate::coop::TargetRovers,
 ) {
-    let Some(rover) = rover.iter().next() else {
-        return;
-    };
     for request in requests.read() {
+        // Капсула садится у лунохода, к которому идёт волна с этой стороны.
+        let Some(anchor) = crate::coop::anchor_for(request.angle, &rovers) else {
+            return;
+        };
         let distance = dice.range(LANDING_DISTANCE.0, LANDING_DISTANCE.1);
-        let mut target = enemy::ring_point(rover.translation, request.angle, distance);
+        let mut target = enemy::ring_point(anchor, request.angle, distance);
         target.y = terrain.height_at(target.x, target.z);
 
         let ring = commands

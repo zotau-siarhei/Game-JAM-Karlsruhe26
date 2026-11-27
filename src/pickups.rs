@@ -165,6 +165,8 @@ pub struct WeaponPicked {
     pub weapon: CurrentWeapon,
     /// Этого вида у лунохода не было.
     pub new: bool,
+    /// Кто подобрал.
+    pub rover: Entity,
 }
 
 /// Всплывающая надпись подбора.
@@ -396,19 +398,28 @@ fn drop_crates(
     mut models: Models,
     time: Res<Time>,
     survival: Res<SurvivalTime>,
-    inventory: Res<Inventory>,
+    inventories: Query<&Inventory, With<Rover>>,
     terrain: Res<Terrain>,
     assets: Res<PickupAssets>,
     look: Res<CrateLook>,
     mut director: ResMut<CrateDirector>,
     mut dice: ResMut<GameRng>,
     crates: Query<(Entity, &Transform), With<Crate>>,
-    rover: Single<&Transform, (With<Rover>, Without<Crate>)>,
+    rovers: Query<(&Transform, &Health), (With<Rover>, Without<Crate>, Without<crate::coop::Downed>)>,
 ) {
-    // Далёкие ящики убираются, в предел входят только ближние.
+    // Ящики падают вокруг группы: среднего положения живых луноходов.
+    let alive: Vec<Vec3> = rovers.iter().filter(|(_, h)| !h.is_dead()).map(|(t, _)| t.translation).collect();
+    if alive.is_empty() {
+        return;
+    }
+    let center = alive.iter().sum::<Vec3>() / alive.len() as f32;
+    // Далёкие ото всех ящики убираются, в предел входят только ближние.
     let mut near = 0;
     for (entity, transform) in &crates {
-        let distance = transform.translation.with_y(0.0).distance(rover.translation.with_y(0.0));
+        let distance = alive
+            .iter()
+            .map(|p| transform.translation.with_y(0.0).distance(p.with_y(0.0)))
+            .fold(f32::INFINITY, f32::min);
         if distance > CRATE_FORGET_RADIUS {
             commands.entity(entity).despawn();
         } else if distance <= CRATE_COUNT_RADIUS {
@@ -427,7 +438,7 @@ fn drop_crates(
         .map(|_| {
             let angle = dice.range(0.0, std::f32::consts::TAU);
             let distance = dice.range(CRATE_RING.0, CRATE_RING.1);
-            let p = rover.translation + Vec3::new(angle.cos(), 0.0, angle.sin()) * distance;
+            let p = center + Vec3::new(angle.cos(), 0.0, angle.sin()) * distance;
             let near_ruin = director.ruins.iter().any(|r| r.with_y(0.0).distance(p.with_y(0.0)) < RUIN_RADIUS);
             (p, if near_ruin { RUIN_WEIGHT } else { 1.0 })
         })
@@ -450,9 +461,10 @@ fn drop_crates(
         return;
     }
 
-    // Содержимое: новые для лунохода виды выпадают чаще.
+    // Содержимое: виды, которых нет хоть у одного лунохода, выпадают чаще.
     let kinds = crate_weapons(survival.0);
-    let weights: Vec<f32> = kinds.iter().map(|w| if inventory.owns(*w) { 1.0 } else { 3.0 }).collect();
+    let weights: Vec<f32> =
+        kinds.iter().map(|w| if inventories.iter().all(|i| i.owns(*w)) { 1.0 } else { 3.0 }).collect();
     let mut roll = dice.range(0.0, weights.iter().sum());
     let weapon = kinds
         .iter()
@@ -609,28 +621,27 @@ fn descend(
     }
 }
 
-/// Подбор проездом.
+/// Подбор проездом: подбирает живой неподбитый луноход, проехавший рядом, в свой набор.
 fn collect(
     mut commands: Commands,
-    mut inventory: ResMut<Inventory>,
     items: Query<(Entity, &Transform, &Pickup, Has<GoldenCrate>), (Without<Parachuting>, Without<Tossed>)>,
-    rover: Single<(&Transform, &Health), With<Rover>>,
+    mut rovers: Query<(Entity, &Transform, &Health, &mut Inventory), (With<Rover>, Without<crate::coop::Downed>)>,
     mut upgrades: MessageWriter<UpgradePicked>,
     mut picked: MessageWriter<WeaponPicked>,
 ) {
-    let (rover, health) = *rover;
-    if health.is_dead() {
-        return;
-    }
     for (entity, transform, pickup, golden) in &items {
-        if transform.translation.with_y(0.0).distance(rover.translation.with_y(0.0)) > PICKUP_RADIUS {
+        let Some((rover_entity, rover, _, mut inventory)) = rovers.iter_mut().find(|(_, rover, health, _)| {
+            !health.is_dead()
+                && transform.translation.with_y(0.0).distance(rover.translation.with_y(0.0)) <= PICKUP_RADIUS
+        }) else {
             continue;
-        }
+        };
         if golden {
             // Надпись, звук и реплику даёт `upgrades::WeaponUpgraded`.
             commands.entity(entity).despawn();
             upgrades.write(UpgradePicked {
                 position: rover.translation,
+                rover: rover_entity,
             });
             continue;
         }
@@ -644,6 +655,7 @@ fn collect(
         picked.write(WeaponPicked {
             weapon: pickup.weapon,
             new,
+            rover: rover_entity,
         });
         let label = if new {
             format!("NEW: {}", pickup.weapon.name())

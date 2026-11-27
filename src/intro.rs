@@ -228,8 +228,7 @@ fn send_tutorials(
     enemies: Query<(), Added<Enemy>>,
     shells: Query<(), Added<Shell>>,
     pickups: Query<(), Added<Pickup>>,
-    rover: Query<&Health, With<Rover>>,
-    weapon: Res<CurrentWeapon>,
+    rover: Query<(&Health, &CurrentWeapon), (With<Rover>, With<crate::player::LocalPlayer>)>,
     buttons: Res<ButtonInput<MouseButton>>,
     device: Res<InputDevice>,
     mut explosions: MessageReader<Explosion>,
@@ -240,7 +239,8 @@ fn send_tutorials(
         tutorial.write(Tutorial::new("tut_shoot"));
     }
     // Снаряд игрока: мортира выбрана и спуск нажат. Снаряды врагов летят и без этого.
-    if !shells.is_empty() && *weapon == CurrentWeapon::Mortar && buttons.pressed(MouseButton::Left) {
+    let mortar = rover.iter().any(|(_, weapon)| *weapon == CurrentWeapon::Mortar);
+    if !shells.is_empty() && mortar && buttons.pressed(MouseButton::Left) {
         tutorial.write(Tutorial::new("tut_mortar"));
     }
     if explosions.read().any(|explosion| explosion.source_team == Team::Player) {
@@ -250,7 +250,7 @@ fn send_tutorials(
     if *device != InputDevice::Touch
         && rover
             .iter()
-            .any(|health| !health.is_dead() && health.fraction() < REPAIR_HINT_HEALTH)
+            .any(|(health, _)| !health.is_dead() && health.fraction() < REPAIR_HINT_HEALTH)
     {
         tutorial.write(Tutorial::new("tut_repair"));
     }

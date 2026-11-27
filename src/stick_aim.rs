@@ -18,7 +18,7 @@ use crate::enemy::Enemy;
 use crate::frame::GameSet;
 use crate::gamepad::{InputDevice, PadInput};
 use crate::haptics::Rumble;
-use crate::rover::Rover;
+use crate::player::LocalPlayer;
 use crate::run::{GameState, WorldRebuilt};
 use crate::steering;
 use crate::terrain::Terrain;
@@ -206,22 +206,23 @@ fn cursor_step(stick_world: Vec2, dt: f32, near_enemy: bool, assist: AimAssist) 
 fn aim_with_stick(
     time: Res<Time>,
     real: Res<Time<Real>>,
-    targeting: Res<crate::airstrike::Targeting>,
     device: Res<InputDevice>,
     input: Res<PadInput>,
-    weapon: Res<CurrentWeapon>,
     difficulty: Option<Res<RunDifficulty>>,
     terrain: Res<Terrain>,
     mut stick: ResMut<StickAim>,
-    mut aim: ResMut<AimPoint>,
     mut rumble: ResMut<Rumble>,
-    rover: Single<&Transform, With<Rover>>,
+    local: Single<
+        (&Transform, &mut AimPoint, &CurrentWeapon, &crate::airstrike::Targeting),
+        (With<LocalPlayer>, Without<Enemy>),
+    >,
     enemies: Query<(Entity, &Transform, &Health), With<Enemy>>,
     obstacles: crate::obstacles::NearObstacles,
 ) {
     if !device.stick() {
         return;
     }
+    let (rover, mut aim, weapon, targeting) = local.into_inner();
     // В наведении авиаудара время замедлено, а курсор идёт по реальному.
     let dt = if targeting.active() { real.delta_secs() } else { time.delta_secs() };
     let assist = difficulty.map(|d| d.0).unwrap_or_default().aim_assist();

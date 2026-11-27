@@ -1,7 +1,7 @@
 //! Уровни оружия: каждое оружие лунохода растёт за забег с первого до третьего уровня от золотых
 //! ящиков улучшения.
 //!
-//! Уровни лежат в ресурсе [`WeaponLevels`] и держатся до перестройки мира, даже если боезапас кончился.
+//! Уровни лежат в компоненте лунохода [`WeaponLevels`]: у каждого игрока свои. Они и держатся до перестройки мира, даже если боезапас кончился.
 //! Оружие перед выстрелом берёт числа своего уровня из таблиц ниже ([`machine_gun`], [`mortar`],
 //! [`rockets`], [`homing`], [`laser`], [`airstrike`]) вместо своих констант.
 //!
@@ -28,8 +28,7 @@ pub struct UpgradesPlugin;
 
 impl Plugin for UpgradesPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WeaponLevels>()
-            .add_run_message::<UpgradePicked>()
+        app.add_run_message::<UpgradePicked>()
             .add_run_message::<WeaponUpgraded>()
             .add_systems(
                 Update,
@@ -48,20 +47,21 @@ impl Plugin for UpgradesPlugin {
 #[cfg(debug_assertions)]
 fn debug_upgrade(
     keys: Res<ButtonInput<KeyCode>>,
-    rover: Query<&Transform, With<crate::rover::Rover>>,
+    rover: Query<(Entity, &Transform), With<crate::player::LocalPlayer>>,
     mut picked: MessageWriter<UpgradePicked>,
 ) {
     if keys.just_pressed(KeyCode::KeyU) {
-        if let Some(rover) = rover.iter().next() {
+        if let Ok((entity, rover)) = rover.single() {
             picked.write(UpgradePicked {
                 position: rover.translation,
+                rover: entity,
             });
         }
     }
 }
 
 /// Уровни оружия по видам в порядке [`CurrentWeapon::ALL`], от 1 до [`MAX_LEVEL`].
-#[derive(Resource, Debug, Clone, PartialEq)]
+#[derive(Component, Debug, Clone, PartialEq)]
 pub struct WeaponLevels([u8; CurrentWeapon::ALL.len()]);
 
 impl Default for WeaponLevels {
@@ -97,15 +97,17 @@ impl WeaponLevels {
 #[derive(Message, Debug, Clone, Copy)]
 pub struct UpgradePicked {
     pub position: Vec3,
+    /// Кто подобрал.
+    pub rover: Entity,
 }
 
 /// Чем кончился подбор золотого ящика.
 #[derive(Message, Debug, Clone, Copy, PartialEq)]
 pub enum WeaponUpgraded {
     /// Вид поднялся до уровня `level`.
-    Level { weapon: CurrentWeapon, level: u8, position: Vec3 },
+    Level { weapon: CurrentWeapon, level: u8, position: Vec3, rover: Entity },
     /// Всё имеющееся оружие на максимуме: боезапас пополнен до предела.
-    Refill { position: Vec3 },
+    Refill { position: Vec3, rover: Entity },
 }
 
 /// Что улучшить золотым ящиком.
@@ -143,28 +145,33 @@ pub fn apply_upgrade(levels: &mut WeaponLevels, inventory: &mut Inventory, upgra
     }
 }
 
-fn reset_levels(mut rebuilt: MessageReader<WorldRebuilt>, mut levels: ResMut<WeaponLevels>) {
+fn reset_levels(mut rebuilt: MessageReader<WorldRebuilt>, mut levels: Query<&mut WeaponLevels>) {
     if rebuilt.read().last().is_some() {
-        *levels = WeaponLevels::default();
+        for mut levels in &mut levels {
+            *levels = WeaponLevels::default();
+        }
     }
 }
 
+/// Золотой ящик улучшает оружие того, кто его подобрал.
 fn apply_picked(
     mut picked: MessageReader<UpgradePicked>,
-    mut levels: ResMut<WeaponLevels>,
-    mut inventory: ResMut<Inventory>,
-    current: Res<CurrentWeapon>,
+    mut rovers: Query<(&mut WeaponLevels, &mut Inventory, &CurrentWeapon)>,
     mut upgraded: MessageWriter<WeaponUpgraded>,
 ) {
     for p in picked.read() {
+        let Ok((mut levels, mut inventory, current)) = rovers.get_mut(p.rover) else {
+            continue;
+        };
         let upgrade = pick_upgrade(&levels, &inventory, *current);
         let result = match (upgrade, apply_upgrade(&mut levels, &mut inventory, upgrade)) {
             (Upgrade::Level(weapon), Some(level)) => WeaponUpgraded::Level {
                 weapon,
                 level,
                 position: p.position,
+                rover: p.rover,
             },
-            _ => WeaponUpgraded::Refill { position: p.position },
+            _ => WeaponUpgraded::Refill { position: p.position, rover: p.rover },
         };
         info!("Золотой ящик: {result:?}");
         upgraded.write(result);
@@ -364,12 +371,11 @@ mod tests {
     #[test]
     fn new_run_starts_at_first_level() {
         let mut app = App::new();
-        app.add_message::<WorldRebuilt>()
-            .insert_resource(levels(&[(CurrentWeapon::Mortar, 3)]))
-            .add_systems(Update, reset_levels);
+        app.add_message::<WorldRebuilt>().add_systems(Update, reset_levels);
+        let rover = app.world_mut().spawn(levels(&[(CurrentWeapon::Mortar, 3)])).id();
         app.world_mut().write_message(WorldRebuilt { seed: 1 });
         app.update();
-        assert_eq!(*app.world().resource::<WeaponLevels>(), WeaponLevels::default());
+        assert_eq!(*app.world().get::<WeaponLevels>(rover).unwrap(), WeaponLevels::default());
     }
 
     #[test]

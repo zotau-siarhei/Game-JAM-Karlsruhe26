@@ -23,6 +23,7 @@ mod capsule;
 mod casings;
 mod collapse;
 mod combat;
+mod coop;
 mod comic;
 mod debris;
 mod debris_forms;
@@ -61,6 +62,7 @@ mod music;
 mod pickups;
 mod props;
 mod perf;
+mod player;
 mod platform;
 mod fade;
 mod fonts;
@@ -86,6 +88,7 @@ mod rover;
 mod rover_look;
 mod settings;
 mod tank_look;
+mod team_hud;
 mod ui_scale;
 mod run;
 mod service;
@@ -151,7 +154,9 @@ fn main() {
     // Замер скорости: `cargo run -- --bench=180` (см. `perf.rs`).
     let bench = perf::Bench::from_args(args.clone());
     // Проверка волн без гибели: `cargo run -- --immortal`; в замере луноход тоже бессмертен.
-    let immortal = combat::Immortal(combat::Immortal::from_args(args).0 || bench.on);
+    let immortal = combat::Immortal(combat::Immortal::from_args(args.clone()).0 || bench.on);
+    // Несколько луноходов без сети: `cargo run -- --players=2` — остальными управляет бот (`coop.rs`).
+    let players = player::PlayerCount::from_args(args);
     // Профиль платформы (`profile.rs`) — после `debug_launch`: переопределения могут прийти и
     // переменными окружения, которые он ставит. На iOS класс устройства спрашивается здесь, в
     // главном потоке.
@@ -226,6 +231,7 @@ fn main() {
         .insert_resource(ClearColor(SKY_COLOR))
         .insert_resource(RunSeed::from_clock())
         .insert_resource(immortal)
+        .insert_resource(players)
         .insert_resource(bench)
         .add_plugins(plugins)
         // Частицы: плагину нужен рендер, поэтому он стоит здесь, а не среди плагинов игры.
@@ -382,6 +388,7 @@ fn game_plugins(app: &mut App) {
             intro::IntroPlugin,
             weapon_sfx::WeaponSfxPlugin,
             upgrades::UpgradesPlugin,
+            (player::PlayerPlugin, coop::CoopPlugin, team_hud::TeamHudPlugin),
             casings::CasingsPlugin,
             birds::BirdsPlugin,
         ));
