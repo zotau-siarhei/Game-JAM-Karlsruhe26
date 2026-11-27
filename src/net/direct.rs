@@ -1,0 +1,357 @@
+//! Роли сетевой игры и прямое подключение для разработки: `--host` и `--join=адрес:порт`.
+//!
+//! Ресурс [`NetRole`]: `Offline` — одиночная игра (сеть не поднимается), `Host` — считает мир,
+//! `Client` — ведёт свой луноход и показывает мир хоста. Без флагов роль `Offline` и `NetLink` нет.
+//!
+//! `--host` (или `--host=порт`: на 7447 может стоять своя служба комнат) поднимает узел на UDP 7447 с отладочным ключом из постоянной строки ([`debug_key`]) и
+//! пишет в лог полный адрес узла (`EndpointId@IP:порт`). `--join=IP:порт` собирает адрес хоста из
+//! того же ключа, `--join=EndpointId@IP:порт` подключается к узлу с любым ключом. На Android флаги —
+//! `adb shell setprop debug.spaceguard.args "--host"`.
+//!
+//! Рукопожатие по «Управлению»: клиент шлёт `Hello { protocol, name, device_class }`, хост отвечает
+//! `Welcome { player, session_token }` или `Refused { reason }` и закрывает соединение. Версию
+//! протокола для проверки отказа можно подменить: `SPACE_GUARD_NET_PROTOCOL=0`.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+
+use bevy::platform::time::Instant;
+use bevy::prelude::*;
+use iroh::SecretKey;
+
+use super::link::{LinkConfig, LinkEvent, NetLink, PeerId, Relay, describe, parse_addr};
+use super::protocol::MAX_PLAYERS;
+use super::protocol::play::{Control, DIRECT_PORT, DeviceClass, PROTOCOL, Refusal};
+use super::sim::NetSim;
+use crate::frame::GameSet;
+use crate::run::RecordsTable;
+use crate::settings::Settings;
+
+/// Роль устройства в сетевой игре.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetRole {
+    /// Одиночная игра: сети нет.
+    #[default]
+    Offline,
+    /// Считает мир для всех.
+    Host,
+    /// Ведёт свой луноход, мир приходит от хоста.
+    Client,
+}
+
+impl NetRole {
+    /// Решает ли устройство исход боя: в одиночной игре и у хоста.
+    pub fn authority(self) -> bool {
+        self != NetRole::Client
+    }
+}
+
+/// Прямое подключение из параметров запуска.
+#[derive(Resource, Debug, Clone, PartialEq, Eq)]
+pub enum Direct {
+    /// Порт узла хоста: 7447 или из `--host=порт`.
+    Host(u16),
+    /// Строка адреса как есть: `IP:порт` или `EndpointId@IP:порт`.
+    Join(String),
+}
+
+impl Direct {
+    /// `--host`, `--host=порт` или `--join=адрес`; последний флаг важнее.
+    pub fn from_args(args: impl IntoIterator<Item = String>) -> Option<Direct> {
+        let mut direct = None;
+        for arg in args {
+            if arg == "--host" {
+                direct = Some(Direct::Host(DIRECT_PORT));
+            } else if let Some(port) = arg.strip_prefix("--host=") {
+                direct = Some(Direct::Host(port.parse().unwrap_or(DIRECT_PORT)));
+            } else if let Some(addr) = arg.strip_prefix("--join=") {
+                direct = Some(Direct::Join(addr.to_string()));
+            }
+        }
+        direct
+    }
+}
+
+/// Строка отладочного ключа хоста ровно в 32 байта: ключ ed25519 из любых 32 байт.
+const DEBUG_KEY_SEED: &[u8; 32] = b"space-guard/net-coop/debug-host!";
+
+/// Отладочный ключ хоста прямого подключения. Есть только под `--host`: в режиме комнат у каждого
+/// запуска свой случайный ключ.
+pub fn debug_key() -> SecretKey {
+    SecretKey::from_bytes(DEBUG_KEY_SEED)
+}
+
+/// Версия протокола в рукопожатии; `net.protocol` подменяет её для проверки отказа.
+fn protocol() -> u16 {
+    crate::profile::debug_value("net.protocol").and_then(|text| text.trim().parse().ok()).unwrap_or(PROTOCOL)
+}
+
+/// Что видит игрок о сетевом сеансе: экран лобби (задача 2.1) возьмёт отсюда.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NetStatus {
+    #[default]
+    Idle,
+    /// Хост ждёт игроков; клиент соединяется.
+    Waiting,
+    /// Клиент принят хостом.
+    Joined,
+    /// Не вышло: строка для экрана.
+    Failed(String),
+}
+
+/// Игрок, принятый хостом.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemotePlayer {
+    pub player: u8,
+    pub name: String,
+    pub device_class: DeviceClass,
+    pub session_token: u64,
+}
+
+/// Сетевой сеанс: игроки у хоста, свой номер у клиента.
+#[derive(Resource, Debug, Default)]
+pub struct Session {
+    pub status: NetStatus,
+    /// Хост: принятые игроки по собеседнику.
+    pub players: HashMap<PeerId, RemotePlayer>,
+    /// Клиент: свой номер после `Welcome`; хост — 0.
+    pub me: Option<u8>,
+    pub session_token: u64,
+    /// Клиент: соединение с хостом.
+    pub host: Option<PeerId>,
+    /// Хост: соединения, ещё не приславшие `Hello`, и когда открыты.
+    pending: HashMap<PeerId, Instant>,
+}
+
+/// Сколько хост ждёт `Hello`.
+const HELLO_TIMEOUT: f32 = 5.0;
+
+/// Плагин ролей и прямого подключения.
+pub struct NetPlugin;
+
+impl Plugin for NetPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<NetRole>()
+            .init_resource::<Session>()
+            .add_systems(Startup, start_direct)
+            .add_systems(Update, handshake.in_set(GameSet::Screens).run_if(resource_exists::<NetLink>));
+    }
+}
+
+/// Поднимает сеть по флагам запуска.
+fn start_direct(direct: Option<Res<Direct>>, mut commands: Commands, mut session: ResMut<Session>) {
+    let Some(direct) = direct else { return };
+    let sim = NetSim::from_debug();
+    let port = match &*direct {
+        Direct::Host(port) => *port,
+        Direct::Join(_) => 0,
+    };
+    let (role, config, target) = match &*direct {
+        Direct::Host(port) => {
+            let config = LinkConfig {
+                bind: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port))),
+                secret_key: Some(debug_key()),
+                accept: true,
+                relay: Relay::Disabled,
+                sim,
+            };
+            (NetRole::Host, config, None)
+        }
+        Direct::Join(text) => {
+            let Some(addr) = parse_addr(text, debug_key().public()) else {
+                warn!("Сеть: адрес --join={text} не разобран (IP:порт или EndpointId@IP:порт), игра без сети");
+                return;
+            };
+            (NetRole::Client, LinkConfig { sim, ..default() }, Some(addr))
+        }
+    };
+    let link = match NetLink::start(config) {
+        Ok(link) => link,
+        Err(error) => {
+            warn!("Сеть: {error}, игра без сети");
+            return;
+        }
+    };
+    match target {
+        Some(addr) => {
+            info!("Сеть: клиент, подключение к {}", describe(&addr));
+            link.connect(addr);
+        }
+        None => {
+            info!("Сеть: хост на UDP {port}");
+            session.me = Some(0);
+        }
+    }
+    session.status = NetStatus::Waiting;
+    commands.insert_resource(role);
+    commands.insert_resource(link);
+}
+
+/// Рукопожатие и учёт соединений.
+fn handshake(
+    link: Res<NetLink>,
+    role: Res<NetRole>,
+    mut session: ResMut<Session>,
+    records: Res<RecordsTable>,
+    settings: Res<Settings>,
+) {
+    let session = &mut *session;
+    while let Some(event) = link.poll() {
+        match event {
+            LinkEvent::Addr(addr) => {
+                if *role == NetRole::Host {
+                    info!("Сеть: адрес узла хоста: {}", describe(&addr));
+                }
+            }
+            LinkEvent::Failed(error) => {
+                warn!("Сеть: узел не поднят: {error}");
+                session.status = NetStatus::Failed("NETWORK DID NOT START".into());
+            }
+            LinkEvent::ConnectFailed { addr, reason } => {
+                warn!("Сеть: нет соединения с {}: {reason}", describe(&addr));
+                session.status = NetStatus::Failed("NO CONNECTION TO THE HOST".into());
+            }
+            LinkEvent::Connected { peer, remote } => match *role {
+                NetRole::Host => {
+                    info!("Сеть: входящее соединение от {}", remote.fmt_short());
+                    session.pending.insert(peer, Instant::now());
+                }
+                _ => {
+                    session.host = Some(peer);
+                    let name = records.table(settings.difficulty).last_name.clone();
+                    let device_class = super::device_class(&crate::profile::get().name);
+                    link.send(peer, &Control::Hello { protocol: protocol(), name, device_class });
+                }
+            },
+            LinkEvent::Packet(packet) => {
+                let Some(control) = packet.decode::<Control>() else { continue };
+                match *role {
+                    NetRole::Host => host_control(&link, session, packet.peer, control),
+                    _ => client_control(session, control),
+                }
+            }
+            LinkEvent::Disconnected { peer, reason } => {
+                session.pending.remove(&peer);
+                if let Some(player) = session.players.remove(&peer) {
+                    info!("Сеть: отключён игрок {} ({reason})", player.player);
+                }
+                if session.host == Some(peer) {
+                    session.host = None;
+                    if session.status == NetStatus::Joined {
+                        warn!("Сеть: связь с хостом потеряна ({reason})");
+                        session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
+                    }
+                }
+            }
+        }
+    }
+    // Соединение без `Hello` не держит место.
+    session.pending.retain(|peer, opened| {
+        let waiting = opened.elapsed().as_secs_f32() < HELLO_TIMEOUT;
+        if !waiting {
+            link.send(*peer, &Control::Refused { reason: Refusal::BadRequest });
+            link.disconnect(*peer, "no hello");
+        }
+        waiting
+    });
+}
+
+/// Хост: `Hello` нового игрока.
+fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Control) {
+    if session.pending.remove(&peer).is_none() {
+        // Принятый игрок: остальные пакеты «Управления» — задачи лобби и забега.
+        return;
+    }
+    let Control::Hello { protocol: theirs, name, device_class } = control else {
+        refuse(link, peer, Refusal::BadRequest);
+        return;
+    };
+    if theirs != protocol() {
+        info!("Сеть: отказ «{name}»: другая версия протокола ({theirs}, у хоста {})", protocol());
+        refuse(link, peer, Refusal::WrongVersion);
+        return;
+    }
+    let Some(player) = (1..MAX_PLAYERS).find(|number| session.players.values().all(|taken| taken.player != *number)) else {
+        info!("Сеть: отказ «{name}»: уже {MAX_PLAYERS} игрока");
+        refuse(link, peer, Refusal::Full);
+        return;
+    };
+    let session_token = session_token(peer);
+    info!("Сеть: подключён игрок {player} «{name}» ({device_class:?})");
+    link.send(peer, &Control::Welcome { player, session_token });
+    session.players.insert(peer, RemotePlayer { player, name, device_class, session_token });
+}
+
+fn refuse(link: &NetLink, peer: PeerId, reason: Refusal) {
+    link.send(peer, &Control::Refused { reason });
+    link.disconnect(peer, refusal_text(reason));
+}
+
+/// Клиент: ответ хоста.
+fn client_control(session: &mut Session, control: Control) {
+    match control {
+        Control::Welcome { player, session_token } => {
+            info!("Сеть: хост принял, мы — игрок {player}");
+            session.me = Some(player);
+            session.session_token = session_token;
+            session.status = NetStatus::Joined;
+        }
+        Control::Refused { reason } => {
+            warn!("Сеть: хост отказал: {}", refusal_text(reason));
+            session.status = NetStatus::Failed(refusal_text(reason).to_uppercase());
+        }
+        // Лобби, старт и забег — задачи 2–7.
+        _ => {}
+    }
+}
+
+/// Причина отказа для игрока.
+pub fn refusal_text(reason: Refusal) -> &'static str {
+    match reason {
+        Refusal::WrongVersion => "Другая версия игры",
+        Refusal::Full => "Игра заполнена",
+        Refusal::RunInProgress => "Забег уже идёт",
+        Refusal::BadRequest => "Хост не понял запрос",
+    }
+}
+
+/// Ключ переподключения: игроку знать чужой незачем, угадывать его некому — соединение и так
+/// шифровано и подписано ключом узла.
+fn session_token(peer: PeerId) -> u64 {
+    let mut rng = super::sim::SimRng::from_clock();
+    let high = (rng.unit() * (1u32 << 24) as f32) as u64;
+    let low = (rng.unit() * (1u32 << 24) as f32) as u64;
+    (high << 40) ^ (low << 16) ^ u64::from(peer.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn флаги_прямого_подключения() {
+        assert_eq!(Direct::from_args(args(&["game"])), None);
+        assert_eq!(Direct::from_args(args(&["game", "--host"])), Some(Direct::Host(7447)));
+        assert_eq!(Direct::from_args(args(&["game", "--host=17447"])), Some(Direct::Host(17447)));
+        assert_eq!(
+            Direct::from_args(args(&["game", "--join=127.0.0.1:7447"])),
+            Some(Direct::Join("127.0.0.1:7447".into()))
+        );
+    }
+
+    #[test]
+    fn адрес_хоста_из_отладочного_ключа() {
+        let key = debug_key().public();
+        let addr = parse_addr("127.0.0.1:7447", key).unwrap();
+        assert_eq!(addr.id, key);
+        assert_eq!(addr.ip_addrs().next(), Some(&"127.0.0.1:7447".parse().unwrap()));
+        let other = SecretKey::from_bytes(&[7; 32]).public();
+        assert_eq!(parse_addr(&format!("{other}@10.0.0.2:7447"), key).unwrap().id, other);
+        assert!(parse_addr("localhost", key).is_none());
+        assert!(NetRole::Offline.authority() && NetRole::Host.authority() && !NetRole::Client.authority());
+    }
+}

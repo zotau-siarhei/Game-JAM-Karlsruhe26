@@ -150,6 +150,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // Замер скорости: `cargo run -- --bench=180` (см. `perf.rs`).
     let bench = perf::Bench::from_args(args.clone());
+    // Прямое подключение для разработки: `--host` и `--join=адрес:порт` (см. `net/direct.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let direct = net::direct::Direct::from_args(args.clone());
     // Проверка волн без гибели: `cargo run -- --immortal`; в замере луноход тоже бессмертен.
     let immortal = combat::Immortal(combat::Immortal::from_args(args).0 || bench.on);
     // Профиль платформы (`profile.rs`) — после `debug_launch`: переопределения могут прийти и
@@ -222,8 +225,12 @@ fn main() {
         ..default()
     });
     let plugins = plugins.set(task_pools(&profile.threads));
-    App::new()
-        .insert_resource(ClearColor(SKY_COLOR))
+    let mut app = App::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(direct) = direct {
+        app.insert_resource(direct);
+    }
+    app.insert_resource(ClearColor(SKY_COLOR))
         .insert_resource(RunSeed::from_clock())
         .insert_resource(immortal)
         .insert_resource(bench)
@@ -293,6 +300,9 @@ fn game_plugins(app: &mut App) {
     app.add_plugins(profile::ProfilePlugin);
     // Настройки игрока и сложность: из них берут начальные значения качество и меню.
     app.add_plugins((settings::SettingsPlugin, difficulty::DifficultyPlugin, menu::MenuPlugin, google_auth::GoogleAuthPlugin, rooms::RoomsPlugin));
+    // Роли сетевой игры и прямое подключение по флагам; без флагов сети нет.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(net::NetPlugin);
     // Порядок кадра и игровой генератор случайных чисел.
     app.add_plugins((
         frame::FramePlugin,
