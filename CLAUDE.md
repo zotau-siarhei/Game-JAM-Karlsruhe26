@@ -122,6 +122,15 @@
   `cargo run -- probe <EndpointId> 127.0.0.1:17447` — вход этого компьютера у службы и новая комната. Выкладка —
   `scripts/deploy-server.sh root@IP [--certs ПАПКА] [--google-client ID] [--firewall]`, юнит
   `server/space-guard-server.service`. Тесты — `cd server && cargo test` (сетевые на 127.0.0.1).
+- Игра через сервер — `src/rooms.rs` (`Room`, `RoomRequest`, `rooms::client`): по первому действию в «Мультиплеере»
+  поднимается `NetLink` со своим ретранслятором, с него же — соединение со службой (`NetLink::connect_service`);
+  после `RoomJoined` хост ждёт, клиент соединяется с хостом, оба в лобби (`net::lobby`: код, быстрая игра). Адрес
+  службы и ретранслятора — `src/net/server.rs` (константы, пока `None`; отладка — `--server=EndpointId@IP:порт
+  --relay=https://IP:порт --relay-root=root.pem [--relay-quic=порт]`). Выход в меню из лобби или забега — выход
+  из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Две копии одного аккаунта на
+  одном компьютере: сервер `run … --debug-accounts`, игры с `SPACE_GUARD_DEBUG_ACCOUNT=host|client`; без рук —
+  `SPACE_GUARD_ROOM=create|quick|<код>`, `SPACE_GUARD_NET_START=секунд`, `SPACE_GUARD_SCENE=gameover
+  SPACE_GUARD_DIE_AT=секунд` (у хоста гибнут все), `SPACE_GUARD_KEYS_IN=lobby SPACE_GUARD_KEYS=c,p`.
 - Мини-карта — `src/minimap.rs`: новой сущности с меткой добавь запрос в `update_markers`.
 - Меню — `src/menu.rs` (главное меню и подэкраны: сложность, настройки, рекорды, авторы). Настройки
   (качество, громкости, субтитры, вибрация, выбранная сложность) — ресурс `Settings` из `src/settings.rs`,

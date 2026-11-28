@@ -49,8 +49,15 @@ impl Plugin for RoomsPlugin {
             );
         }
         #[cfg(target_arch = "wasm32")]
-        app.add_systems(Update, (|mut requests: MessageReader<RoomRequest>| requests.read().count()).in_set(GameSet::Presentation));
+        app.add_systems(Update, discard_requests.in_set(GameSet::Presentation));
     }
+}
+
+/// Браузер: комнат нет, действия просто читаются.
+#[cfg(target_arch = "wasm32")]
+fn discard_requests(mut requests: MessageReader<RoomRequest>, mut leave: MessageReader<LeaveNetwork>) {
+    requests.read().count();
+    leave.read().count();
 }
 
 /// Что сейчас с комнатой.

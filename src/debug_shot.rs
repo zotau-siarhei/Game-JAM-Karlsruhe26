@@ -45,7 +45,7 @@
 //!   у хоста сетевой игры гибнут все луноходы: конец забега у всех.
 //! - `SPACE_GUARD_SCENE=downed` (с `--players=2`, без `--immortal`) — на 2-й секунде свой луноход
 //!   подбит, бот едет его поднимать; с `SPACE_GUARD_DOWN=bot` подбит бот в 70 м за краем экрана.
-//! - `SPACE_GUARD_MENU=difficulty|settings|records|records-hard|authors|online` — меню сразу открывает
+//! - `SPACE_GUARD_MENU=difficulty|settings|records|records-hard|authors|online|join` — меню сразу открывает
 //!   этот подэкран (`menu`): снять его без рук.
 //! - `SPACE_GUARD_KEYS=down,down,enter,left` — через секунду после входа в меню клавиши нажимаются
 //!   по одной раз в 0,4 с (`up`, `down`, `left`, `right`, `enter`, `space`, `esc`, `q`, `c`, `p`): пройти
@@ -146,6 +146,7 @@ fn open_menu_page(
         Some("records-hard") => MenuPage::Records(Difficulty::Hard),
         Some("authors") => MenuPage::Authors,
         Some("online") => MenuPage::Online,
+        Some("join") => MenuPage::JoinCode,
         _ => return,
     };
     menu.page = page;
