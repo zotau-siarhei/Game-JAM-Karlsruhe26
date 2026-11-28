@@ -20,6 +20,8 @@
 //! - `boss_dig` — босс в 20 м от лунохода получает восемь обычных ракет подряд, потом два снаряда мортиры
 //!   под ноги. В лог — насколько босс опустился, зазор под ступнями и под туловищем (меньше нуля —
 //!   ушли в землю) и глубина ямы под центром, потом гибель и кратер на её месте; снимки сбоку.
+//! - `net` — сетевая игра на одном компьютере (хост и клиент через сервер комнат или `--host`/`--join`):
+//!   60 с боя, сверка здоровья, врагов, рельефа, разрушенных домов и объектов, задержки (`net_check`).
 
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
@@ -46,6 +48,15 @@ impl Plugin for DebugChecksPlugin {
         let Ok(scene) = std::env::var("SPACE_GUARD_CHECK") else {
             return;
         };
+        if net_check::active() {
+            app.init_resource::<net_check::Blasts>()
+                .add_systems(Update, (net_check::record_blasts, net_check::check).chain().in_set(GameSet::Presentation))
+                .add_systems(
+                Update,
+                net_check::drive.after(crate::coop::drive_bots).in_set(crate::player::InputWrite),
+            );
+            return;
+        }
         let dir = std::env::var("SPACE_GUARD_SHOT_DIR").unwrap_or_else(|_| ".".into());
         app.insert_resource(Check {
             scene,
@@ -1057,5 +1068,388 @@ fn check_boss_dig(
     {
         let look = Vec3::new(at.x, anchor.y, at.z);
         *cam = Transform::from_translation(look + Vec3::new(17.0, 7.0, 6.0)).looking_at(look - Vec3::Y, Vec3::Y);
+    }
+}
+
+/// Сцена `net` (`net-coop` 9.1): хост и клиент на одном компьютере, у каждого свой луноход едет кругом
+/// и стреляет по ближайшему врагу; хост ставит врагов, валит деревья взрывами, рушит дома и лечит
+/// луноходы, чтобы забег дожил до конца. На 60-й секунде забега хост пишет сводку в
+/// `SPACE_GUARD_SHOT_DIR/net_host.json`; клиент — свою на [`NET_CLIENT_LAG`] позже (события хоста
+/// успели дойти), сверяет и пишет итог «Проверка net: совпадает» или что разошлось, и задержки:
+/// свой луноход клиента у хоста и луноход хоста у клиента — по истории положений и часам компьютера.
+mod net_check {
+    use std::collections::{HashMap, HashSet};
+
+    use bevy::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    use crate::buildings::House;
+    use crate::combat::{Damage, Heal, Health, SurvivalTime, Team};
+    use crate::enemy::{Enemy, EnemyKind, SpawnEnemy, SpawnPlace};
+    use crate::explosion::Explosion;
+    use crate::netplay::{NetHold, NetRole};
+    use crate::player::{LocalPlayer, Player, PlayerInput};
+    use crate::props::{Prop, PropKind, Props};
+    use crate::rover::Rover;
+    use crate::run::GameState;
+    use crate::settlements::Settlements;
+    use crate::terrain::Terrain;
+    use crate::weapons::CurrentWeapon;
+
+    /// Секунда забега, на которой сверяются хост и клиент.
+    const NET_AT: f32 = 60.0;
+    /// Клиент пишет сводку позже хоста: события и снимки хоста до [`NET_AT`] успели дойти.
+    pub const NET_CLIENT_LAG: f32 = 0.8;
+    /// Сетка высот для сверки рельефа: от −120 до 120 м с шагом 2 м.
+    const GRID_HALF: i32 = 60;
+    const GRID_STEP: f32 = 2.0;
+
+    /// Сводка одного устройства.
+    #[derive(Serialize, Deserialize, Default)]
+    pub struct Summary {
+        survival: f32,
+        health: Vec<(u8, f32)>,
+        enemies: usize,
+        houses: Vec<(i32, i32, usize)>,
+        props: Vec<(i32, i32, Vec<(usize, char)>)>,
+        heights: Vec<f32>,
+        /// Положения луноходов раз в 50 мс: время компьютера, мс, игрок, x, z.
+        history: Vec<(u64, u8, f32, f32)>,
+        /// Взрывы и траншеи последних секунд: x, z, радиус. Рельеф вокруг них не сверяется — хост и
+        /// клиент пишут сводку в разные моменты.
+        #[serde(default)]
+        recent: Vec<(f32, f32, f32)>,
+    }
+
+    /// Взрывы и траншеи забега: секунда забега, x, z, радиус.
+    #[derive(Resource, Default)]
+    pub struct Blasts(Vec<(f32, f32, f32, f32)>);
+
+    pub fn record_blasts(
+        survival: Res<SurvivalTime>,
+        mut blasts: ResMut<Blasts>,
+        mut explosions: MessageReader<Explosion>,
+        mut cuts: MessageReader<crate::laser::LaserCut>,
+    ) {
+        let t = survival.0;
+        for e in explosions.read() {
+            blasts.0.push((t, e.position.x, e.position.z, e.radius));
+        }
+        for c in cuts.read() {
+            // Траншея — кругами вдоль отрезка.
+            let n = (c.from.distance(c.to) / 3.0).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let p = c.from.lerp(c.to, i as f32 / n as f32);
+                blasts.0.push((t, p.x, p.y, c.half_width + 2.0));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Progress {
+        history: Vec<(u64, u8, f32, f32)>,
+        last_sample: u64,
+        done: bool,
+        /// Хост закрывается в этот момент (часы компьютера, мс): клиент успел сверить.
+        exit_at: Option<u64>,
+        enemies_at: u32,
+        blasts: u32,
+        ruins: u32,
+        heals: u32,
+    }
+
+    fn wall_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    }
+
+    pub fn active() -> bool {
+        std::env::var("SPACE_GUARD_CHECK").is_ok_and(|scene| scene == "net")
+    }
+
+    /// Свой луноход едет кругом радиуса 12 м вокруг места старта и стреляет по ближайшему врагу.
+    pub fn drive(
+        state: Res<State<GameState>>,
+        hold: Option<Res<NetHold>>,
+        mut rover: Query<(&Transform, &mut PlayerInput), With<LocalPlayer>>,
+        enemies: Query<(&Transform, &Health), (With<Enemy>, Without<LocalPlayer>)>,
+        mut center: Local<Option<Vec2>>,
+    ) {
+        if *state.get() != GameState::Playing || hold.is_some_and(|hold| hold.0) {
+            return;
+        }
+        let Ok((transform, mut input)) = rover.single_mut() else {
+            return;
+        };
+        let me = transform.translation.xz();
+        let c = *center.get_or_insert(me + Vec2::new(-12.0, 0.0));
+        let r = me - c;
+        let tangent = Vec2::new(-r.y, r.x).normalize_or_zero();
+        let radial = -r.normalize_or_zero() * ((r.length() - 12.0) / 12.0).clamp(-1.0, 1.0);
+        input.throttle = 0.0;
+        input.turn = 0.0;
+        input.drive = (tangent + radial).normalize_or_zero() * 0.6;
+        let target = enemies
+            .iter()
+            .filter(|(_, h)| !h.is_dead())
+            .map(|(t, _)| t.translation)
+            .filter(|p| p.xz().distance(me) < 35.0)
+            .min_by(|a, b| a.xz().distance(me).total_cmp(&b.xz().distance(me)));
+        if let Some(target) = target {
+            input.aim = target;
+        }
+        input.firing = target.is_some();
+        input.select = Some(CurrentWeapon::MachineGun);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(
+        mut local: Local<Progress>,
+        game: Res<State<GameState>>,
+        role: Option<Res<NetRole>>,
+        survival: Res<SurvivalTime>,
+        rovers: Query<(Entity, &Player, &Transform, &Health), With<Rover>>,
+        enemies: Query<&Health, With<Enemy>>,
+        trees: Query<(&Prop, &Transform, Option<&Health>)>,
+        houses: Query<(Entity, &Transform, &Health), With<House>>,
+        props: Res<Props>,
+        settlements: Res<Settlements>,
+        terrain: Res<Terrain>,
+        (mut spawn, mut explosions, mut damage, mut heal): (
+            MessageWriter<SpawnEnemy>,
+            MessageWriter<Explosion>,
+            MessageWriter<Damage>,
+            MessageWriter<Heal>,
+        ),
+        mut exit: MessageWriter<AppExit>,
+        blasts: Res<Blasts>,
+    ) {
+        let st = &mut *local;
+        if st.exit_at.is_some_and(|at| wall_ms() >= at) {
+            exit.write(AppExit::Success);
+            return;
+        }
+        let role = role.map_or(NetRole::Offline, |r| *r);
+        if st.done || role == NetRole::Offline || !matches!(game.get(), GameState::Playing | GameState::Paused) {
+            return;
+        }
+        let t = survival.0;
+        let now = wall_ms();
+        if now >= st.last_sample + 50 {
+            st.last_sample = now;
+            for (_, player, transform, _) in &rovers {
+                st.history.push((now, player.0, transform.translation.x, transform.translation.z));
+            }
+        }
+        let positions: Vec<Vec3> = {
+            let mut list: Vec<_> = rovers.iter().map(|(_, p, tr, _)| (p.0, tr.translation)).collect();
+            list.sort_by_key(|(p, _)| *p);
+            list.into_iter().map(|(_, p)| p).collect()
+        };
+        if role == NetRole::Host && !positions.is_empty() {
+            let ground = |p: Vec3| Vec3::new(p.x, terrain.height_at(p.x, p.z), p.z);
+            // Враги у каждого лунохода на 3-й и 30-й секунде.
+            for (k, at) in [3.0, 30.0].into_iter().enumerate() {
+                if st.enemies_at == k as u32 && t >= at {
+                    st.enemies_at += 1;
+                    for (i, p) in positions.iter().enumerate() {
+                        for (j, kind) in [EnemyKind::RamShooter, EnemyKind::Mortar].into_iter().enumerate() {
+                            let a = (i * 2 + j) as f32 * 1.7 + k as f32;
+                            let place = SpawnPlace::Point(ground(*p + Vec3::new(a.cos(), 0.0, a.sin()) * 28.0));
+                            spawn.write(SpawnEnemy { place, kind });
+                        }
+                    }
+                }
+            }
+            // Раз в 4 с — взрыв у ближайшего стоящего дерева очередного лунохода.
+            if t >= 6.0 + st.blasts as f32 * 4.0 && t < NET_AT - 1.0 {
+                let me = positions[st.blasts as usize % positions.len()];
+                st.blasts += 1;
+                let tree = trees
+                    .iter()
+                    .filter(|(p, _, h)| p.kind == PropKind::Tree && h.is_some_and(|h| !h.is_dead()))
+                    .map(|(_, tr, _)| tr.translation)
+                    .filter(|p| p.xz().distance(me.xz()) > 6.0)
+                    .min_by(|a, b| a.xz().distance(me.xz()).total_cmp(&b.xz().distance(me.xz())));
+                if let Some(tree) = tree.filter(|p| p.xz().distance(me.xz()) < 45.0) {
+                    explosions.write(Explosion { position: ground(tree + Vec3::X), radius: 3.5, power: 1.2, source_team: Team::Player });
+                }
+            }
+            // Раз в 15 с — ближайший к очередному луноходу дом рушится.
+            if t >= 10.0 + st.ruins as f32 * 15.0 && t < NET_AT - 2.0 {
+                let me = positions[st.ruins as usize % positions.len()];
+                st.ruins += 1;
+                let house = houses
+                    .iter()
+                    .filter(|(_, _, h)| !h.is_dead())
+                    .min_by(|a, b| a.1.translation.distance(me).total_cmp(&b.1.translation.distance(me)));
+                if let Some((house, _, health)) = house.filter(|(_, tr, _)| tr.translation.xz().distance(me.xz()) < 150.0) {
+                    damage.write(Damage { target: house, amount: health.max * 2.0, source_team: Team::Player });
+                }
+            }
+            // Раз в 10 с (на 5-й, 15-й…) — луноходы здоровы: забег доживает до сверки, а лечение не
+            // попадает между сводками хоста и клиента.
+            if t >= 5.0 + st.heals as f32 * 10.0 {
+                st.heals += 1;
+                for (entity, ..) in &rovers {
+                    heal.write(Heal { target: entity, amount: 10_000.0 });
+                }
+            }
+        }
+        let host = role == NetRole::Host;
+        let due = if host { NET_AT } else { NET_AT + NET_CLIENT_LAG };
+        if t < due {
+            return;
+        }
+        st.done = true;
+        let dir = std::env::var("SPACE_GUARD_SHOT_DIR").unwrap_or_else(|_| ".".into());
+        let summary = Summary {
+            survival: t,
+            health: rovers.iter().map(|(_, p, _, h)| (p.0, h.current)).collect(),
+            enemies: enemies.iter().filter(|h| !h.is_dead()).count(),
+            houses: settlements.destroyed().map(|id| (id.region.x, id.region.y, id.index)).collect(),
+            props: props.broken().map(|(c, list)| (c.x, c.y, list)).collect(),
+            heights: (-GRID_HALF..=GRID_HALF)
+                .flat_map(|z| (-GRID_HALF..=GRID_HALF).map(move |x| (x, z)))
+                .map(|(x, z)| terrain.height_at(x as f32 * GRID_STEP, z as f32 * GRID_STEP))
+                .collect(),
+            history: std::mem::take(&mut st.history),
+            recent: blasts.0.iter().filter(|b| b.0 > t - 2.5).map(|b| (b.1, b.2, b.3)).collect(),
+        };
+        let name = if host { "net_host.json" } else { "net_client.json" };
+        let path = format!("{dir}/{name}");
+        match serde_json::to_string(&summary).map(|text| std::fs::write(&path, text)) {
+            Ok(Ok(())) => info!("Проверка net: сводка {path} на {t:.1} с"),
+            _ => warn!("Проверка net: сводку {path} записать не удалось"),
+        }
+        if host {
+            // Хост ждёт, пока клиент сверится, и закрывается: клиент не должен увидеть ухода хоста раньше.
+            st.exit_at = Some(wall_ms() + 8_000);
+            return;
+        }
+        let host_path = format!("{dir}/net_host.json");
+        let host: Option<Summary> = (0..50).find_map(|_| {
+            let found = std::fs::read_to_string(&host_path).ok().and_then(|text| serde_json::from_str(&text).ok());
+            if found.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            found
+        });
+        match host {
+            Some(host) => report(&host, &summary),
+            None => warn!("Проверка net: сводки хоста {host_path} нет"),
+        }
+        exit.write(AppExit::Success);
+    }
+
+    /// Сверка: что разошлось — строками в лог, итог одной строкой.
+    fn report(host: &Summary, client: &Summary) {
+        let mut problems = Vec::new();
+        // Здоровье: клиент видит его снимками, на задержку показа позже.
+        for (player, h) in &host.health {
+            match client.health.iter().find(|(p, _)| p == player) {
+                Some((_, c)) if (h - c).abs() <= 0.2 * crate::combat::ROVER_MAX_HEALTH => {}
+                other => problems.push(format!("здоровье игрока {player}: хост {h:.0}, клиент {:?}", other.map(|(_, c)| *c))),
+            }
+        }
+        info!("Проверка net: здоровье хост {:?}, клиент {:?}", host.health, client.health);
+        let enemies = host.enemies.abs_diff(client.enemies);
+        info!("Проверка net: врагов хост {}, клиент {}", host.enemies, client.enemies);
+        if enemies > 2 {
+            problems.push(format!("врагов хост {}, клиент {}", host.enemies, client.enemies));
+        }
+        let h_houses: HashSet<_> = host.houses.iter().collect();
+        let c_houses: HashSet<_> = client.houses.iter().collect();
+        let missing = h_houses.difference(&c_houses).count();
+        let extra = c_houses.difference(&h_houses).count();
+        info!("Проверка net: разрушенных домов хост {}, клиент {} (нет у клиента {missing}, лишних {extra})", h_houses.len(), c_houses.len());
+        if missing > 0 || extra > 1 {
+            problems.push(format!("дома: нет у клиента {missing}, лишних {extra}"));
+        }
+        // Объекты — только в участках, построенных у обоих, у места боя: дальние участки клиент мог
+        // построить ключом от хоста раньше, чем их меш (а с ним лужи и тропинки) появился в сцене.
+        let c_props: HashMap<(i32, i32), &Vec<(usize, char)>> = client.props.iter().map(|(x, z, l)| ((*x, *z), l)).collect();
+        let (mut both, mut missing, mut extra, mut total) = (0, 0, 0, 0);
+        for (x, z, list) in &host.props {
+            let middle = crate::terrain::chunk_origin(IVec2::new(*x, *z)) + Vec2::splat(crate::terrain::CHUNK_SIZE as f32 * 0.5);
+            if middle.abs().max_element() > GRID_HALF as f32 * GRID_STEP {
+                continue;
+            }
+            let Some(other) = c_props.get(&(*x, *z)) else { continue };
+            both += 1;
+            let a: HashSet<_> = list.iter().collect();
+            let b: HashSet<_> = other.iter().collect();
+            total += a.len();
+            missing += a.difference(&b).count();
+            extra += b.difference(&a).count();
+        }
+        info!("Проверка net: объекты в {both} общих участках — разрушенных у хоста {total}, нет у клиента {missing}, лишних у клиента {extra}");
+        if missing > 0 || extra > 3 {
+            problems.push(format!("объекты: нет у клиента {missing}, лишних {extra}"));
+        }
+        let mut differ = 0;
+        let mut worst = 0.0_f32;
+        let mut skipped = 0;
+        let mut worst_at = Vec2::ZERO;
+        let fresh: Vec<_> = host.recent.iter().chain(&client.recent).collect();
+        let side = 2 * GRID_HALF as usize + 1;
+        for (i, (h, c)) in host.heights.iter().zip(&client.heights).enumerate() {
+            let p = Vec2::new((i % side) as f32, (i / side) as f32) * GRID_STEP - Vec2::splat(GRID_HALF as f32 * GRID_STEP);
+            if fresh.iter().any(|(x, z, r)| p.distance(Vec2::new(*x, *z)) < r * 1.5 + 1.0) {
+                skipped += 1;
+                continue;
+            }
+            let d = (h - c).abs();
+            if d > worst {
+                worst = d;
+                worst_at = p;
+            }
+            differ += usize::from(d > 0.05);
+        }
+        let share = differ as f32 / host.heights.len().max(1) as f32;
+        info!(
+            "Проверка net: рельеф — точек сетки {}, у свежих взрывов не сверяется {skipped}, расходятся больше 5 см {differ} ({:.2} %), наибольшее {worst:.2} м в {worst_at}",
+            host.heights.len(),
+            share * 100.0
+        );
+        if share > 0.01 {
+            problems.push(format!("рельеф: расходятся {differ} точек"));
+        }
+        // Задержки: наблюдение чужого лунохода против истории его владельца (у хоста — игрок 0).
+        let (client_lag, host_lag) = (lag(&host.history, &client.history, 1), lag(&client.history, &host.history, 0));
+        info!(
+            "Проверка net: задержка — луноход клиента у хоста {}, луноход хоста у клиента {}",
+            client_lag.map_or("—".into(), |ms| format!("{ms} мс")),
+            host_lag.map_or("—".into(), |ms| format!("{ms} мс")),
+        );
+        if problems.is_empty() {
+            info!("Проверка net: совпадает");
+        } else {
+            info!("Проверка net: расходится — {}", problems.join("; "));
+        }
+    }
+
+    /// Медианная задержка, мс: наблюдатель видит луноход игрока `player` в точке `p` в момент `w` —
+    /// владелец был в ней в момент `t`, задержка `w − t`. Ищется в последних 1,5 с владельца.
+    fn lag(observer: &[(u64, u8, f32, f32)], owner: &[(u64, u8, f32, f32)], player: u8) -> Option<i64> {
+        let own: Vec<_> = owner.iter().filter(|s| s.1 == player).collect();
+        let mut lags: Vec<i64> = observer
+            .iter()
+            .filter(|s| s.1 == player)
+            .step_by(4)
+            .filter_map(|&(w, _, x, z)| {
+                let seen = Vec2::new(x, z);
+                let best = own
+                    .iter()
+                    .filter(|s| s.0 + 1500 >= w && s.0 <= w + 200)
+                    .min_by(|a, b| Vec2::new(a.2, a.3).distance(seen).total_cmp(&Vec2::new(b.2, b.3).distance(seen)))?;
+                // Луноход стоит — по положению время не узнать.
+                (Vec2::new(best.2, best.3).distance(seen) < 0.5).then_some(w as i64 - best.0 as i64)
+            })
+            .collect();
+        if lags.len() < 10 {
+            return None;
+        }
+        lags.sort_unstable();
+        Some(lags[lags.len() / 2])
     }
 }

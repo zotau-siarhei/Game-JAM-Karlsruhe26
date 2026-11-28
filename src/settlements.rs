@@ -360,6 +360,18 @@ impl Settlements {
     pub fn house_mut(&mut self, id: HouseId) -> Option<&mut HouseState> {
         self.regions.get_mut(&id.region)?.houses.get_mut(id.index)
     }
+
+    /// Разрушенные дома построенных регионов: для сверки хоста и клиента (`debug_checks`, сцена `net`).
+    pub fn destroyed(&self) -> impl Iterator<Item = HouseId> + '_ {
+        self.regions.iter().flat_map(|(region, state)| {
+            state
+                .houses
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.status == HouseStatus::Destroyed)
+                .map(|(index, _)| HouseId { region: *region, index })
+        })
+    }
 }
 
 /// Регион, в который попадает точка плана.
