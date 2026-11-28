@@ -309,7 +309,7 @@ fn spawn_note(mut commands: Commands) {
 
 /// Строка видна в загрузке и в меню.
 fn show_note(state: Res<State<GameState>>, mut notes: Query<&mut Visibility, With<TrailNote>>) {
-    let wanted = if matches!(state.get(), GameState::Loading | GameState::Menu) {
+    let wanted = if matches!(state.get(), GameState::Loading | GameState::Menu | GameState::Lobby) {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -331,6 +331,7 @@ fn follow_run(
         match state.get() {
             GameState::Loading => {}
             GameState::Menu => mark("menu"),
+            GameState::Lobby => mark("lobby"),
             GameState::Playing => mark("run"),
             GameState::Paused => mark("paused"),
             GameState::GameOver => mark("game over"),

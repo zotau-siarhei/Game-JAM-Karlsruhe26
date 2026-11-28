@@ -44,7 +44,7 @@ impl Plugin for SubsidencePlugin {
                     .chain()
                     .after(craters::dig_craters)
                     .in_set(GameSet::Damage),
-                settle.in_set(GameSet::Simulation),
+                settle.in_set(GameSet::SimulationShared),
             ),
         );
     }

@@ -125,7 +125,7 @@ fn gather_stream_foci(
     rovers: Query<&Transform, (With<Rover>, Without<LocalPlayer>)>,
     mut foci: ResMut<crate::terrain::StreamFoci>,
 ) {
-    let wanted: Vec<Vec3> = if count.team() && *state.get() != crate::run::GameState::Menu {
+    let wanted: Vec<Vec3> = if count.team() && !state.get().in_menu() {
         rovers.iter().map(|t| t.translation).collect()
     } else {
         Vec::new()

@@ -110,6 +110,7 @@ impl Plugin for CameraPlugin {
                     // гибели фокус облетает разрушения (`showcase`).
                     focus_on_rover
                         .run_if(not(in_state(GameState::Menu)))
+                        .run_if(not(in_state(GameState::Lobby)))
                         .run_if(not(in_state(GameState::GameOver)))
                         .after(GameSet::Cleanup)
                         .before(GameSet::Streaming),

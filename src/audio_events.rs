@@ -182,6 +182,7 @@ impl Plugin for AudioEventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AudioMemory>()
             .add_systems(OnEnter(GameState::Menu), menu_music)
+            .add_systems(OnEnter(GameState::Lobby), menu_music)
             .add_systems(Update, sound_trains.in_set(GameSet::Presentation))
             .add_systems(Update, (sound_casings, sound_birds, sound_splashes).in_set(GameSet::Presentation))
             .add_systems(

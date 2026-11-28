@@ -79,7 +79,7 @@ impl Plugin for GrassPlugin {
                 Update,
                 (
                     reset_grass.in_set(GameSet::Reset),
-                    crush_grass.after(vehicle::move_ground_vehicles).in_set(GameSet::Simulation),
+                    crush_grass.after(vehicle::move_ground_vehicles).in_set(GameSet::SimulationShared),
                     (scorch_grass, burn_by_lava).after(craters::dig_craters).in_set(GameSet::Damage),
                     stream_grass.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                 ),

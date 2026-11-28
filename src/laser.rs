@@ -85,7 +85,8 @@ impl Plugin for LaserPlugin {
                 (
                     reset_hot_edges.in_set(GameSet::Reset),
                     fire_laser.after(rover::drive_rover).after(crate::player::InputWrite).in_set(GameSet::Input),
-                    (apply_laser_shots, cool_edges).chain().in_set(GameSet::Simulation),
+                    apply_laser_shots.in_set(GameSet::Simulation),
+                    cool_edges.in_set(GameSet::SimulationShared),
                     (fade_beams, animate_fx).in_set(GameSet::Presentation),
                 ),
             );

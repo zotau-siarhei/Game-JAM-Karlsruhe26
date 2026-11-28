@@ -42,6 +42,7 @@ mod gamepad;
 mod google_auth;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
+mod netplay;
 mod rooms;
 mod haptics;
 mod hq;

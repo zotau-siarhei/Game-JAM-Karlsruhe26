@@ -71,8 +71,8 @@ impl Plugin for BuildingsPlugin {
                 Update,
                 (
                     forget_spawned_houses.in_set(GameSet::Reset),
-                    wobble_houses.in_set(GameSet::Simulation),
-                    (break_doors, blast_houses, react_to_hits).chain().in_set(GameSet::Damage),
+                    wobble_houses.in_set(GameSet::SimulationShared),
+                    (break_doors, blast_houses, react_to_hits).chain().run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     (remember_house_health, destroy_houses).chain().in_set(GameSet::Death),
                     remove_destroyed_houses.in_set(GameSet::Cleanup),
                     stream_houses.after(terrain::stream_chunks).in_set(GameSet::Streaming),

@@ -48,8 +48,8 @@ impl Plugin for CombatPlugin {
                 Update,
                 (
                     equip_rover.in_set(GameSet::Reset),
-                    count_survival_time.in_set(GameSet::Simulation),
-                    (explosion_damage, apply_heal).in_set(GameSet::Damage),
+                    count_survival_time.in_set(GameSet::SimulationShared),
+                    (explosion_damage, apply_heal).run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     apply_damage.in_set(GameSet::ApplyDamage),
                     update_flash.in_set(GameSet::Presentation),
                 ),

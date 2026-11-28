@@ -148,7 +148,7 @@ impl Plugin for TrainsPlugin {
                         .chain()
                         .after(crate::vehicle::move_ground_vehicles)
                         .in_set(GameSet::Simulation),
-                    blast_cars.in_set(GameSet::Damage),
+                    blast_cars.run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     derail_trains.in_set(GameSet::Death),
                     stream_wrecks.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     burn_fires.in_set(GameSet::Presentation),

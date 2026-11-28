@@ -47,10 +47,9 @@ impl Plugin for ObstaclesPlugin {
                 // этого кадра обходят свежую сетку, а трава в меню видит дома нового мира.
                 index_obstacles.after(GameSet::Reset).before(GameSet::Input),
                 // После того как машины сдвинулись в этом кадре.
-                (ram_obstacles, push_vehicles_out)
-                    .chain()
-                    .after(vehicle::move_ground_vehicles)
-                    .in_set(GameSet::Simulation),
+                ram_obstacles.after(vehicle::move_ground_vehicles).in_set(GameSet::Simulation),
+                // И у клиента сетевой игры: свой луноход выталкивает владелец.
+                push_vehicles_out.in_set(GameSet::SimulationShared),
             ),
         );
     }
@@ -372,7 +371,7 @@ fn push_vehicles_out(
     obstacles: Query<&Obstacle>,
     mut vehicles: Query<
         (&mut Transform, Option<&Collider>),
-        Or<(With<Rover>, With<GroundVehicle>)>,
+        (Or<(With<Rover>, With<GroundVehicle>)>, Without<crate::netplay::NetDriven>),
     >,
 ) {
     let mut near: Vec<&Obstacle> = Vec::new();

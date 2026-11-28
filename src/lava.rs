@@ -117,10 +117,12 @@ impl Plugin for LavaPlugin {
                 Update,
                 (
                     reset_lava.in_set(GameSet::Reset),
-                    (burn_in_lava, fly_drops, bubble_pools).chain().in_set(GameSet::Simulation),
+                    burn_in_lava.in_set(GameSet::Simulation),
+                    (fly_drops, bubble_pools).chain().in_set(GameSet::SimulationShared),
                     // После кратеров этого кадра: кора проверяется по новому рельефу, озёра
                     // сразу пересчитываются.
-                    (watch_crust, blast_in_lava, grow_pools)
+                    // Прорыв коры и взрывы в лаве решает хост; озёра растут у всех (`net-coop` 5.6).
+                    (watch_crust.run_if(crate::netplay::authority), blast_in_lava.run_if(crate::netplay::authority), grow_pools)
                         .chain()
                         .after(craters::dig_craters)
                         .in_set(GameSet::Damage),

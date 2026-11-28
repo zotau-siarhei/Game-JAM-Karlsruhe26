@@ -97,7 +97,7 @@ impl Plugin for RailsPlugin {
                 (
                     forget_links.in_set(GameSet::Reset),
                     // После кратеров этого кадра: пути рвутся и туннели вскрываются по новому рельефу.
-                    (open_tunnels, break_links).chain().after(craters::dig_craters).in_set(GameSet::Damage),
+                    (open_tunnels, break_links).chain().after(craters::dig_craters).run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     stream_links.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     settle_dust.in_set(GameSet::Presentation),
                 ),

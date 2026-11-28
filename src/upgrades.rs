@@ -34,7 +34,7 @@ impl Plugin for UpgradesPlugin {
                 Update,
                 (
                     reset_levels.in_set(GameSet::Reset),
-                    apply_picked.in_set(GameSet::Simulation),
+                    apply_picked.in_set(GameSet::SimulationShared),
                 ),
             );
         // Отладка: клавиша U в забеге — как подбор золотого ящика. Только в отладочной сборке.

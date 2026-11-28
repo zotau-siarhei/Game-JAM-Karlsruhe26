@@ -212,7 +212,7 @@ fn spawn_hud(mut commands: Commands) {
 
 /// В меню интерфейса забега нет: прячет всё с [`RunUi`].
 fn hide_run_ui_in_menu(state: Res<State<GameState>>, mut parts: Query<&mut Visibility, With<RunUi>>) {
-    let wanted = if *state.get() == GameState::Menu {
+    let wanted = if state.get().in_menu() {
         Visibility::Hidden
     } else {
         Visibility::Inherited

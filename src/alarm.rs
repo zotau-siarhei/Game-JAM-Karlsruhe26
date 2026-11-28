@@ -217,7 +217,7 @@ fn show_alarm(
     let Ok((mut indicator, mut visibility)) = indicator.single_mut() else {
         return;
     };
-    let wanted = if *state.get() == GameState::Menu {
+    let wanted = if state.get().in_menu() {
         Visibility::Hidden
     } else {
         Visibility::Inherited

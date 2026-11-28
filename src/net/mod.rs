@@ -5,14 +5,30 @@
 // Транспорт и роли — основа для задач `net-coop` 2–9: часть API пока не вызывается.
 #[allow(dead_code)]
 pub mod direct;
+pub mod events;
 #[allow(dead_code)]
 pub mod link;
+pub mod lobby;
+pub mod replica;
+pub mod rover_sync;
 // Часть протокола (коды из случайных чисел, предел игроков) нужна только серверу.
 #[allow(dead_code)]
 pub mod protocol;
 pub mod sim;
 
-pub use direct::NetPlugin;
+/// Сетевая игра целиком: роли и прямое подключение, лобби.
+pub struct NetPlugin;
+
+impl bevy::app::Plugin for NetPlugin {
+    fn build(&self, app: &mut bevy::app::App) {
+        app.init_resource::<replica::Ids>().add_plugins((
+            direct::DirectPlugin,
+            lobby::LobbyPlugin,
+            rover_sync::RoverSyncPlugin,
+            events::EventsPlugin,
+        ));
+    }
+}
 
 use protocol::DeviceClass;
 
