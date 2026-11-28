@@ -131,6 +131,13 @@
   одном компьютере: сервер `run … --debug-accounts`, игры с `SPACE_GUARD_DEBUG_ACCOUNT=host|client`; без рук —
   `SPACE_GUARD_ROOM=create|quick|<код>`, `SPACE_GUARD_NET_START=секунд`, `SPACE_GUARD_SCENE=gameover
   SPACE_GUARD_DIE_AT=секунд` (у хоста гибнут все), `SPACE_GUARD_KEYS_IN=lobby SPACE_GUARD_KEYS=c,p`.
+- Устойчивость сетевого забега: контрольная точка раз в 2 с — `src/net/checkpoint.rs`, журнал постоянных изменений —
+  `events::Journal` (новый постоянный тип события — `events::journal::<T>()` в `net::wire::register`), обрыв, возврат
+  (`Rejoin`, `Reconnect` через службу) и «<имя> LEFT» через 30 с — `src/net/rejoin.rs`, смена хоста — `src/net/migrate.rs`
+  (по `HostSwitch` из `rooms.rs`). Луноход игрока без связи — `netplay::Absent` (враги не выбирают), свой луноход стоит —
+  `netplay::NetHold`. Выход из игры шлёт службе `Leave`. Разрушения по ключу: `buildings::HouseRuined`, `rails::LinkBroken`,
+  расстановка домов от хоста — `buildings::RegionHouses`. Проверки без рук: `SPACE_GUARD_NET_CUT=секунда,длина`,
+  `SPACE_GUARD_NET_QUIT_AT`, `SPACE_GUARD_NET_YIELD_AT`, снимок от начала забега — `SPACE_GUARD_SHOT_RUN=1`.
 - Мини-карта — `src/minimap.rs`: новой сущности с меткой добавь запрос в `update_markers`.
 - Меню — `src/menu.rs` (главное меню и подэкраны: сложность, настройки, рекорды, авторы). Настройки
   (качество, громкости, субтитры, вибрация, выбранная сложность) — ресурс `Settings` из `src/settings.rs`,
