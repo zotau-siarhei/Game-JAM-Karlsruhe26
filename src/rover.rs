@@ -114,12 +114,26 @@ impl Plugin for RoverPlugin {
 fn spawn_rover(mut commands: Commands, terrain: Res<Terrain>, count: Res<PlayerCount>) {
     for index in 0..count.0 {
         let player = Player(index);
+        let rover = spawn_player_rover(&mut commands, &terrain, player);
+        if index == 0 {
+            commands.entity(rover).insert(LocalPlayer);
+        } else {
+            commands.entity(rover).insert(crate::coop::Bot::default());
+        }
+    }
+}
+
+/// Луноход игрока `player` на его месте у старта, без `LocalPlayer` и бота: их ставит вызывающий.
+/// Сетевое лобби (`net::lobby`) ставит так луноходы пришедших игроков.
+pub fn spawn_player_rover(commands: &mut Commands, terrain: &Terrain, player: Player) -> Entity {
+    {
         let at = start_offset(player);
         let up = terrain.normal_at(at.x, at.y);
         let y = terrain.height_at(at.x, at.y) + RIDE_HEIGHT * ROVER_SCALE;
-        let mut rover = commands.spawn((
+        let rover = commands.spawn((
             Rover,
             player,
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Rover, u64::from(player.0)),
             PlayerInput::default(),
             (
                 crate::weapons::CurrentWeapon::default(),
@@ -140,11 +154,7 @@ fn spawn_rover(mut commands: Commands, terrain: Res<Terrain>, count: Res<PlayerC
                 .with_scale(Vec3::splat(ROVER_SCALE)),
             Visibility::default(),
         ));
-        if index == 0 {
-            rover.insert(LocalPlayer);
-        } else {
-            rover.insert(crate::coop::Bot::default());
-        }
+        rover.id()
     }
 }
 
@@ -190,7 +200,7 @@ pub fn drive_rover(
             Option<&mut Impact>,
             Has<crate::coop::Downed>,
         ),
-        With<Rover>,
+        (With<Rover>, Without<crate::netplay::NetDriven>),
     >,
 ) {
     let dt = time.delta_secs();

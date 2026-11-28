@@ -125,6 +125,11 @@ pub struct TrainsPlugin;
 
 impl Plugin for TrainsPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Car], spawn_replica);
+        }
         app.init_resource::<Schedule>()
             .init_resource::<WreckStore>()
             .add_run_message::<TrainIncoming>()
@@ -148,7 +153,7 @@ impl Plugin for TrainsPlugin {
                         .chain()
                         .after(crate::vehicle::move_ground_vehicles)
                         .in_set(GameSet::Simulation),
-                    blast_cars.in_set(GameSet::Damage),
+                    blast_cars.run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     derail_trains.in_set(GameSet::Death),
                     stream_wrecks.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     burn_fires.in_set(GameSet::Presentation),
@@ -630,6 +635,18 @@ fn spawn_train(
     commands.entity(train).insert(Train { line, head, dir, cars });
 }
 
+/// Клиент сетевой игры: вагон по событию появления от хоста; едет по снимкам.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let kind = *[CarKind::Locomotive, CarKind::Passenger, CarKind::Freight, CarKind::Tank].get(spawn.aux as usize)?;
+    let transform = Transform::from_translation(spawn.position()).with_rotation(Quat::from_rotation_y(spawn.heading));
+    Some(crate::net::snapshot::with_params::<(Commands, Res<TrainAssets>, Models), _>(world, |(mut commands, assets, mut models)| {
+        let car = spawn_car(&mut commands, &assets, &mut models, kind, transform);
+        commands.entity(car).insert((Health::new(kind.health()), Team::Neutral, Collider { radius: car_collider(kind) }));
+        car
+    }))
+}
+
 /// Вагон: модель из `models.json`, запасной облик — кузов с деталями из кубов. Перёд вагона — +Z.
 fn spawn_car(commands: &mut Commands, assets: &TrainAssets, models: &mut Models, kind: CarKind, transform: Transform) -> Entity {
     let (length, height) = kind.size();
@@ -640,6 +657,7 @@ fn spawn_car(commands: &mut Commands, assets: &TrainAssets, models: &mut Models,
         RunScoped,
         transform,
         Visibility::default(),
+        crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Car, kind.index() as u64),
     ));
     entity.with_children(|parent| {
         models.spawn_visual(parent, kind.model(), Transform::from_xyz(0.0, -MODEL_DROP, 0.0), |car| {

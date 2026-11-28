@@ -70,6 +70,10 @@ impl Plugin for AlarmPlugin {
                     decay_alarm.in_set(GameSet::Simulation),
                     (raise_on_destruction, raise_on_resident_deaths).in_set(GameSet::Death),
                     show_alarm.in_set(GameSet::Presentation),
+                    // Клиент сетевой игры считает тревогу сам по пересланным причинам (`net::wire`).
+                    (decay_alarm, raise_on_destruction, raise_on_resident_deaths)
+                        .run_if(crate::netplay::client)
+                        .in_set(GameSet::SimulationShared),
                 ),
             );
     }
@@ -217,7 +221,7 @@ fn show_alarm(
     let Ok((mut indicator, mut visibility)) = indicator.single_mut() else {
         return;
     };
-    let wanted = if *state.get() == GameState::Menu {
+    let wanted = if state.get().in_menu() {
         Visibility::Hidden
     } else {
         Visibility::Inherited

@@ -413,7 +413,7 @@ fn draw_terrain(
     lava: Res<crate::lava::LavaPools>,
 ) {
     texture.timer -= time.delta_secs();
-    if texture.timer > 0.0 || *state.get() == GameState::Menu {
+    if texture.timer > 0.0 || state.get().in_menu() {
         return;
     }
     texture.timer = REDRAW;

@@ -126,6 +126,11 @@ pub struct BossPlugin;
 
 impl Plugin for BossPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Boss], spawn_replica);
+        }
         app.add_run_message::<SpawnBoss>()
             .add_systems(Startup, create_assets)
             .add_systems(
@@ -359,7 +364,7 @@ fn run_warning(
         commands.entity(entity).despawn();
         let mut landing = warning.landing;
         landing.y = terrain.height_at(landing.x, landing.z) + RIDE_HEIGHT + FALL_HEIGHT;
-        spawn_boss(&mut commands, &assets, &mut models, landing, boss_health(threat.value()) * scale);
+        let _ = spawn_boss(&mut commands, &assets, &mut models, landing, boss_health(threat.value()) * scale);
         spawn_health_bar(&mut commands);
     }
 }
@@ -371,7 +376,7 @@ fn spawn_boss(
     models: &mut Models,
     position: Vec3,
     health: f32,
-) {
+) -> Entity {
     // Ядро: у модели — на переднем торце, у кубов — сверху спереди.
     let core = if models.has("boss_body") {
         Transform::from_xyz(0.0, MODEL_CORE.0, -MODEL_CORE.1)
@@ -404,6 +409,7 @@ fn spawn_boss(
             },
             Transform::from_translation(position),
             Visibility::default(),
+            crate::netplay::Replicated::new(crate::netplay::ReplicaKind::Boss),
         ))
         .with_children(|parent| {
             parent
@@ -471,7 +477,23 @@ fn spawn_boss(
                         });
                     });
             }
-        });
+        })
+        .id()
+}
+
+/// Клиент сетевой игры: босс по событию появления, уже идущий (падение и бой считает хост).
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let players = world.resource::<crate::player::PlayerCount>().0;
+    let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players);
+    let threat = world.resource::<Threat>().value();
+    let at = spawn.position();
+    Some(crate::net::snapshot::with_params::<(Commands, Res<BossAssets>, Models), _>(world, |(mut commands, assets, mut models)| {
+        let entity = spawn_boss(&mut commands, &assets, &mut models, at, boss_health(threat) * scale);
+        commands.entity(entity).entry::<Boss>().and_modify(|mut boss| boss.phase = BossPhase::Walking(f32::MAX));
+        spawn_health_bar(&mut commands);
+        entity
+    }))
 }
 
 fn spawn_health_bar(commands: &mut Commands) {

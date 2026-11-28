@@ -172,10 +172,16 @@ pub fn write_local_input(
     pad: Res<crate::gamepad::PadInput>,
     scroll: Res<AccumulatedMouseScroll>,
     mut rover: Query<(&mut PlayerInput, &crate::aim::AimPoint), With<LocalPlayer>>,
+    state: Option<Res<State<crate::run::GameState>>>,
 ) {
     let Ok((mut input, aim)) = rover.single_mut() else {
         return;
     };
+    // Пауза в сетевой игре мир не останавливает: свой луноход стоит, пока открыто меню.
+    if state.is_some_and(|state| *state.get() != crate::run::GameState::Playing) {
+        input.release();
+        return;
+    }
     input.throttle = axis(&keys, [KeyCode::KeyW, KeyCode::ArrowUp], [KeyCode::KeyS, KeyCode::ArrowDown]);
     input.turn = axis(&keys, [KeyCode::KeyA, KeyCode::ArrowLeft], [KeyCode::KeyD, KeyCode::ArrowRight]);
     input.drive = pad.drive_world;

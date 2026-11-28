@@ -230,7 +230,7 @@ impl Plugin for MortarPlugin {
                 (
                     reset_mortar.in_set(GameSet::Reset),
                     fire.after(crate::player::InputWrite).in_set(GameSet::Input),
-                    (launch_requested_shells, fly_shells).chain().in_set(GameSet::Simulation),
+                    (launch_requested_shells, fly_shells).chain().in_set(GameSet::SimulationShared),
                     (update_impact_markers, fade_muzzle_flash).in_set(GameSet::Presentation),
                 ),
             );
@@ -392,7 +392,10 @@ fn fly_shells(
     mut explosions: MessageWriter<Explosion>,
     mut cluster: MessageWriter<FireShell>,
     mut shells: Query<(Entity, &mut Shell, &mut Transform)>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    // У клиента сетевой игры снаряд только летит: взрыв и кассета приходят от хоста.
+    let authority = role.is_none_or(|role| role.authority());
     for (entity, mut shell, mut transform) in &mut shells {
         let from = shell.elapsed.max(ARM_TIME);
         shell.elapsed += time.delta_secs();
@@ -403,6 +406,11 @@ fn fly_shells(
             None
         };
         let hit = hit.or_else(|| (to >= MAX_FLIGHT_TIME).then(|| shell.path.position(to)));
+        if hit.is_some() && !authority {
+            commands.entity(entity).despawn();
+            commands.entity(shell.marker).despawn();
+            continue;
+        }
         if let Some(position) = hit {
             explosions.write(Explosion {
                 position,

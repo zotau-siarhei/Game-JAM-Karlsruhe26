@@ -117,10 +117,13 @@ impl Plugin for LavaPlugin {
                 Update,
                 (
                     reset_lava.in_set(GameSet::Reset),
-                    (burn_in_lava, fly_drops, bubble_pools).chain().in_set(GameSet::Simulation),
+                    burn_in_lava.in_set(GameSet::Simulation),
+                    (fly_drops, bubble_pools).chain().in_set(GameSet::SimulationShared),
                     // После кратеров этого кадра: кора проверяется по новому рельефу, озёра
                     // сразу пересчитываются.
-                    (watch_crust, blast_in_lava, grow_pools)
+                    // Прорыв коры и взрывы в лаве решает хост; озёра растут у всех (`net-coop` 5.6).
+                    // Трещины и дым — у всех; прорыв у клиента приходит `CrustBreached` от хоста.
+                    (watch_crust, breach_from_host.run_if(crate::netplay::client), blast_in_lava.run_if(crate::netplay::authority), grow_pools)
                         .chain()
                         .after(craters::dig_craters)
                         .in_set(GameSet::Damage),
@@ -135,7 +138,6 @@ impl Plugin for LavaPlugin {
 /// Кора пробита: на это подписываются угроза, штаб и музыка.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct CrustBreached {
-    #[allow(dead_code)]
     pub position: Vec3,
 }
 
@@ -675,6 +677,19 @@ pub fn breacher(blasts: &[Explosion], at: Vec3) -> Team {
         .map_or(Team::Neutral, |e| e.source_team)
 }
 
+/// Клиент сетевой игры: прорыв коры у хоста — новое озеро в той же ячейке. Течение дальше своё
+/// (`lava_flow`), жжёт только хост.
+fn breach_from_host(mut breached: MessageReader<CrustBreached>, terrain: Res<Terrain>, mut pools: ResMut<LavaPools>) {
+    for breach in breached.read() {
+        let cell = IVec2::new(breach.position.x.round() as i32, breach.position.z.round() as i32);
+        if pools.pools.iter().any(|p| p.origin == cell) {
+            continue;
+        }
+        info!("Лава: прорыв коры от хоста");
+        pools.pools.push(Pool::new(cell, terrain.original_height(cell.x, cell.y)));
+    }
+}
+
 /// Следит за глубиной в изменённых местах: трещины на дне, дым, прорыв коры.
 #[allow(clippy::too_many_arguments)]
 fn watch_crust(
@@ -688,7 +703,9 @@ fn watch_crust(
     mut threat: ResMut<Threat>,
     assets: Res<LavaAssets>,
     mut breached: MessageWriter<CrustBreached>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    let authority = role.is_none_or(|role| role.authority());
     let areas: Vec<(Vec3, f32)> = changes.read().map(|c| (c.center, c.radius)).collect();
     let blasts: Vec<Explosion> = blasts.read().copied().collect();
     let mut dirty: HashSet<IVec2> = HashSet::new();
@@ -729,7 +746,7 @@ fn watch_crust(
         }
         let in_pool =
             pools.hot.contains(&cell) || pools.pools.iter().any(|p| p.origin.as_vec2().distance(cell.as_vec2()) < 6.0);
-        if d < CRUST || in_pool {
+        if d < CRUST || in_pool || !authority {
             continue;
         }
         // Прорыв: извержение и новое озеро.

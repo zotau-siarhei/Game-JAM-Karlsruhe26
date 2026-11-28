@@ -95,7 +95,7 @@ impl Plugin for PropsPlugin {
                 (
                     reset_props.in_set(GameSet::Reset),
                     crush_small_props.in_set(GameSet::Simulation),
-                    shockwave_props.in_set(GameSet::Damage),
+                    shockwave_props.run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     (remember_prop_health, break_props).chain().in_set(GameSet::Death),
                     remove_dead_props.in_set(GameSet::Cleanup),
                     // После луж: объекты на месте лужи уступают ей до появления.

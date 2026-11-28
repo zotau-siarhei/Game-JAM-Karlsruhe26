@@ -142,6 +142,7 @@ fn track_loading(
     mut next: ResMut<NextState<GameState>>,
     mut screens: Query<(Entity, &mut Appear), With<LoadingScreen>>,
     mut commands: Commands,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
     let now = time.elapsed_secs();
     let dt = time.delta_secs();
@@ -153,7 +154,9 @@ fn track_loading(
                 commands.entity(screen).despawn();
             }
             curtain.open(REVEAL_SECONDS);
-            next.set(GameState::Menu);
+            // С `--host` и `--join` после загрузки — лобби сетевой игры (`net::lobby`).
+            let online = role.is_some_and(|role| role.online());
+            next.set(if online { GameState::Lobby } else { GameState::Menu });
         }
         return;
     }

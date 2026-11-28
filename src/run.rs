@@ -81,7 +81,7 @@ impl Plugin for RunPlugin {
                 (
                     // Ввод меню (`menu.rs`) идёт после полёта: иначе полёт спрятал бы луноход, только что
                     // поставленный на старт.
-                    fly_over_planet.run_if(in_state(GameState::Menu)),
+                    fly_over_planet.run_if(|state: Res<State<GameState>>| state.get().in_menu()),
                     // Работает всегда: сообщения потери фокуса и паузы от системы читаются и вне забега,
                     // иначе пришедшее на экране паузы вернуло бы паузу сразу после «продолжить».
                     pause_on_escape_or_blur,
@@ -116,12 +116,22 @@ pub enum GameState {
     Loading,
     /// Стартовый экран: планета летит под камерой, забега нет.
     Menu,
+    /// Лобби сетевой игры (`net::lobby`): планета летит, как в меню, игроки собираются, хост начинает
+    /// забег. Только при `--host` и `--join`.
+    Lobby,
     /// Идёт забег.
     Playing,
     /// Забег остановлен, показан экран паузы.
     Paused,
     /// Луноход погиб, показан экран конца забега.
     GameOver,
+}
+
+impl GameState {
+    /// Меню или лобби: забега нет, планета летит под камерой, интерфейса забега нет.
+    pub fn in_menu(self) -> bool {
+        matches!(self, GameState::Menu | GameState::Lobby)
+    }
 }
 
 /// Мир перестроен: рельеф заменён новым с этим сидом, сущности с [`RunScoped`] удалены, луноход
@@ -400,8 +410,9 @@ impl RunWorld<'_, '_> {
             self.commands.entity(entity).try_despawn();
         }
 
-        // Новый рельеф: старое хранилище с кратерами выбрасывается целиком.
-        let seed = RunSeed::from_clock();
+        // Новый рельеф: старое хранилище с кратерами выбрасывается целиком. Сетевой забег — с сидом
+        // хоста (`start_run_seeded`).
+        let seed = self.transition.seed.take().map_or_else(RunSeed::from_clock, RunSeed);
         *self.seed = seed;
         *self.terrain = Terrain::new(seed.0);
         *self.visible = VisibleChunks::default();
@@ -441,6 +452,13 @@ impl RunWorld<'_, '_> {
         self.transition.request(Action::StartRun);
     }
 
+    /// Новый забег с заданным сидом мира — через затемнение: сетевой забег начинается у всех с
+    /// сидом хоста (`net::lobby`).
+    pub(crate) fn start_run_seeded(&mut self, seed: u32) {
+        self.transition.seed = Some(seed);
+        self.start_run();
+    }
+
     /// Новый забег сейчас: занавес уже закрыт.
     fn start_run_now(&mut self) {
         self.reset(Visibility::Inherited);
@@ -455,8 +473,18 @@ impl RunWorld<'_, '_> {
         self.next.set(GameState::Playing);
     }
 
+    /// Рельеф мира.
+    pub(crate) fn terrain(&self) -> &Terrain {
+        &self.terrain
+    }
+
+    /// Сразу в меню без перестройки мира: из лобби сетевой игры, где мир — как в меню.
+    pub(crate) fn leave_lobby(&mut self) {
+        self.next.set(GameState::Menu);
+    }
+
     /// Выход в меню через затемнение.
-    fn open_menu(&mut self) {
+    pub(crate) fn open_menu(&mut self) {
         self.transition.request(Action::OpenMenu);
     }
 
@@ -489,6 +517,8 @@ enum Stage {
 #[derive(Resource, Debug, Default)]
 pub struct Transition {
     stage: Stage,
+    /// Сид следующего мира: сетевой забег идёт с сидом хоста. `None` — от часов.
+    seed: Option<u32>,
 }
 
 impl Transition {
@@ -935,8 +965,12 @@ fn pause_on_escape_or_blur(
     }
 }
 
-fn stop_time(mut time: ResMut<Time<Virtual>>, mut choice: ResMut<PauseChoice>) {
-    time.pause();
+/// Пауза останавливает время; в сетевой игре мир идёт дальше, меню паузы — только у этого игрока
+/// (`frame::running`), а ввод своего лунохода обнуляется (`player::write_local_input`).
+fn stop_time(mut time: ResMut<Time<Virtual>>, mut choice: ResMut<PauseChoice>, role: Res<crate::netplay::NetRole>) {
+    if !role.online() {
+        time.pause();
+    }
     choice.0 = 0;
 }
 
@@ -973,6 +1007,7 @@ fn pause_input(
     window: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut choice: ResMut<PauseChoice>,
     mut world: RunWorld,
+    role: Res<crate::netplay::NetRole>,
 ) {
     if world.transition.busy() {
         return;
@@ -996,6 +1031,8 @@ fn pause_input(
         .then_some(choice.0);
     match by_tap.or(by_hint).or(by_enter) {
         Some(0) => world.resume(),
+        // Сетевой забег заново не начинается: его начинает хост из лобби.
+        Some(1) if role.online() => {}
         Some(1) => world.start_run(),
         Some(2) => world.open_menu(),
         _ => {}

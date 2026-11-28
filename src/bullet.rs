@@ -42,7 +42,7 @@ impl Plugin for BulletPlugin {
                 Update,
                 (
                     reset_chips.in_set(GameSet::Reset),
-                    (spawn_bullets, move_bullets).chain().in_set(GameSet::Simulation),
+                    (spawn_bullets, move_bullets).chain().in_set(GameSet::SimulationShared),
                     apply_chips.before(terrain::rebuild_dirty_chunks).in_set(GameSet::Damage),
                     fade_ground_flashes.in_set(GameSet::Presentation),
                 ),

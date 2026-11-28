@@ -3,12 +3,21 @@
 //! Наборы идут цепочкой, между ними применяются отложенные команды:
 //!
 //! ```text
-//! Screens → Reset → Input → Simulation → Damage → ApplyDamage → Death → Cleanup → Streaming → Presentation
+//! Screens → Reset → Input → Simulation → SimulationShared → Damage → ApplyDamage → Death → Cleanup
+//!   → Streaming → Presentation
 //! ```
 //!
 //! Наборы от `Input` до `Cleanup` — игровая симуляция: они работают только в
 //! `GameState::Playing`. В меню, на паузе и на экране конца забега мир стоит, а экраны, сброс,
-//! подгрузка мира, интерфейс, эффекты и звук продолжают работать.
+//! подгрузка мира, интерфейс, эффекты и звук продолжают работать. В сетевой игре пауза мира не
+//! останавливает: симуляция идёт и в `GameState::Paused`.
+//!
+//! Сетевая игра (`net-coop`): исход боя решает хост. `Simulation`, `ApplyDamage`, `Death` и `Cleanup`
+//! работают только при `netplay::authority` (одиночная игра и хост). `SimulationShared` — то, что нужно
+//! и клиенту: выталкивание своего лунохода, полёт видимых снарядов без взрыва, оседание домов, лужи.
+//! В `Damage` системы, которые превращают взрывы и попадания в урон и разрушение, стоят под
+//! `authority` сами; кратеры (`craters::dig_craters`) и читатели рельефа после него — у всех: клиент
+//! роет по `Explosion` от хоста. Сообщение `Damage`, написанное у клиента, никого не ранит.
 
 use bevy::prelude::*;
 
@@ -25,8 +34,12 @@ pub enum GameSet {
     Reset,
     /// Ввод игрока: езда, выбор оружия, спуск, ремонт. Только в забеге.
     Input,
-    /// Игровая логика: враги, волны, снаряды, поезда, жители, таймеры. Только в забеге.
+    /// Игровая логика: враги, волны, снаряды, поезда, жители, таймеры. Только в забеге и только у
+    /// хоста (`netplay::authority`).
     Simulation,
+    /// Логика, которая нужна и клиенту сетевой игры: выталкивание своего лунохода, полёт снарядов
+    /// (у клиента без взрыва), оседание домов, лужи, время забега. Только в забеге.
+    SimulationShared,
     /// Взрывы и попадания превращаются в урон: кратеры, `TerrainChanged`, провалы, сообщения
     /// `Damage` от взрывов. Только в забеге.
     Damage,
@@ -74,6 +87,7 @@ pub struct FramePlugin;
 impl Plugin for FramePlugin {
     fn build(&self, app: &mut App) {
         use GameSet::*;
+        app.init_resource::<crate::netplay::NetRole>();
         app.configure_sets(
             Update,
             (
@@ -81,6 +95,7 @@ impl Plugin for FramePlugin {
                 Reset,
                 Input,
                 Simulation,
+                SimulationShared,
                 Damage,
                 ApplyDamage,
                 Death,
@@ -90,9 +105,21 @@ impl Plugin for FramePlugin {
             )
                 .chain(),
         );
-        for set in [Input, Simulation, Damage, ApplyDamage, Death, Cleanup] {
-            app.configure_sets(Update, set.run_if(in_state(GameState::Playing)));
+        for set in [Input, Simulation, SimulationShared, Damage, ApplyDamage, Death, Cleanup] {
+            app.configure_sets(Update, set.run_if(running));
         }
+        for set in [Simulation, ApplyDamage, Death, Cleanup] {
+            app.configure_sets(Update, set.run_if(crate::netplay::authority));
+        }
+    }
+}
+
+/// Мир идёт: в забеге, а в сетевой игре — и на паузе (пауза открывает меню только у этого игрока).
+pub fn running(state: Res<State<GameState>>, role: Option<Res<crate::netplay::NetRole>>) -> bool {
+    match state.get() {
+        GameState::Playing => true,
+        GameState::Paused => role.is_some_and(|role| role.online()),
+        _ => false,
     }
 }
 

@@ -91,7 +91,7 @@ impl Plugin for RocketsPlugin {
                     .after(rover::drive_rover)
                     .after(crate::player::InputWrite)
                     .in_set(GameSet::Input),
-                (launch_requested, fly_rockets, burn_fires).chain().in_set(GameSet::Simulation),
+                (launch_requested, fly_rockets, burn_fires).chain().in_set(GameSet::SimulationShared),
                 (show_locks, fade_puffs).in_set(GameSet::Presentation),
             ),
         );
@@ -490,11 +490,14 @@ fn fly_rockets(
     obstacles: crate::obstacles::NearObstacles,
     puffs: Query<(), With<Puff>>,
     mut explosions: MessageWriter<Explosion>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
+    // У клиента сетевой игры ракета только летит: взрыв и огонь приходят от хоста.
+    let authority = role.is_none_or(|role| role.authority());
     let mut puff_count = puffs.iter().count();
     for (entity, mut transform, mut rocket, launched) in &mut rockets {
         let from = transform.translation;
@@ -582,6 +585,9 @@ fn fly_rockets(
         rocket.travelled += from.distance(to);
         if hit || struck || rocket.travelled > MAX_RANGE {
             commands.entity(entity).despawn();
+            if !authority {
+                continue;
+            }
             explosions.write(Explosion {
                 position: to,
                 radius: rocket.warhead.radius,

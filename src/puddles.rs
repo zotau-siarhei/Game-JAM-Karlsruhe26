@@ -169,7 +169,7 @@ impl Plugin for PuddlesPlugin {
                         .in_set(GameSet::Streaming),
                     // После кратеров этого кадра: задетая вода пропадает по новому рельефу.
                     soak_blasts.after(craters::dig_craters).in_set(GameSet::Damage),
-                    fill_craters.in_set(GameSet::Simulation),
+                    fill_craters.in_set(GameSet::SimulationShared),
                     (prewarm_water, wade, animate_ripples, expire_splashes).chain().in_set(GameSet::Presentation),
                 ),
             );

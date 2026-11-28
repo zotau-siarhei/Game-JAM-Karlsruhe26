@@ -56,7 +56,7 @@ impl Plugin for FirePlugin {
                 Update,
                 (
                     reset_lights.in_set(GameSet::Reset),
-                    age_fires.in_set(GameSet::Simulation),
+                    age_fires.in_set(GameSet::SimulationShared),
                     (prewarm_fire, light_fires, follow_fires, end_smoke)
                         .chain()
                         .in_set(GameSet::Presentation),

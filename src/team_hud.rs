@@ -53,18 +53,28 @@ pub struct TeamHudPlugin;
 
 impl Plugin for TeamHudPlugin {
     fn build(&self, app: &mut App) {
+        // Число игроков сетевого забега приходит из лобби (`net::lobby`): панель строится заново.
         app.add_systems(Startup, spawn_team_hud)
+            .add_systems(Update, spawn_team_hud.run_if(resource_changed::<PlayerCount>).in_set(GameSet::Screens))
             .add_systems(Update, (update_mates, update_arrows, update_notice).in_set(GameSet::Presentation));
     }
 }
 
-fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>) {
+/// Корень панели напарников.
+#[derive(Component)]
+struct TeamPanel;
+
+fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>, panels: Query<Entity, With<TeamPanel>>) {
+    for panel in &panels {
+        commands.entity(panel).despawn();
+    }
     if !count.team() {
         return;
     }
     let mates = (MAX_PLAYERS - 1) as usize;
     commands
         .spawn((
+            TeamPanel,
             RunUi,
             SafeAnchor { left: Some(MARGIN), top: Some(PANEL_TOP), ..default() },
             Node {
@@ -124,6 +134,7 @@ fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>) {
         });
     for slot in 0..mates {
         commands.spawn((
+            TeamPanel,
             MateArrow(slot),
             Text::new("↑"),
             TextFont {
@@ -140,6 +151,7 @@ fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>) {
     }
     commands
         .spawn((
+            TeamPanel,
             DownedNotice,
             Node {
                 position_type: PositionType::Absolute,

@@ -109,7 +109,7 @@ impl Plugin for ArsenalPlugin {
                     reset_inventory.in_set(GameSet::Reset),
                     (select_weapon, fall_back_to_machine_gun).chain().after(InputWrite).in_set(GameSet::Input),
                     // После всех выстрелов кадра: оружие тратит заряды в `GameSet::Input`.
-                    report_empty.in_set(GameSet::Simulation),
+                    report_empty.in_set(GameSet::SimulationShared),
                     update_panel.in_set(GameSet::Presentation),
                 ),
             );
@@ -448,7 +448,7 @@ fn update_panel(
     // На экране конца забега низ занят экранной клавиатурой и кнопками: панель просвечивала бы
     // сквозь клавиши.
     let touch_keyboard = *state.get() == GameState::GameOver && *device == crate::gamepad::InputDevice::Touch;
-    let wanted = if *state.get() == GameState::Menu || touch_keyboard {
+    let wanted = if state.get().in_menu() || touch_keyboard {
         Visibility::Hidden
     } else {
         Visibility::Inherited

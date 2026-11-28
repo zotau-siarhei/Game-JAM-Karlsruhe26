@@ -320,6 +320,8 @@ pub mod play {
         Checkpoint(Checkpoint),
         /// Переподключение после обрыва (задача 7.3).
         Rejoin { player: u8, session_token: u64, last_event_id: u32 },
+        /// Клиент загрузился и стоит в лобби: только теперь хост может начать забег.
+        Ready,
     }
 
     impl Packet for Control {
@@ -352,6 +354,8 @@ pub mod play {
         pub player: u8,
         pub name: String,
         pub device_class: DeviceClass,
+        /// Загрузка у игрока кончилась.
+        pub ready: bool,
     }
 
     /// Контрольная точка мира. Сейчас — только тик и время забега; угрозу, таймеры волн, тревогу,
@@ -375,22 +379,36 @@ pub mod play {
         const KIND: Kind = Kind::Event;
     }
 
-    /// Состояние своего лунохода от клиента, 30 раз в секунду датаграммой (задача 3.3). Номер пакета —
-    /// `seq` заголовка.
+    /// Одиночный выстрел клиента: номер `shot_seq`, оружие и точка прицела в момент нажатия.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+    pub struct ShotRecord {
+        pub seq: u16,
+        pub weapon: u8,
+        pub aim: [f32; 3],
+    }
+
+    /// Сколько последних выстрелов повторяется в каждом `RoverState`: клик не теряется при потерях.
+    pub const SHOT_TAIL: usize = 3;
+
+    /// Состояние своего лунохода от клиента, 30 раз в секунду датаграммой. Номер пакета — `seq` заголовка.
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
     pub struct RoverState {
         /// Время клиента, с: хост ограничивает сдвиг по прошедшему времени.
         pub time: f32,
         pub pos: [f32; 3],
+        /// Курс корпуса (`RoverMotion::heading`), рад, и скорость вдоль него, м/с.
         pub heading: f32,
+        pub speed: f32,
         pub vel: [f32; 3],
-        pub turret: f32,
+        /// Точка прицела: башня и зажатый огонь.
+        pub aim: [f32; 3],
         pub weapon: u8,
         /// Огонь зажат (пулемёт, лазер).
         pub firing: bool,
-        /// Счётчик одиночных выстрелов: хост стреляет за клиента по каждому новому номеру. Хвост трёх
-        /// последних выстрелов с их параметрами добавит задача 3.3.
-        pub shot_seq: u32,
+        /// Счётчик одиночных выстрелов: хост стреляет за клиента по каждому новому номеру.
+        pub shot_seq: u16,
+        /// Последние [`SHOT_TAIL`] выстрелов, старые раньше.
+        pub shots: Vec<ShotRecord>,
         pub repairing: bool,
     }
 
@@ -398,13 +416,106 @@ pub mod play {
         const KIND: Kind = Kind::RoverState;
     }
 
+    /// Шаг квантования положения в снимке, м.
+    pub const POS_STEP: f32 = 0.05;
+    /// Шаг квантования скорости, м/с: `i8` даёт ±32 м/с.
+    pub const VEL_STEP: f32 = 0.25;
+    /// Снимков в секунду.
+    pub const SNAPSHOT_RATE: f32 = 20.0;
+
+    /// Флаги сущности в снимке.
+    pub mod flags {
+        pub const DOWNED: u8 = 1;
+        pub const BURNING: u8 = 2;
+        pub const REPAIRING: u8 = 4;
+        pub const FIRING: u8 = 8;
+    }
+
+    /// Сущность в снимке: около 15 байт.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct EntityState {
+        /// `NetId`.
+        pub id: u32,
+        /// `ReplicaKind`.
+        pub kind: u8,
+        /// Положение от центра квантования, шаг [`POS_STEP`].
+        pub pos: [i16; 3],
+        /// Курс: оборот на 256 долей.
+        pub heading: u8,
+        /// Скорость, шаг [`VEL_STEP`]: для экстраполяции.
+        pub vel: [i8; 3],
+        /// Доля здоровья: 255 — полное.
+        pub health: u8,
+        pub flags: u8,
+        /// Только у лунохода: оружие, прицел и одиночные выстрелы.
+        pub rover: Option<RoverExtra>,
+    }
+
+    /// Луноход в снимке: по нему клиент стреляет за чужой луноход сам (облик без урона).
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct RoverExtra {
+        pub weapon: u8,
+        /// Точка прицела от центра квантования, шаг [`POS_STEP`].
+        pub aim: [i16; 3],
+        /// `PlayerInput::shot_seq`.
+        pub shot_seq: u16,
+    }
+
     /// Часть снимка хоста, самодостаточная датаграмма: тик и центр квантования в каждой части.
-    /// Сущности (положение `i16` по 5 см, курс, здоровье, флаги) добавит задача 4.2; пока — сырые байты.
+    /// Тик — время хоста в миллисекундах (`Time<Real>`): клиент кладёт снимки в буфер по нему.
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
     pub struct Snapshot {
         pub tick: u32,
         pub center: [f32; 3],
-        pub entities: Vec<u8>,
+        pub entities: Vec<EntityState>,
+    }
+
+    /// Положение в шаги от центра; дальше ±1638 м обрезается.
+    pub fn quantize_pos(pos: [f32; 3], center: [f32; 3]) -> [i16; 3] {
+        std::array::from_fn(|i| ((pos[i] - center[i]) / POS_STEP).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+    }
+
+    pub fn dequantize_pos(pos: [i16; 3], center: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| center[i] + pos[i] as f32 * POS_STEP)
+    }
+
+    pub fn quantize_vel(vel: [f32; 3]) -> [i8; 3] {
+        std::array::from_fn(|i| (vel[i] / VEL_STEP).round().clamp(-127.0, 127.0) as i8)
+    }
+
+    pub fn dequantize_vel(vel: [i8; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| vel[i] as f32 * VEL_STEP)
+    }
+
+    /// Угол, рад, в долю оборота `u8` и обратно.
+    pub fn quantize_angle(angle: f32) -> u8 {
+        ((angle / std::f32::consts::TAU).rem_euclid(1.0) * 256.0).round() as u32 as u8
+    }
+
+    pub fn dequantize_angle(value: u8) -> f32 {
+        value as f32 / 256.0 * std::f32::consts::TAU
+    }
+
+    /// Режет сущности снимка на самодостаточные части не длиннее [`MAX_DATAGRAM`] с заголовком.
+    pub fn split_snapshot(tick: u32, center: [f32; 3], entities: &[EntityState]) -> Vec<Snapshot> {
+        // Тик, центр и длина списка с запасом на варинты; заголовок пакета — 7 байт.
+        const FIXED: usize = Header::LEN + 5 + 12 + 3;
+        let mut parts = Vec::new();
+        let mut current = Vec::new();
+        let mut size = FIXED;
+        for entity in entities {
+            let len = postcard::experimental::serialized_size(entity).unwrap_or(24);
+            if size + len > MAX_DATAGRAM && !current.is_empty() {
+                parts.push(Snapshot { tick, center, entities: std::mem::take(&mut current) });
+                size = FIXED;
+            }
+            size += len;
+            current.push(*entity);
+        }
+        if !current.is_empty() || parts.is_empty() {
+            parts.push(Snapshot { tick, center, entities: current });
+        }
+        parts
     }
 
     impl Packet for Snapshot {
@@ -469,7 +580,7 @@ mod tests {
             assert_eq!(header, Header { kind: T::KIND as u8, epoch: 3, seq: 77 });
             assert_eq!(decode_body::<T>(&header, body).unwrap(), packet);
         }
-        let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh };
+        let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh, ready: true };
         for control in [
             Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer },
             Control::Welcome { player: 2, session_token: u64::MAX },
@@ -483,8 +594,66 @@ mod tests {
             roundtrip(control);
         }
         roundtrip(Event { event_id: 7, message: 12, body: vec![1, 2, 3] });
-        roundtrip(RoverState { time: 1.5, pos: [1.0, 2.0, 3.0], heading: 0.5, shot_seq: 4, firing: true, ..Default::default() });
-        roundtrip(Snapshot { tick: 100, center: [10.0, 0.0, -5.0], entities: vec![9; 900] });
+        roundtrip(RoverState {
+            time: 1.5,
+            pos: [1.0, 2.0, 3.0],
+            heading: 0.5,
+            shot_seq: 4,
+            shots: vec![ShotRecord { seq: 4, weapon: 1, aim: [3.0, 0.0, 1.0] }],
+            firing: true,
+            ..Default::default()
+        });
+        roundtrip(Snapshot { tick: 100, center: [10.0, 0.0, -5.0], entities: vec![EntityState { id: 9, ..Default::default() }; 50] });
+    }
+
+    #[test]
+    fn снимок_90_сущностей_туда_и_обратно_с_ошибкой_меньше_5_см() {
+        use play::*;
+        let center = [120.0, 4.0, -300.0];
+        let truth: Vec<([f32; 3], f32)> = (0..90)
+            .map(|i| {
+                let a = i as f32 * 0.7;
+                ([center[0] + a.cos() * (i as f32 * 3.7), 4.0 + (i % 7) as f32 * 1.3, center[2] + a.sin() * 300.0], a)
+            })
+            .collect();
+        let entities: Vec<EntityState> = truth
+            .iter()
+            .enumerate()
+            .map(|(i, (pos, heading))| EntityState {
+                id: i as u32 + 16,
+                kind: (i % 13) as u8,
+                pos: quantize_pos(*pos, center),
+                heading: quantize_angle(*heading),
+                vel: quantize_vel([9.0, 0.0, -3.0]),
+                health: 200,
+                flags: flags::FIRING,
+                rover: (i < 4).then_some(RoverExtra { weapon: 2, aim: [10, 0, -10], shot_seq: 7 }),
+            })
+            .collect();
+        let parts = split_snapshot(77, center, &entities);
+        assert!(parts.len() >= 2, "90 сущностей не входят в одну датаграмму");
+        let mut seen = 0;
+        // Потеря одной части не мешает разобрать остальные: каждая — свой пакет.
+        for (index, part) in parts.iter().enumerate() {
+            let bytes = encode_packet(1, index as u32 + 1, part).unwrap();
+            assert!(bytes.len() <= MAX_DATAGRAM, "часть {} байт", bytes.len());
+            if index == 0 {
+                continue;
+            }
+            let (header, body) = Header::split(&bytes).unwrap();
+            let back = decode_body::<Snapshot>(&header, body).unwrap();
+            assert_eq!(back.tick, 77);
+            for entity in &back.entities {
+                let (pos, _) = truth[(entity.id - 16) as usize];
+                let got = dequantize_pos(entity.pos, back.center);
+                let error = (0..3).map(|i| (got[i] - pos[i]).powi(2)).sum::<f32>().sqrt();
+                assert!(error < 0.05, "ошибка {error} м");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 90 - parts[0].entities.len());
+        assert!((dequantize_vel(quantize_vel([9.0, 0.0, -3.0]))[0] - 9.0).abs() < 0.13);
+        assert_eq!(quantize_angle(dequantize_angle(200)), 200);
     }
 
     #[test]

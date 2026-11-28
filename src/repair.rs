@@ -74,6 +74,11 @@ pub struct RepairPlugin;
 
 impl Plugin for RepairPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Medkit], spawn_replica);
+        }
         app.init_resource::<MedkitTimer>()
             .add_run_message::<RepairChanged>()
             .add_run_message::<MedkitPicked>()
@@ -427,8 +432,20 @@ fn spawn_medkits(
     let distance = dice.range(MEDKIT_RING.0, MEDKIT_RING.1);
     let mut position = center + Vec3::new(angle.cos(), 0.0, angle.sin()) * distance;
     position.y = terrain.height_at(position.x, position.z) + MEDKIT_HEIGHT;
+    spawn_medkit(&mut commands, &mut models, &assets, position);
+}
+
+
+/// Аптечка: модель или белый куб с красным крестом.
+fn spawn_medkit(commands: &mut Commands, models: &mut Models, assets: &RepairAssets, position: Vec3) -> Entity {
     commands
-        .spawn((Medkit, RunScoped, Transform::from_translation(position), Visibility::default()))
+        .spawn((
+            Medkit,
+            RunScoped,
+            Transform::from_translation(position),
+            Visibility::default(),
+            crate::netplay::Replicated::new(crate::netplay::ReplicaKind::Medkit),
+        ))
         .with_children(|parent| {
             // Модель стоит на дне куба аптечки; без неё — белый куб с крестом из двух брусков,
             // видимым сверху и с боков.
@@ -450,7 +467,17 @@ fn spawn_medkits(
                     ));
                 }
             });
-        });
+        })
+        .id()
+}
+
+/// Клиент сетевой игры: аптечка по событию появления от хоста.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let at = spawn.position();
+    Some(crate::net::snapshot::with_params::<(Commands, Models, Res<RepairAssets>), _>(world, |(mut commands, mut models, assets)| {
+        spawn_medkit(&mut commands, &mut models, &assets, at)
+    }))
 }
 
 /// Подбирается ли аптечка: луноход рядом, жив и ранен.

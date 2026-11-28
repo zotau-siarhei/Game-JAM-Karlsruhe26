@@ -36,11 +36,12 @@ const LOG_WINDOW: f32 = 5.0;
 const TOP: usize = 4;
 
 /// Наборы основного потока по порядку кадра.
-const GAME_SETS: [(GameSet, &str); 10] = [
+const GAME_SETS: [(GameSet, &str); 11] = [
     (GameSet::Screens, "Screens"),
     (GameSet::Reset, "Reset"),
     (GameSet::Input, "Input"),
     (GameSet::Simulation, "Simulation"),
+    (GameSet::SimulationShared, "SimulationShared"),
     (GameSet::Damage, "Damage"),
     (GameSet::ApplyDamage, "ApplyDamage"),
     (GameSet::Death, "Death"),
@@ -356,7 +357,7 @@ fn add_main_marks(app: &mut App) {
             app.add_systems(Update, config);
         )*};
     }
-    mark!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    mark!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
 }
 
 /// Отметка после каждого набора рендера: `I` — номер отметки, после набора `I - 1`.
