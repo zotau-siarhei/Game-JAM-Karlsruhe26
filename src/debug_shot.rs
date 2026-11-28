@@ -49,6 +49,7 @@
 //! - `SPACE_GUARD_KEYS=down,down,enter,left` — через секунду после входа в меню клавиши нажимаются
 //!   по одной раз в 0,4 с (`up`, `down`, `left`, `right`, `enter`, `space`, `esc`, `q`): пройти
 //!   меню без рук.
+//! - `SPACE_GUARD_PAUSE_AT=секунд` — на этой секунде забега нажимается Esc: пауза.
 
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
@@ -103,7 +104,7 @@ impl Plugin for DebugShotPlugin {
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
-        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, take_shot).before(GameSet::Screens));
+        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, pause_at, take_shot).before(GameSet::Screens));
     }
 }
 
@@ -185,6 +186,20 @@ fn press_start(
 ) {
     if debug.autostart && *state.get() == GameState::Menu && time.elapsed_secs() > 1.0 {
         keys.press(KeyCode::Enter);
+    }
+}
+
+/// `SPACE_GUARD_PAUSE_AT=секунд`: на этой секунде забега нажимается Esc — пауза (в сетевой игре мир
+/// при этом идёт дальше).
+fn pause_at(time: Res<Time<Real>>, state: Res<State<GameState>>, mut keys: ResMut<ButtonInput<KeyCode>>, mut since: Local<Option<f32>>, mut done: Local<bool>) {
+    let Some(at) = std::env::var("SPACE_GUARD_PAUSE_AT").ok().and_then(|s| s.parse::<f32>().ok()) else { return };
+    if *done || *state.get() != GameState::Playing {
+        return;
+    }
+    let start = *since.get_or_insert(time.elapsed_secs());
+    if time.elapsed_secs() - start >= at {
+        *done = true;
+        keys.press(KeyCode::Escape);
     }
 }
 
