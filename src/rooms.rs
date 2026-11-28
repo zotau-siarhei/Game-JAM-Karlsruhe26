@@ -74,6 +74,8 @@ pub enum Room {
         epoch: u16,
         quick: bool,
         difficulty: u8,
+        /// Ключ места у службы: с ним игрок возвращается в комнату после обрыва (`Reconnect`).
+        token: u64,
     },
     /// Не вышло: строка для экрана.
     Failed(String),
@@ -85,6 +87,9 @@ pub enum RoomRequest {
     Create { difficulty: u8 },
     Join { code: String },
     Quick { difficulty: u8 },
+    /// Вернуться на своё место в комнате после обрыва (`net::rejoin`): служба отдаст адрес хоста.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Reconnect,
     Leave,
 }
 
@@ -139,6 +144,8 @@ pub(crate) mod client {
     /// Где клиент: ждёт `id_token`, ждёт `Welcome`, вошёл в службу.
     #[derive(Resource, Default)]
     pub struct Client {
+        /// Соединение со службой открывается (`id_token` или `Hello` в пути).
+        connecting: bool,
         /// Свежий `id_token` из потока входа.
         token: Option<Arc<Mutex<Option<Result<String, TokenError>>>>>,
         /// Служба приняла `Hello`.
@@ -147,9 +154,27 @@ pub(crate) mod client {
         pending: Option<ToService>,
     }
 
+    impl Client {
+        /// Служба приняла вход и соединение с ней открыто.
+        pub fn welcomed(&self) -> bool {
+            self.welcomed
+        }
+
+        /// Вход в службу идёт: ждём `id_token` или ответ на `Hello`.
+        pub fn connecting(&self) -> bool {
+            self.connecting
+        }
+    }
+
     /// Пакет службе по действию игрока.
-    fn packet(request: &RoomRequest) -> ToService {
+    fn packet(request: &RoomRequest, room: &Room) -> ToService {
         match request {
+            RoomRequest::Reconnect => match room {
+                Room::InRoom { code, player, token, .. } => {
+                    ToService::Reconnect { code: code.clone(), player: *player, session_token: *token }
+                }
+                _ => ToService::Leave,
+            },
             RoomRequest::Create { difficulty } => ToService::CreateRoom { difficulty: *difficulty },
             RoomRequest::Join { code } => ToService::JoinRoom { code: code.clone() },
             RoomRequest::Quick { difficulty } => ToService::QuickMatch { difficulty: *difficulty },
@@ -208,12 +233,15 @@ pub(crate) mod client {
                 room.set_if_neq(Room::Idle);
                 continue;
             }
-            // Сетевая игра уже идёт (лобби, `--host`): комнаты — только из меню.
-            if *role != NetRole::Offline {
+            let reconnect = *request == RoomRequest::Reconnect;
+            // Сетевая игра уже идёт (лобби, `--host`): комнаты — только из меню; возврат — из забега.
+            if (*role != NetRole::Offline) != reconnect || (reconnect && !matches!(*room, Room::InRoom { .. })) {
                 continue;
             }
-            room.set_if_neq(Room::Connecting);
-            client.pending = Some(packet(request));
+            if !reconnect {
+                room.set_if_neq(Room::Connecting);
+            }
+            client.pending = Some(packet(request, &room));
             if client.welcomed && let Some(link) = link.as_deref() {
                 if let Some(packet) = client.pending.take() {
                     link.send_service(packet);
@@ -231,7 +259,8 @@ pub(crate) mod client {
                     }
                 }
             }
-            if client.token.is_none() {
+            if client.token.is_none() && !client.connecting {
+                client.connecting = true;
                 client.token = Some(fetch_token());
             }
         }
@@ -335,6 +364,7 @@ pub(crate) mod client {
         next: ResMut<'w, NextState<GameState>>,
         auth: MessageWriter<'w, AuthRequest>,
         settings: ResMut<'w, crate::settings::Settings>,
+        switch: MessageWriter<'w, crate::net::migrate::HostSwitch>,
     }
 
     /// Токен готов — `Hello`; события службы — комната, роль и сессия забега.
@@ -352,6 +382,11 @@ pub(crate) mod client {
                     }
                 }
                 Err(error) => {
+                    pump.client.connecting = false;
+                    if in_run(*pump.state.get()) {
+                        warn!("Комнаты: id_token для возврата не получен: {error:?}");
+                        return;
+                    }
                     let text = match error {
                         TokenError::SignInRequired => {
                             pump.auth.write(AuthRequest::Rejected);
@@ -390,6 +425,7 @@ pub(crate) mod client {
             ServiceEvent::Welcome => {
                 info!("Комнаты: вход в службу принят");
                 pump.client.welcomed = true;
+                pump.client.connecting = false;
                 if let (Some(link), Some(server)) = (pump.link.as_deref(), pump.server.as_deref()) {
                     if let Some((_, relay)) = server.relay_config() {
                         link.add_relay(relay);
@@ -400,18 +436,27 @@ pub(crate) mod client {
                 }
             }
             ServiceEvent::Refused(error) => {
+                pump.client.connecting = false;
+                if in_run(*pump.state.get()) {
+                    warn!("Комнаты: служба не приняла вход: {}", service_error(error));
+                    return;
+                }
                 if error == ServiceError::SignInRequired {
                     pump.auth.write(AuthRequest::Rejected);
                 }
                 fail(pump, service_error(error).into());
             }
             ServiceEvent::Unreachable(reason) => {
+                pump.client.connecting = false;
                 warn!("Комнаты: служба недоступна: {reason}");
+                if in_run(*pump.state.get()) {
+                    return;
+                }
                 fail(pump, NO_SERVER.into());
             }
             ServiceEvent::Closed(reason) => {
                 pump.client.welcomed = false;
-                if matches!(*pump.state.get(), GameState::Playing | GameState::Paused | GameState::GameOver) {
+                if in_run(*pump.state.get()) {
                     // Забег идёт по уже открытым соединениям.
                     warn!("Комнаты: связь со службой потеряна ({reason}), забег идёт дальше");
                     return;
@@ -426,16 +471,23 @@ pub(crate) mod client {
     fn service_frame(pump: &mut Pump, frame: FromService) {
         match frame {
             FromService::Welcome => {}
-            FromService::RoomJoined { code, player, difficulty, quick, epoch, host, host_addr, .. } => {
-                joined(pump, code, player, difficulty, quick, epoch, host, &host_addr);
-            }
-            FromService::HostChanged { epoch, player: new_host, .. } => {
-                // Смена хоста — `room-server` 4.x: пока забег кончается, как при прямом подключении.
-                warn!("Комнаты: служба назначила нового хоста {new_host} (эпоха {epoch}); смены хоста в игре ещё нет");
-                if let Room::InRoom { host, epoch: current, .. } = &mut *pump.room {
-                    *host = new_host;
-                    *current = epoch;
+            FromService::RoomJoined { code, player, difficulty, quick, epoch, host, host_addr, session_token } => {
+                if in_run(*pump.state.get()) && *pump.role != NetRole::Offline {
+                    // Возврат на своё место после обрыва: хост мог смениться (`net::migrate`).
+                    info!("Комнаты: снова в комнате {code}, игрок {player}, хост {host}, эпоха {epoch}");
+                    switch_host(pump, epoch, host, host_addr, None);
+                    return;
                 }
+                joined(pump, code, player, difficulty, quick, epoch, host, &host_addr, session_token);
+            }
+            FromService::HostChanged { epoch, player: new_host, addr, checkpoint } => {
+                info!("Комнаты: служба назначила нового хоста {new_host} (эпоха {epoch})");
+                if *pump.state.get() == GameState::Lobby {
+                    // В лобби хост ушёл: собираются заново.
+                    fail(pump, "THE HOST LEFT THE ROOM".into());
+                    return;
+                }
+                switch_host(pump, epoch, new_host, addr, checkpoint);
             }
             FromService::RoomError(error) => {
                 let text = room_error(error).to_string();
@@ -455,9 +507,39 @@ pub(crate) mod client {
         }
     }
 
+    fn in_run(state: GameState) -> bool {
+        matches!(state, GameState::Playing | GameState::Paused | GameState::GameOver)
+    }
+
+    /// Хост комнаты сменился (или подтверждён после возврата): дальше — `net::migrate`.
+    fn switch_host(pump: &mut Pump, epoch: u16, host: u8, addr: Vec<u8>, checkpoint: Option<Vec<u8>>) {
+        if !in_run(*pump.state.get()) {
+            return;
+        }
+        let mut previous = None;
+        if let Room::InRoom { host: current, epoch: current_epoch, .. } = &mut *pump.room {
+            previous = Some(*current);
+            *current = host;
+            *current_epoch = epoch;
+        }
+        let addr = postcard::from_bytes::<EndpointAddr>(&addr).ok();
+        let checkpoint = checkpoint.and_then(|bytes| postcard::from_bytes(&bytes).ok());
+        pump.switch.write(crate::net::migrate::HostSwitch { epoch, host, addr, checkpoint, previous });
+    }
+
     /// Игрок в комнате: хост ждёт игроков, клиент соединяется с хостом; оба — в лобби.
     #[allow(clippy::too_many_arguments)]
-    fn joined(pump: &mut Pump, code: String, player: u8, difficulty: u8, quick: bool, epoch: u16, host: u8, host_addr: &[u8]) {
+    fn joined(
+        pump: &mut Pump,
+        code: String,
+        player: u8,
+        difficulty: u8,
+        quick: bool,
+        epoch: u16,
+        host: u8,
+        host_addr: &[u8],
+        token: u64,
+    ) {
         let Some(link) = pump.link.as_deref() else { return };
         info!("Комнаты: комната {code}, игрок {player}, хост {host}, эпоха {epoch}, быстрая {quick}");
         if *pump.state.get() != GameState::Menu || *pump.role != NetRole::Offline {
@@ -487,7 +569,7 @@ pub(crate) mod client {
             pump.session.status = NetStatus::Waiting;
             link.connect(addr);
         }
-        *pump.room = Room::InRoom { code, player, host, epoch, quick, difficulty };
+        *pump.room = Room::InRoom { code, player, host, epoch, quick, difficulty, token };
         pump.next.set(GameState::Lobby);
     }
 

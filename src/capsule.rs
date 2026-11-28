@@ -48,10 +48,15 @@ pub struct CapsulePlugin;
 impl Plugin for CapsulePlugin {
     fn build(&self, app: &mut App) {
         app.add_run_message::<DropCapsule>()
+            .add_run_message::<CapsuleMarked>()
             .add_systems(Startup, create_assets)
             .add_systems(
                 Update,
-                (mark_landings, drop_capsules, settle_debris).chain().in_set(GameSet::Simulation),
+                (
+                    mark_landings.in_set(GameSet::Simulation),
+                    // Падение — и у клиента сетевой игры (место — от хоста); взрыв и враг — от хоста.
+                    (spawn_capsules, drop_capsules, settle_debris).chain().in_set(GameSet::SimulationShared),
+                ),
             );
     }
 }
@@ -60,6 +65,13 @@ impl Plugin for CapsulePlugin {
 #[derive(Message, Debug, Clone, Copy)]
 pub struct DropCapsule {
     pub angle: f32,
+    pub kind: EnemyKind,
+}
+
+/// Место падения капсулы выбрано: отметка и падение. Хост сетевой игры пересылает его клиентам.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct CapsuleMarked {
+    pub target: Vec3,
     pub kind: EnemyKind,
 }
 
@@ -127,12 +139,11 @@ fn fall_height(falling: f32) -> f32 {
 
 /// Ставит отметку падения и готовит капсулу над ней.
 fn mark_landings(
-    mut commands: Commands,
     mut requests: MessageReader<DropCapsule>,
     mut dice: ResMut<GameRng>,
-    assets: Res<CapsuleAssets>,
     terrain: Res<Terrain>,
     rovers: crate::coop::TargetRovers,
+    mut marked: MessageWriter<CapsuleMarked>,
 ) {
     for request in requests.read() {
         // Капсула садится у лунохода, к которому идёт волна с этой стороны.
@@ -142,7 +153,13 @@ fn mark_landings(
         let distance = dice.range(LANDING_DISTANCE.0, LANDING_DISTANCE.1);
         let mut target = enemy::ring_point(anchor, request.angle, distance);
         target.y = terrain.height_at(target.x, target.z);
+        marked.write(CapsuleMarked { target, kind: request.kind });
+    }
+}
 
+/// Отметка на земле и капсула над ней.
+fn spawn_capsules(mut commands: Commands, mut marked: MessageReader<CapsuleMarked>, assets: Res<CapsuleAssets>) {
+    for &CapsuleMarked { target, kind } in marked.read() {
         let ring = commands
             .spawn((
                 Mesh3d(assets.ring.clone()),
@@ -172,7 +189,7 @@ fn mark_landings(
                 Capsule {
                     age: 0.0,
                     landed: false,
-                    kind: request.kind,
+                    kind,
                     ring,
                     body,
                     trail,
@@ -193,7 +210,9 @@ fn drop_capsules(
     mut parts: Query<(&mut Transform, &mut Visibility), Without<Capsule>>,
     mut explosions: MessageWriter<Explosion>,
     mut spawn: MessageWriter<SpawnEnemy>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    let authority = role.is_none_or(|role| role.authority());
     for (entity, mut capsule, transform) in &mut capsules {
         capsule.age += time.delta_secs();
         let falling = capsule.age - MARK_SECONDS;
@@ -212,18 +231,23 @@ fn drop_capsules(
                 capsule.landed = true;
                 commands.entity(capsule.ring).try_despawn();
                 commands.entity(capsule.trail).try_despawn();
-                explosions.write(Explosion {
+                if authority {
+                    explosions.write(Explosion {
                     position: transform.translation,
                     radius: IMPACT_BLAST.0,
                     power: IMPACT_BLAST.1,
                     source_team: Team::Enemy,
-                });
+                    });
+                }
             }
         } else if falling >= FALL_SECONDS + OPEN_SECONDS {
-            spawn.write(SpawnEnemy {
-                place: SpawnPlace::Point(transform.translation),
-                kind: capsule.kind,
-            });
+            // Враг из капсулы у клиента приходит событием появления.
+            if authority {
+                spawn.write(SpawnEnemy {
+                    place: SpawnPlace::Point(transform.translation),
+                    kind: capsule.kind,
+                });
+            }
             commands
                 .entity(entity)
                 .try_remove::<Capsule>()

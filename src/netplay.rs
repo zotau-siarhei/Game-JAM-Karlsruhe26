@@ -143,6 +143,15 @@ pub fn house_from_aux(aux: u64) -> crate::settlements::HouseId {
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct NetDriven;
 
+/// Владелец лунохода без связи (обрыв, свёрнутое приложение, смена хоста): у хоста луноход стоит, и
+/// враги его не выбирают, как подбитого, но без подбития. Через 30 с без возврата луноход убирается.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct Absent;
+
+/// Свой луноход стоит: связь с хостом потеряна или идёт смена хоста (`net::rejoin`). Ввод не пишется.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetHold(pub bool);
+
 /// Связь номеров сети с сущностями этого устройства: у хоста номер — свой, у клиента — сущность,
 /// поставленная по номеру хоста.
 pub trait EntityIds {

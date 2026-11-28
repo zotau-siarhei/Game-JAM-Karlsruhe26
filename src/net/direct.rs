@@ -91,6 +91,8 @@ pub struct RemotePlayer {
     pub session_token: u64,
     /// Клиент загрузился и стоит в лобби (`Control::Ready`).
     pub ready: bool,
+    /// Открытый ключ узла игрока: `Rejoin` принимается только с него.
+    pub endpoint: [u8; 32],
 }
 
 /// Сетевой сеанс: игроки у хоста, свой номер у клиента.
@@ -106,8 +108,19 @@ pub struct Session {
     pub host: Option<PeerId>,
     /// Клиент в комнате службы: своё место от службы, его просим у хоста в `Hello`.
     pub seat: Option<u8>,
-    /// Хост: соединения, ещё не приславшие `Hello`, и когда открыты.
-    pending: HashMap<PeerId, Instant>,
+    /// Хост: соединения, ещё не приславшие `Hello`, когда открыты и ключ узла.
+    pending: HashMap<PeerId, (Instant, iroh::EndpointId)>,
+    /// Хост: игроки забега без связи (обрыв, смена хоста) и когда связь пропала (`Time<Real>`, с).
+    /// Вернувшийся по `Rejoin` снова в `players`; через 30 с луноход убирается (`net::rejoin`).
+    pub away: HashMap<u8, (RemotePlayer, f32)>,
+    /// Ключ своего узла.
+    pub endpoint: Option<[u8; 32]>,
+    /// Клиент: следующее соединение с хостом — возврат в забег (`Rejoin`), а не `Hello`.
+    pub rejoin: bool,
+    /// Клиент: адрес хоста для переподключения при прямом подключении.
+    pub host_addr: Option<iroh::EndpointAddr>,
+    /// Клиент: ключ узла хоста, с которым открыто соединение.
+    pub host_id: Option<[u8; 32]>,
 }
 
 /// Пакет «Управления» после рукопожатия: лобби, старт, поправки, контрольная точка.
@@ -122,6 +135,7 @@ pub struct NetControl {
 pub struct NetPacket(pub Received);
 
 /// Соединение закрыто. `player` — номер ушедшего игрока у хоста; у клиента ушёл хост — `None`.
+#[allow(dead_code)]
 #[derive(Message, Debug, Clone, Copy)]
 pub struct PeerLeft {
     pub peer: PeerId,
@@ -175,6 +189,7 @@ fn start_direct(direct: Option<Res<Direct>>, mut commands: Commands, mut session
                 warn!("Сеть: адрес --join={text} не разобран (IP:порт или EndpointId@IP:порт), игра без сети");
                 return;
             };
+            session.host_addr = Some(addr.clone());
             (NetRole::Client, LinkConfig { sim, ..default() }, Some(addr))
         }
     };
@@ -209,15 +224,18 @@ fn handshake(
     records: Res<RecordsTable>,
     settings: Res<Settings>,
     state: Res<State<crate::run::GameState>>,
+    (log, time): (Res<super::events::EventLog>, Res<Time<Real>>),
     mut controls: MessageWriter<NetControl>,
     mut packets: MessageWriter<NetPacket>,
     mut left: MessageWriter<PeerLeft>,
 ) {
     let in_lobby = *state.get() == crate::run::GameState::Lobby || *state.get() == crate::run::GameState::Loading;
+    let in_run = matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver);
     let session = &mut *session;
     while let Some(event) = link.poll() {
         match event {
             LinkEvent::Addr(addr) => {
+                session.endpoint = Some(*addr.id.as_bytes());
                 if *role == NetRole::Host {
                     info!("Сеть: адрес узла хоста: {}", describe(&addr));
                 }
@@ -228,15 +246,25 @@ fn handshake(
             }
             LinkEvent::ConnectFailed { addr, reason } => {
                 warn!("Сеть: нет соединения с {}: {reason}", describe(&addr));
-                session.status = NetStatus::Failed("NO CONNECTION TO THE HOST".into());
+                if !in_run {
+                    // В забеге — повтор (`net::rejoin`).
+                    session.status = NetStatus::Failed("NO CONNECTION TO THE HOST".into());
+                }
             }
             LinkEvent::Connected { peer, remote, outgoing } => match *role {
                 NetRole::Host if !outgoing => {
                     info!("Сеть: входящее соединение от {}", remote.fmt_short());
-                    session.pending.insert(peer, Instant::now());
+                    session.pending.insert(peer, (Instant::now(), remote));
                 }
                 NetRole::Client if outgoing => {
                     session.host = Some(peer);
+                    session.host_id = Some(*remote.as_bytes());
+                    if session.rejoin && let Some(player) = session.me {
+                        // Возврат в идущий забег: свой номер и последнее применённое событие.
+                        info!("Сеть: возврат к хосту, игрок {player}, последнее событие {}", log.last_applied);
+                        link.send(peer, &Control::Rejoin { player, session_token: session.session_token, last_event_id: log.last_applied });
+                        continue;
+                    }
                     let name = records.table(settings.difficulty).last_name.clone();
                     let device_class = super::device_class(&crate::profile::get().name);
                     let player = session.seat;
@@ -248,9 +276,11 @@ fn handshake(
             LinkEvent::Packet(packet) => {
                 if packet.channel != super::protocol::play::Channel::Control {
                     // До `Welcome` у клиента и до `Hello` у хоста прочее не принимается.
+                    // Клиент: события хоста — и до `Welcome` возврата: журнал идёт по своему потоку и может
+                    // обогнать ответ на «Управлении».
                     let accepted = match *role {
                         NetRole::Host => session.players.contains_key(&packet.peer),
-                        _ => session.status == NetStatus::Joined,
+                        _ => session.host == Some(packet.peer) && (session.status == NetStatus::Joined || session.rejoin),
                     };
                     if accepted {
                         packets.write(NetPacket(packet));
@@ -259,8 +289,9 @@ fn handshake(
                 }
                 let Some(control) = packet.decode::<Control>() else { continue };
                 let rest = match *role {
-                    NetRole::Host => host_control(&link, session, packet.peer, control, in_lobby),
-                    _ => client_control(session, control),
+                    NetRole::Host => host_control(&link, session, packet.peer, control, in_lobby, in_run),
+                    _ if session.host == Some(packet.peer) => client_control(session, control),
+                    _ => None,
                 };
                 if let Some(control) = rest {
                     controls.write(NetControl { peer: packet.peer, control });
@@ -271,11 +302,16 @@ fn handshake(
                 if let Some(player) = session.players.remove(&peer) {
                     info!("Сеть: отключён игрок {} ({reason})", player.player);
                     left.write(PeerLeft { peer, player: Some(player.player) });
+                    if in_run && *role == NetRole::Host {
+                        // Место держится: игрок может вернуться (`Rejoin`).
+                        session.away.insert(player.player, (player, time.elapsed_secs()));
+                    }
                 }
                 if session.host == Some(peer) {
                     left.write(PeerLeft { peer, player: None });
                     session.host = None;
-                    if session.status == NetStatus::Joined {
+                    session.host_id = None;
+                    if session.status == NetStatus::Joined && !in_run {
                         warn!("Сеть: связь с хостом потеряна ({reason})");
                         session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
                     }
@@ -284,7 +320,7 @@ fn handshake(
         }
     }
     // Соединение без `Hello` не держит место.
-    session.pending.retain(|peer, opened| {
+    session.pending.retain(|peer, (opened, _)| {
         let waiting = opened.elapsed().as_secs_f32() < HELLO_TIMEOUT;
         if !waiting {
             link.send(*peer, &Control::Refused { reason: Refusal::BadRequest });
@@ -295,8 +331,8 @@ fn handshake(
 }
 
 /// Хост: `Hello` нового игрока. Пакет принятого игрока возвращается для лобби и забега.
-fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Control, in_lobby: bool) -> Option<Control> {
-    if session.pending.remove(&peer).is_none() {
+fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Control, in_lobby: bool, in_run: bool) -> Option<Control> {
+    let Some((_, remote)) = session.pending.remove(&peer) else {
         // Принятый игрок: остальные пакеты «Управления» — лобби и забег.
         let player = session.players.get_mut(&peer)?;
         if control == Control::Ready {
@@ -304,6 +340,9 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
             return None;
         }
         return Some(control);
+    };
+    if let Control::Rejoin { player, session_token, last_event_id } = control {
+        return rejoin(link, session, peer, remote, player, session_token, last_event_id, in_run);
     }
     let Control::Hello { protocol: theirs, name, device_class, player: seat } = control else {
         refuse(link, peer, Refusal::BadRequest);
@@ -330,8 +369,41 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
     let session_token = session_token(peer);
     info!("Сеть: подключён игрок {player} «{name}» ({device_class:?})");
     link.send(peer, &Control::Welcome { player, session_token });
-    session.players.insert(peer, RemotePlayer { player, name, device_class, session_token, ready: false });
+    let endpoint = *remote.as_bytes();
+    session.players.insert(peer, RemotePlayer { player, name, device_class, session_token, ready: false, endpoint });
     None
+}
+
+/// Хост: игрок забега вернулся после обрыва или смены хоста. Принимается, если его место держится
+/// (`away`) и соединение — с того же узла: ключ узла подтверждает TLS соединения. Дальше (журнал,
+/// состав мира, контрольная точка) — `net::rejoin` по возвращённому пакету.
+#[allow(clippy::too_many_arguments)]
+fn rejoin(
+    link: &NetLink,
+    session: &mut Session,
+    peer: PeerId,
+    remote: iroh::EndpointId,
+    player: u8,
+    token: u64,
+    last_event_id: u32,
+    in_run: bool,
+) -> Option<Control> {
+    let held = session.away.get(&player).is_some_and(|(away, _)| away.endpoint == *remote.as_bytes());
+    if !in_run || !held || session.players.values().any(|p| p.player == player) {
+        info!("Сеть: возврат игрока {player} не принят (место {held}, забег {in_run})");
+        refuse(link, peer, Refusal::RunInProgress);
+        return None;
+    }
+    let (mut back, _) = session.away.remove(&player)?;
+    if back.session_token == 0 {
+        // Новый хост после смены не знал ключа: берёт ключ игрока.
+        back.session_token = token;
+    }
+    info!("Сеть: игрок {player} «{}» вернулся, последнее событие у него {last_event_id}", back.name);
+    link.send(peer, &Control::Welcome { player, session_token: back.session_token });
+    back.ready = true;
+    session.players.insert(peer, back);
+    Some(Control::Rejoin { player, session_token: token, last_event_id })
 }
 
 fn refuse(link: &NetLink, peer: PeerId, reason: Refusal) {
@@ -347,7 +419,8 @@ fn client_control(session: &mut Session, control: Control) -> Option<Control> {
             session.me = Some(player);
             session.session_token = session_token;
             session.status = NetStatus::Joined;
-            None
+            // Возврат в забег: дальше — журнал и состав мира (`net::rejoin`).
+            session.rejoin.then_some(Control::Welcome { player, session_token })
         }
         Control::Refused { reason } => {
             warn!("Сеть: хост отказал: {}", refusal_text(reason));

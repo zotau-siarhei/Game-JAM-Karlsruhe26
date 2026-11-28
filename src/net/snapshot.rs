@@ -64,6 +64,7 @@ impl Plugin for SnapshotPlugin {
     fn build(&self, app: &mut App) {
         register_raw::<Appear>(app);
         register_raw::<Gone>(app);
+        register_raw::<Resync>(app);
         app.init_resource::<Tracks>()
             .init_resource::<HostClock>()
             .init_resource::<SendState>()
@@ -97,6 +98,43 @@ pub struct Appear(pub SpawnReplica);
 /// Событие исчезновения реплицируемой сущности.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Gone(pub u32);
+
+/// Состав мира хоста для вернувшегося игрока (`net::rejoin`): все живые реплицируемые, кроме
+/// луноходов. Клиент ставит недостающие и убирает те, которых у хоста больше нет. Шлётся только ему,
+/// с номером события 0: применяется всегда и номер последнего события не двигает.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Resync(pub Vec<SpawnReplica>);
+
+impl RawEvent for Resync {
+    fn apply(self, world: &mut World) {
+        let wanted: std::collections::HashSet<u32> = self.0.iter().map(|spawn| spawn.id).collect();
+        let stale: Vec<NetId> = {
+            let mut query = world.query::<(&NetId, Has<Player>)>();
+            query.iter(world).filter(|(id, rover)| !*rover && !wanted.contains(&id.0)).map(|(id, _)| *id).collect()
+        };
+        let (gone, appeared) = (stale.len(), self.0.iter().filter(|s| world.resource::<Ids>().entity(NetId(s.id)).is_none()).count());
+        for id in stale {
+            Gone(id.0).apply(world);
+        }
+        for spawn in self.0 {
+            Appear(spawn).apply(world);
+        }
+        info!("Сеть: состав мира от хоста — убрано {gone}, поставлено {appeared}");
+    }
+}
+
+/// Хост: состав мира для [`Resync`] — что сейчас видят клиенты, кроме луноходов.
+pub fn resync_list(world: &mut World) -> Vec<SpawnReplica> {
+    let mut query = world.query_filtered::<(&NetId, &Replicated, &GlobalTransform, Has<crate::interceptor::Gadfly>), Without<Player>>();
+    query
+        .iter(world)
+        .map(|(id, replicated, transform, gadfly)| {
+            let kind = if gadfly && replicated.kind == ReplicaKind::Interceptor { ReplicaKind::Gadfly } else { replicated.kind };
+            let (_, rotation, pos) = transform.to_scale_rotation_translation();
+            SpawnReplica { id: id.0, kind: kind as u8, pos: pos.to_array(), heading: heading_of(rotation), aux: replicated.aux }
+        })
+        .collect()
+}
 
 /// Клиент: сущность исчезла у хоста и уберётся в конце кадра.
 #[derive(Component)]
@@ -147,9 +185,9 @@ fn reset_replicas(
     }
 }
 
-/// Номер лунохода игрока: постоянный, одинаковый у всех устройств.
-pub fn rover_id(epoch: u8, player: Player) -> NetId {
-    NetId::new(epoch, u32::from(player.0))
+/// Номер лунохода игрока: постоянный, одинаковый у всех устройств и при любой эпохе хоста.
+pub fn rover_id(player: Player) -> NetId {
+    NetId::new(0, u32::from(player.0))
 }
 
 /// Номера новым реплицируемым. Луноходы получают номер по игроку и у клиента (их ставит лобби),
@@ -170,7 +208,7 @@ fn assign_ids(
     let mut issued = 0;
     for (entity, replicated, transform, player, gadfly) in &fresh {
         if let Some(player) = player {
-            let id = rover_id(ids.epoch, *player);
+            let id = rover_id(*player);
             commands.entity(entity).insert(id);
             ids.bind(id, entity);
             continue;

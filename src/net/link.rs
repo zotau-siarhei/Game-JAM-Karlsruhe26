@@ -143,6 +143,10 @@ enum Command {
     /// Эпоха — на момент вызова `send`, а не обработки команды.
     Send { peer: PeerId, channel: Channel, kind: u8, epoch: u16, body: Vec<u8> },
     Disconnect { peer: PeerId, reason: String },
+    /// Закрыть соединение со службой: игра восстановит его сама (`Reconnect`).
+    CloseService,
+    /// Закрыть узел: дописать службе последние пакеты (`Leave`), закрыть соединения.
+    Shutdown,
 }
 
 /// Общее для задач сетевого потока.
@@ -177,6 +181,8 @@ pub struct NetLink {
     events: Mutex<mpsc::UnboundedReceiver<LinkEvent>>,
     service_events: Mutex<mpsc::UnboundedReceiver<ServiceEvent>>,
     shared: Arc<Shared>,
+    /// Сетевой поток закончил работу: узел закрыт, соединения закрыты.
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl NetLink {
@@ -187,13 +193,17 @@ impl NetLink {
         let (service_events, service_outbox) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared { epoch: AtomicU16::new(0), sim: Mutex::new((config.sim, SimRng::from_clock())) });
         let thread_shared = shared.clone();
+        let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("net-link".into())
-            .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(run(config, inbox, events, service_events, thread_shared)),
-                Err(error) => {
-                    let _ = events.send(LinkEvent::Failed(format!("рантайм сети: {error}")));
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime.block_on(run(config, inbox, events, service_events, thread_shared)),
+                    Err(error) => {
+                        let _ = events.send(LinkEvent::Failed(format!("рантайм сети: {error}")));
+                    }
                 }
+                let _ = done_tx.send(());
             })
             .map_err(|error| format!("поток сети: {error}"))?;
         Ok(NetLink {
@@ -201,6 +211,7 @@ impl NetLink {
             events: Mutex::new(outbox),
             service_events: Mutex::new(service_outbox),
             shared,
+            done: Mutex::new(done),
         })
     }
 
@@ -223,6 +234,20 @@ impl NetLink {
     /// Свой ретранслятор: соединения идут через него сразу, а прямой путь подхватывается в фоне.
     pub fn add_relay(&self, relay: RelayConfig) {
         let _ = self.commands.send(Command::AddRelay(relay));
+    }
+
+    /// Закрыть соединение со службой (проверка обрыва сети); новое — снова `connect_service`.
+    pub fn close_service(&self) {
+        let _ = self.commands.send(Command::CloseService);
+    }
+
+    /// Закрыть узел сейчас и дождаться, пока сетевой поток допишет службе последние пакеты и
+    /// закроет соединения, но не дольше `wait`: окно игры закрывается, процесс сейчас кончится.
+    pub fn close_blocking(&self, wait: Duration) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Ok(done) = self.done.lock() {
+            let _ = done.recv_timeout(wait);
+        }
     }
 
     /// Следующее событие службы комнат или `None`.
@@ -514,6 +539,12 @@ async fn run(
                             let _ = open.control.send(Write::Close(reason));
                         }
                     }
+                    Command::CloseService => {
+                        if let Some(open) = service.take() {
+                            open.connection.close(0u32.into(), b"closed");
+                        }
+                    }
+                    Command::Shutdown => break,
                 }
             }
             Some(opened) = opened_rx.recv() => {

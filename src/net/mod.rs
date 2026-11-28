@@ -4,11 +4,14 @@
 
 // Транспорт и роли — основа для задач `net-coop` 2–9: часть API пока не вызывается.
 #[allow(dead_code)]
+pub mod checkpoint;
 pub mod direct;
 pub mod events;
 #[allow(dead_code)]
 pub mod link;
 pub mod lobby;
+pub mod migrate;
+pub mod rejoin;
 pub mod replica;
 pub mod rover_sync;
 pub mod snapshot;
@@ -36,6 +39,9 @@ impl bevy::app::Plugin for NetPlugin {
             rover_sync::RoverSyncPlugin,
             events::EventsPlugin,
             snapshot::SnapshotPlugin,
+            checkpoint::CheckpointPlugin,
+            rejoin::RejoinPlugin,
+            migrate::MigratePlugin,
         ));
     }
 }

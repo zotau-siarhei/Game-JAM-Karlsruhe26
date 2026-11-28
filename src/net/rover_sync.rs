@@ -196,7 +196,7 @@ fn drive_remote_rovers(
     terrain: Res<Terrain>,
     mut remotes: ResMut<Remotes>,
     mut rovers: Query<
-        (&Player, &mut Transform, &mut RoverMotion, &mut PlayerInput, &mut CurrentWeapon),
+        (&Player, &mut Transform, &mut RoverMotion, &mut PlayerInput, &mut CurrentWeapon, Has<crate::netplay::Absent>),
         (With<Rover>, With<NetDriven>),
     >,
 ) {
@@ -204,7 +204,13 @@ fn drive_remote_rovers(
         return;
     }
     let now = time.elapsed_secs();
-    for (player, mut transform, mut motion, mut input, mut weapon) in &mut rovers {
+    for (player, mut transform, mut motion, mut input, mut weapon, absent) in &mut rovers {
+        if absent {
+            // Владелец без связи: луноход стоит и не стреляет.
+            motion.speed = 0.0;
+            input.release();
+            continue;
+        }
         let Some(remote) = remotes.0.get_mut(&player.0) else { continue };
         let Some(state) = remote.state.clone() else { continue };
         if now >= remote.hold_until {

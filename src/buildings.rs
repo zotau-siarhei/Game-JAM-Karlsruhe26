@@ -67,6 +67,8 @@ impl Plugin for BuildingsPlugin {
             .add_run_message::<BreakDoor>()
             .add_systems(Startup, create_house_assets)
             .add_run_message::<BuildingDestroyed>()
+            .add_run_message::<HouseRuined>()
+            .add_run_message::<RegionHouses>()
             .add_systems(
                 Update,
                 (
@@ -74,6 +76,8 @@ impl Plugin for BuildingsPlugin {
                     wobble_houses.in_set(GameSet::SimulationShared),
                     (break_doors, blast_houses, react_to_hits).chain().run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     (remember_house_health, destroy_houses).chain().in_set(GameSet::Death),
+                    (houses_from_host, ruin_from_host).chain().run_if(crate::netplay::client).in_set(GameSet::SimulationShared),
+                    report_regions.after(stream_houses).in_set(GameSet::Streaming),
                     remove_destroyed_houses.in_set(GameSet::Cleanup),
                     stream_houses.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     darken_damaged_houses.in_set(GameSet::Presentation),
@@ -184,6 +188,23 @@ pub struct BuildingDestroyed {
     pub position: Vec3,
     /// Читают угроза (`src/waves.rs`) и тревога (`src/alarm.rs`).
     pub cause: DestroyCause,
+}
+
+/// Дом разрушен — по ключу: в сетевой игре хост шлёт его клиентам, и те ставят руины сразу, а при
+/// поздней подгрузке участка — из `Settlements` (`net-coop` 6.2). `blast` — центр взрыва для обрушения.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct HouseRuined {
+    pub id: HouseId,
+    pub blast: Option<Vec3>,
+}
+
+/// Расстановка домов региона, построенного у хоста: клиенты ставят дома по ней, а не своей
+/// отбраковкой (`net-coop` 6.1) — пороги уклона на `f32` могли бы разойтись между платформами, и
+/// ключи `HouseId` тогда указывали бы на разные дома.
+#[derive(Message, Debug, Clone)]
+pub struct RegionHouses {
+    pub region: IVec2,
+    pub houses: Vec<crate::settlements::HouseLayout>,
 }
 
 /// Центр последнего взрыва, задевшего дом: стены падают от него.
@@ -684,6 +705,7 @@ fn destroy_houses(
         Has<Collapsing>,
     )>,
     mut collapse: MessageWriter<CollapseHouse>,
+    mut ruined: MessageWriter<HouseRuined>,
 ) {
     for death in died.read() {
         let Ok((house, transform, wobble, blast, collapsing)) = houses.get(death.entity) else {
@@ -708,6 +730,7 @@ fn destroy_houses(
         let position = wobble.map_or(transform.translation, |w| w.rest.translation);
         let tones = assets.tones(&state);
         destroyed.write(BuildingDestroyed { position, cause });
+        ruined.write(HouseRuined { id: house.0, blast: blast.map(|b| b.0) });
         collapse.write(CollapseHouse {
             house: state.clone(),
             base: position,
@@ -715,6 +738,89 @@ fn destroy_houses(
             roofs: tones.roofs,
             blast: blast.map(|b| b.0),
         });
+    }
+}
+
+/// Регионы, построенные за кадр, — сообщением: хост сетевой игры перешлёт их расстановку.
+fn report_regions(
+    mut settlements: ResMut<Settlements>,
+    role: Option<Res<crate::netplay::NetRole>>,
+    state: Res<State<crate::run::GameState>>,
+    mut out: MessageWriter<RegionHouses>,
+) {
+    let fresh = settlements.take_fresh();
+    let host = role.is_some_and(|role| *role == crate::netplay::NetRole::Host);
+    if !host || !matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver) {
+        return;
+    }
+    for region in fresh {
+        if let Some(houses) = settlements.layout(region) {
+            out.write(RegionHouses { region, houses });
+        }
+    }
+}
+
+/// Клиент: расстановка хоста. Регион, построенный своей отбраковкой иначе, ставится заново.
+fn houses_from_host(
+    mut commands: Commands,
+    mut regions: MessageReader<RegionHouses>,
+    mut settlements: ResMut<Settlements>,
+    mut spawned: ResMut<SpawnedHouses>,
+    mut visible: ResMut<VisibleChunks>,
+) {
+    for event in regions.read() {
+        if settlements.preset(event.region, event.houses.clone()) {
+            warn!("Сеть: дома региона {} у клиента разошлись с хостом — ставятся по хосту", event.region);
+            spawned.0.retain(|id, entity| {
+                let keep = id.region != event.region;
+                if !keep {
+                    commands.entity(*entity).try_despawn();
+                }
+                keep
+            });
+            visible.set_changed();
+        }
+    }
+}
+
+/// Клиент сетевой игры: дом, разрушенный у хоста, — руины по ключу. Стоит ли дом в сцене — он
+/// рушится, как у хоста; если участок не загружен — руины встанут при подгрузке.
+#[allow(clippy::too_many_arguments)]
+fn ruin_from_host(
+    mut commands: Commands,
+    mut ruined: MessageReader<HouseRuined>,
+    mut settlements: ResMut<Settlements>,
+    mut spawned: ResMut<SpawnedHouses>,
+    assets: Res<HouseAssets>,
+    pieces: Res<ModelPieces>,
+    terrain: Res<Terrain>,
+    houses: Query<(&Transform, Option<&Wobble>), With<House>>,
+    mut collapse: MessageWriter<CollapseHouse>,
+) {
+    for event in ruined.read() {
+        // Регион хоста уже построен; у клиента — строится сейчас из того же сида.
+        let _ = settlements.region(event.id.region, &terrain);
+        let Some(state) = settlements.house_mut(event.id) else {
+            warn!("Сеть: разрушенного дома {:?} у клиента нет", event.id);
+            continue;
+        };
+        if state.status == HouseStatus::Destroyed {
+            continue;
+        }
+        state.status = HouseStatus::Destroyed;
+        state.health = 0.0;
+        let state = state.clone();
+        let shown = spawned.0.get(&event.id).copied();
+        info!("Сеть: дом {:?} разрушен у хоста — руины ({})", event.id, if shown.is_some() { "в сцене" } else { "при подгрузке" });
+        let Some(entity) = shown else { continue };
+        let base = houses.get(entity).ok().map(|(t, wobble)| wobble.map_or(t.translation, |w| w.rest.translation));
+        commands.entity(entity).try_despawn();
+        let ruin = spawn_ruin(&mut commands, &assets, &pieces, &terrain, event.id, &state);
+        spawned.0.insert(event.id, ruin);
+        if let Some(base) = base {
+            let tones = assets.tones(&state);
+            collapse.write(CollapseHouse { house: state, base, walls: tones.walls, roofs: tones.roofs, blast: event.blast });
+        }
     }
 }
 

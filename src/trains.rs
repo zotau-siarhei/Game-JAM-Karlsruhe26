@@ -368,6 +368,22 @@ struct Schedule {
     pending: Option<(LineId, f32, f32, f32)>,
 }
 
+/// Через сколько секунд следующий поезд: для контрольной точки сетевой игры.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn save_net(world: &World) -> Option<f32> {
+    world.get_resource::<Schedule>().and_then(|schedule| schedule.timer)
+}
+
+/// Таймер поезда из контрольной точки хоста; объявленный поезд не переносится.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn load_net(world: &mut World, timer: Option<f32>) {
+    if let Some(mut schedule) = world.get_resource_mut::<Schedule>()
+        && schedule.pending.is_none()
+    {
+        schedule.timer = timer;
+    }
+}
+
 /// Метка у края экрана перед поездом.
 #[derive(Component)]
 struct TrainWarning;

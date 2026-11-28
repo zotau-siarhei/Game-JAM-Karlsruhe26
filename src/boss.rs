@@ -129,7 +129,8 @@ impl Plugin for BossPlugin {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use crate::netplay::ReplicateMessage;
-            app.replica_spawner(&[crate::netplay::ReplicaKind::Boss], spawn_replica);
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Boss], spawn_replica)
+                .add_systems(Update, land_on_client.run_if(crate::netplay::client).in_set(GameSet::SimulationShared));
         }
         app.add_run_message::<SpawnBoss>()
             .add_systems(Startup, create_assets)
@@ -488,12 +489,29 @@ fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Opt
     let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players);
     let threat = world.resource::<Threat>().value();
     let at = spawn.position();
+    let ground = world.resource::<crate::terrain::Terrain>().height_at(at.x, at.z) + RIDE_HEIGHT;
+    let falling = at.y > ground + 1.0;
     Some(crate::net::snapshot::with_params::<(Commands, Res<BossAssets>, Models), _>(world, |(mut commands, assets, mut models)| {
         let entity = spawn_boss(&mut commands, &assets, &mut models, at, boss_health(threat) * scale);
-        commands.entity(entity).entry::<Boss>().and_modify(|mut boss| boss.phase = BossPhase::Walking(f32::MAX));
+        // Босс, появившийся у хоста в небе, падает и у клиента: высоту ведут снимки, приземление —
+        // `land_on_client`. Уже стоящий — сразу идёт.
+        if !falling {
+            commands.entity(entity).entry::<Boss>().and_modify(|mut boss| boss.phase = BossPhase::Walking(f32::MAX));
+        }
         spawn_health_bar(&mut commands);
         entity
     }))
+}
+
+/// Клиент сетевой игры: падающий босс встал на землю (по снимкам) — ноги разгибаются, он идёт.
+#[cfg(not(target_arch = "wasm32"))]
+fn land_on_client(terrain: Res<Terrain>, mut bosses: Query<(&Transform, &mut Boss), With<crate::netplay::NetDriven>>) {
+    for (transform, mut boss) in &mut bosses {
+        let ground = terrain.height_at(transform.translation.x, transform.translation.z) + RIDE_HEIGHT;
+        if matches!(boss.phase, BossPhase::Falling(_)) && transform.translation.y <= ground + 0.3 {
+            boss.phase = BossPhase::Walking(f32::MAX);
+        }
+    }
 }
 
 fn spawn_health_bar(commands: &mut Commands) {

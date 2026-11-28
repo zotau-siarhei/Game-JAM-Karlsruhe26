@@ -253,21 +253,59 @@ pub struct HouseId {
     pub index: usize,
 }
 
+/// Расстановка дома без состояния: что хост шлёт клиентам (`RegionHouses`, `net-coop` 6.1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HouseLayout {
+    pub kind: HouseKind,
+    pub position: Vec2,
+    pub yaw: f32,
+    pub wall_color: usize,
+    pub roof_color: usize,
+}
+
+impl HouseLayout {
+    pub fn of(house: &HouseState) -> Self {
+        Self { kind: house.kind, position: house.position, yaw: house.yaw, wall_color: house.wall_color, roof_color: house.roof_color }
+    }
+}
+
+/// Регион из расстановки хоста: дома целые, жители — тем же правилом, что при генерации.
+pub fn region_from_layout(layout: &[HouseLayout]) -> RegionState {
+    let mut houses: Vec<HouseState> = layout
+        .iter()
+        .map(|l| HouseState {
+            position: l.position,
+            yaw: l.yaw,
+            kind: l.kind,
+            wall_color: l.wall_color,
+            roof_color: l.roof_color,
+            health: l.kind.max_health(),
+            status: HouseStatus::Intact,
+            broken_door: None,
+            residents: 0,
+            hiding: 0,
+        })
+        .collect();
+    assign_residents(&mut houses);
+    RegionState { houses }
+}
+
 /// Посёлки забега: все регионы, к которым обращались.
 #[derive(Resource, Default)]
 pub struct Settlements {
     /// Сид текущего забега. `None` — забег ещё не объявлен.
     seed: Option<u32>,
     regions: HashMap<IVec2, RegionState>,
+    /// Клиент сетевой игры: расстановка регионов от хоста — по ней, а не своей отбраковкой.
+    presets: HashMap<IVec2, Vec<HouseLayout>>,
+    /// Регионы, построенные здесь с прошлого опроса ([`Settlements::take_fresh`]).
+    fresh: Vec<IVec2>,
 }
 
 impl Settlements {
     /// Пустое хранилище для сида.
     pub fn new(seed: u32) -> Self {
-        Self {
-            seed: Some(seed),
-            regions: HashMap::new(),
-        }
+        Self { seed: Some(seed), ..default() }
     }
 
     /// Сид забега, если он уже объявлен.
@@ -278,10 +316,40 @@ impl Settlements {
     /// Регион, генерирует его при первом обращении. Без сида регион пустой.
     pub fn region(&mut self, coord: IVec2, terrain: &Terrain) -> &mut RegionState {
         let seed = self.seed;
-        self.regions.entry(coord).or_insert_with(|| match seed {
-            Some(seed) => generate_region(seed, coord, terrain),
-            None => RegionState::default(),
+        let presets = &self.presets;
+        let fresh = &mut self.fresh;
+        self.regions.entry(coord).or_insert_with(|| {
+            fresh.push(coord);
+            match (presets.get(&coord), seed) {
+                (Some(layout), _) => region_from_layout(layout),
+                (None, Some(seed)) => generate_region(seed, coord, terrain),
+                (None, None) => RegionState::default(),
+            }
         })
+    }
+
+    /// Регионы, построенные с прошлого вызова: хост шлёт их расстановку клиентам.
+    pub fn take_fresh(&mut self) -> Vec<IVec2> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// Расстановка домов региона, если он построен.
+    pub fn layout(&self, coord: IVec2) -> Option<Vec<HouseLayout>> {
+        self.regions.get(&coord).map(|region| region.houses.iter().map(HouseLayout::of).collect())
+    }
+
+    /// Клиент: расстановка региона от хоста. Регион ещё не построен — построится по ней; построен
+    /// своей отбраковкой иначе — заменяется (`true`: дома региона надо поставить заново).
+    pub fn preset(&mut self, coord: IVec2, layout: Vec<HouseLayout>) -> bool {
+        let replaced = match self.regions.get_mut(&coord) {
+            Some(region) if region.houses.iter().map(HouseLayout::of).ne(layout.iter().copied()) => {
+                *region = region_from_layout(&layout);
+                true
+            }
+            _ => false,
+        };
+        self.presets.insert(coord, layout);
+        replaced
     }
 
     /// Дом по адресу, если его регион уже сгенерирован.
@@ -486,6 +554,42 @@ mod tests {
     /// Регионы вокруг старта, которые проверяют тесты.
     fn sample_regions() -> impl Iterator<Item = IVec2> {
         (-2..=2).flat_map(|z| (-2..=2).map(move |x| IVec2::new(x, z)))
+    }
+
+    #[test]
+    fn дома_клиента_по_расстановке_хоста_при_любом_порядке_подгрузки() {
+        let seed = 42;
+        let coords: Vec<IVec2> = sample_regions().collect();
+        let terrain = Terrain::new(seed);
+        let mut host = Settlements::new(seed);
+        for coord in &coords {
+            let _ = host.region(*coord, &terrain);
+        }
+        assert_eq!(host.take_fresh().len(), coords.len());
+        // У клиента рельеф другой (кратеры появились раньше подгрузки): своя отбраковка разошлась бы.
+        let mut other = Terrain::new(seed);
+        for coord in &coords {
+            let center = coord.as_vec2() * REGION_SIZE;
+            for k in 0..20 {
+                let p = center + Vec2::from_angle(k as f32) * (k as f32 * 4.0);
+                let ground = other.height_at(p.x, p.y);
+                other.apply_crater(Vec3::new(p.x, ground, p.y), 6.0, 2.0, 0.3);
+            }
+        }
+        for order in [coords.clone(), coords.iter().rev().copied().collect()] {
+            let mut client = Settlements::new(seed);
+            for (i, coord) in order.iter().enumerate() {
+                // Половина регионов построена клиентом до расстановки хоста, половина — после.
+                if i % 2 == 0 {
+                    let _ = client.region(*coord, &other);
+                }
+                client.preset(*coord, host.layout(*coord).unwrap());
+                let _ = client.region(*coord, &other);
+            }
+            for coord in &coords {
+                assert_eq!(client.layout(*coord), host.layout(*coord), "регион {coord}");
+            }
+        }
     }
 
     #[test]

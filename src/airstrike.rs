@@ -16,7 +16,7 @@ use bevy::prelude::*;
 use crate::arsenal::Inventory;
 use crate::combat::{Health, Team};
 use crate::explosion::Explosion;
-use crate::frame::GameSet;
+use crate::frame::{GameSet, RunMessages};
 use crate::gamepad::DeviceHint;
 use crate::player::{InputWrite, LocalPlayer, PlayerCount, PlayerInput};
 use crate::rover::{self, Rover};
@@ -99,13 +99,16 @@ pub struct AirstrikePlugin;
 
 impl Plugin for AirstrikePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, create_airstrike_assets)
+        app.add_run_message::<AirstrikeCalled>()
+            .add_systems(Startup, create_airstrike_assets)
             .add_systems(
                 Update,
                 (
                     reset_targeting.in_set(GameSet::Reset),
                     (call_airstrike, aim_strike).chain().after(InputWrite).after(rover::drive_rover).in_set(GameSet::Input),
-                    (run_strikes, pulse_marks, drop_bombs).chain().in_set(GameSet::Simulation),
+                    // У клиента сетевой игры удар приходит от хоста (`AirstrikeCalled`), самолёт и бомбы —
+                    // облик, взрывы — от хоста.
+                    (spawn_strikes, run_strikes, pulse_marks, drop_bombs).chain().in_set(GameSet::SimulationShared),
                     (blend_targeting, preview_strike, show_targeting_ui).chain().in_set(GameSet::Presentation),
                 ),
             );
@@ -169,6 +172,15 @@ pub struct Strike {
     /// Сколько бомб уже взорвалось: отметка держится до последней.
     landed: usize,
     marks: Vec<Entity>,
+}
+
+/// Удар вызван: отметка, самолёт и бомбы. Хост сетевой игры пересылает его клиентам.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct AirstrikeCalled {
+    pub center: Vec3,
+    pub dir: Vec3,
+    pub bombs: u32,
+    pub delay: f32,
 }
 
 /// Сегмент отметки на земле.
@@ -273,10 +285,9 @@ fn strike_dir(rover: Vec3, point: Vec3, turns: i32) -> Vec3 {
 
 /// Наведение: поворот серии, подтверждение, отмена и удар по истечении времени.
 fn aim_strike(
-    mut commands: Commands,
     real: Res<Time<Real>>,
-    assets: Res<AirstrikeAssets>,
-    terrain: Res<Terrain>,
+    role: Option<Res<crate::netplay::NetRole>>,
+    mut called: MessageWriter<AirstrikeCalled>,
     mut rovers: Query<
         (
             &Transform,
@@ -332,7 +343,10 @@ fn aim_strike(
             // Второй самолёт — поперёк первого и чуть позже.
             let dir = Quat::from_rotation_y(plane as f32 * std::f32::consts::FRAC_PI_2) * dir;
             let delay = plane as f32 * SECOND_PLANE_DELAY;
-            spawn_strike(&mut commands, &assets, &terrain, input.aim, dir, level.bombs, delay);
+            // Удар решает хост: у клиента он придёт событием.
+            if role.as_ref().is_none_or(|role| role.authority()) {
+                called.write(AirstrikeCalled { center: input.aim, dir, bombs: level.bombs as u32, delay });
+            }
         }
         targeting.close();
     }
@@ -532,6 +546,13 @@ fn outline(terrain: &Terrain, center: Vec3, dir: Vec3, bombs: usize) -> Vec<Tran
 }
 
 /// Удар: отметка на земле по контуру, сигнальный дым и сам [`Strike`].
+/// Вызванные удары — в мир: отметка и самолёт.
+fn spawn_strikes(mut commands: Commands, mut called: MessageReader<AirstrikeCalled>, assets: Res<AirstrikeAssets>, terrain: Res<Terrain>) {
+    for strike in called.read() {
+        spawn_strike(&mut commands, &assets, &terrain, strike.center, strike.dir, strike.bombs as usize, strike.delay);
+    }
+}
+
 fn spawn_strike(
     commands: &mut Commands,
     assets: &AirstrikeAssets,
@@ -724,8 +745,10 @@ fn drop_bombs(
     mut bombs: Query<(Entity, &mut Transform, &mut Bomb)>,
     mut strikes: Query<&mut Strike>,
     mut explosions: MessageWriter<Explosion>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
     let dt = time.delta_secs();
+    let authority = role.is_none_or(|role| role.authority());
     for (entity, mut transform, mut bomb) in &mut bombs {
         bomb.velocity.y -= GRAVITY * dt;
         transform.translation += bomb.velocity * dt;
@@ -736,6 +759,9 @@ fn drop_bombs(
             commands.entity(entity).despawn();
             if let Ok(mut strike) = strikes.get_mut(bomb.strike) {
                 strike.landed += 1;
+            }
+            if !authority {
+                continue;
             }
             explosions.write(Explosion {
                 position: Vec3::new(p.x, ground, p.z),

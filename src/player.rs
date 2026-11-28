@@ -173,12 +173,14 @@ pub fn write_local_input(
     scroll: Res<AccumulatedMouseScroll>,
     mut rover: Query<(&mut PlayerInput, &crate::aim::AimPoint), With<LocalPlayer>>,
     state: Option<Res<State<crate::run::GameState>>>,
+    hold: Option<Res<crate::netplay::NetHold>>,
 ) {
     let Ok((mut input, aim)) = rover.single_mut() else {
         return;
     };
-    // Пауза в сетевой игре мир не останавливает: свой луноход стоит, пока открыто меню.
-    if state.is_some_and(|state| *state.get() != crate::run::GameState::Playing) {
+    // Пауза в сетевой игре мир не останавливает: свой луноход стоит, пока открыто меню, и пока нет
+    // связи с хостом (`netplay::NetHold`).
+    if state.is_some_and(|state| *state.get() != crate::run::GameState::Playing) || hold.is_some_and(|hold| hold.0) {
         input.release();
         return;
     }

@@ -54,7 +54,7 @@ pub type TargetRovers<'w, 's> = Query<
     'w,
     's,
     (Entity, &'static Transform, &'static Health, &'static Collider),
-    (With<Rover>, Without<Downed>),
+    (With<Rover>, Without<Downed>, Without<crate::netplay::Absent>),
 >;
 
 /// Луноход-цель: сущность, положение, здоровье и коллайдер.

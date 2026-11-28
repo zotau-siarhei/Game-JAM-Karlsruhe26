@@ -1084,7 +1084,7 @@ mod tests {
         assert!(!online_items(view(&SignIn::Requesting)).contains(&Item::Back));
         // С сервером первая строка — «Создать игру», в комнате выделено «Назад», а не «Покинуть».
         assert_eq!(online_items(view(&account))[online_default(view(&account))], Item::Room(RoomAction::Create));
-        let room = Room::InRoom { code: "KX7Q".into(), player: 0, host: 0, epoch: 1, quick: false, difficulty: 1 };
+        let room = Room::InRoom { code: "KX7Q".into(), player: 0, host: 0, epoch: 1, quick: false, difficulty: 1, token: 0 };
         let inside = Online { sign_in: &account, room: &room, code: "" };
         assert_eq!(online_items(inside)[online_default(inside)], Item::Back);
     }

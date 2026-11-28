@@ -97,6 +97,17 @@ impl Alarm {
         self.decay_timer = 0.0;
     }
 
+    /// Состояние для контрольной точки сетевой игры: очки, затишье, накопленное к спаду.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn net_state(&self) -> [f32; 3] {
+        [self.points, self.quiet, self.decay_timer]
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn set_net_state(&mut self, state: [f32; 3]) {
+        [self.points, self.quiet, self.decay_timer] = state;
+    }
+
     /// Ступень тревоги, от 0 до [`balance::LEVELS`].
     pub fn level(&self) -> u8 {
         level_of(self.points)

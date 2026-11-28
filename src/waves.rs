@@ -307,6 +307,38 @@ impl Threat {
     }
 }
 
+/// Угроза и директор волн для контрольной точки сетевой игры: секунды и разрушения угрозы, номер
+/// волны и передышка до следующей (`None` — враги волны ещё выходят).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn save_net(world: &World) -> ([f32; 2], u32, Option<f32>) {
+    let threat = world.get_resource::<Threat>().map_or([0.0; 2], |t| [t.seconds, t.destruction]);
+    let (wave, lull) = world.get_resource::<Director>().map_or((0, None), |d| {
+        (d.wave, match d.phase {
+            Phase::Lull(left) => Some(left),
+            Phase::Spawning { .. } => None,
+        })
+    });
+    (threat, wave, lull)
+}
+
+/// Контрольная точка хоста — в угрозу и директор этого устройства. Волна, которая ещё выходила,
+/// здесь не продолжается: её оставшиеся враги не появятся, следующая придёт после передышки.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn load_net(world: &mut World, threat: [f32; 2], wave: u32, lull: Option<f32>) {
+    if let Some(mut current) = world.get_resource_mut::<Threat>() {
+        current.seconds = threat[0];
+        current.destruction = threat[1];
+    }
+    if let Some(mut director) = world.get_resource_mut::<Director>() {
+        director.wave = wave;
+        director.phase = match (lull, &director.phase) {
+            (Some(left), _) => Phase::Lull(left),
+            (None, Phase::Spawning { .. }) => return,
+            (None, Phase::Lull(_)) => Phase::Spawning { queue: Vec::new(), timer: 0.0 },
+        };
+    }
+}
+
 /// Типы, доступные при угрозе `threat`, и их стоимость в очках бюджета.
 fn available_kinds(threat: f32) -> Vec<(EnemyKind, u32)> {
     let mut kinds = vec![(EnemyKind::RamShooter, 1)];

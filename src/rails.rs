@@ -91,13 +91,18 @@ impl Plugin for RailsPlugin {
         app.init_resource::<SpawnedLinks>()
             .init_resource::<TrackDamage>()
             .add_run_message::<TunnelOpened>()
+            .add_run_message::<LinkBroken>()
             .add_systems(Startup, create_rail_assets)
             .add_systems(
                 Update,
                 (
                     forget_links.in_set(GameSet::Reset),
                     // После кратеров этого кадра: пути рвутся и туннели вскрываются по новому рельефу.
-                    (open_tunnels, break_links).chain().after(craters::dig_craters).run_if(crate::netplay::authority).in_set(GameSet::Damage),
+                    // У клиента звенья только перекладываются: рвёт их хост (`LinkBroken`).
+                    (open_tunnels.run_if(crate::netplay::authority), break_links, links_from_host.run_if(crate::netplay::client), report_links)
+                        .chain()
+                        .after(craters::dig_craters)
+                        .in_set(GameSet::Damage),
                     open_from_host.after(craters::dig_craters).run_if(crate::netplay::client).in_set(GameSet::Damage),
                     stream_links.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     settle_dust.in_set(GameSet::Presentation),
@@ -113,6 +118,14 @@ pub struct TunnelOpened {
     pub segment: i32,
 }
 
+/// Звено порвано (у хоста): клиенты сетевой игры рвут его у себя по ключу (`net-coop` 6.2).
+#[derive(Message, Debug, Clone, Copy)]
+pub struct LinkBroken {
+    pub line: crate::railway::LineId,
+    pub index: i32,
+    pub team: Team,
+}
+
 /// Адрес звена: линия и номер звена вдоль неё.
 pub type LinkKey = (LineId, i32);
 
@@ -123,6 +136,8 @@ pub struct TrackDamage {
     broken: HashMap<LinkKey, Team>,
     /// Вскрытые участки туннелей: линия и номер участка длиной [`TUNNEL_SEGMENT`].
     opened: HashSet<LinkKey>,
+    /// Порванные в этом кадре: уходят сообщением [`LinkBroken`].
+    fresh: Vec<(LinkKey, Team)>,
 }
 
 impl TrackDamage {
@@ -157,6 +172,7 @@ impl TrackDamage {
             return false;
         }
         self.broken.insert(key, team);
+        self.fresh.push((key, team));
         true
     }
 
@@ -764,8 +780,39 @@ fn spawn_link(
         .id()
 }
 
-/// Рвёт звенья взрывами и просадкой рельефа и перекладывает звенья в изменённом месте.
+/// Порванные за кадр звенья — сообщением: хост перешлёт их клиентам.
+fn report_links(mut damage: ResMut<TrackDamage>, mut broken: MessageWriter<LinkBroken>) {
+    for ((line, index), team) in damage.fresh.drain(..) {
+        broken.write(LinkBroken { line, index, team });
+    }
+}
+
+/// Клиент: звено, порванное у хоста, рвётся и здесь; лежащее в сцене перекладывается свисающим.
+fn links_from_host(
+    mut commands: Commands,
+    mut broken: MessageReader<LinkBroken>,
+    mut spawned: ResMut<SpawnedLinks>,
+    mut damage: ResMut<TrackDamage>,
+    terrain: Res<Terrain>,
+    assets: Res<RailAssets>,
+) {
+    for event in broken.read() {
+        let key = (event.line, event.index);
+        if !damage.break_link_by(key, event.team) {
+            continue;
+        }
+        for link in spawned.links.values_mut().flatten().filter(|link| link.key == key) {
+            commands.entity(link.entity).try_despawn();
+            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, true);
+        }
+    }
+}
+
+/// Рвёт звенья взрывами и просадкой рельефа и перекладывает звенья в изменённом месте. У клиента
+/// сетевой игры только перекладывает: рвёт хост.
+#[allow(clippy::too_many_arguments)]
 fn break_links(
+    role: Option<Res<crate::netplay::NetRole>>,
     mut commands: Commands,
     mut explosions: MessageReader<Explosion>,
     mut changes: MessageReader<TerrainChanged>,
@@ -818,7 +865,7 @@ fn break_links(
                 let s = Lines::param(line, p);
                 terrain.height_at(p.x, p.y) < terrain.track_level(line, s) - BREAK_SAG
             });
-            if blasted || sagged {
+            if (blasted || sagged) && role.as_ref().is_none_or(|role| role.authority()) {
                 damage.break_link_by(link.key, culprit(link.a, link.b));
             }
             // Звено перекладывается на новый рельеф: целое — ровно, разрушенное — свисает в кратер.

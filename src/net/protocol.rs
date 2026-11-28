@@ -326,6 +326,12 @@ pub mod play {
         Ready,
         /// Забег кончился у хоста (погиб последний луноход): у всех экран конца забега с этим временем.
         RunOver { survival_time: f32 },
+        /// Новый хост после смены: у вернувшегося событий больше — пусть пришлёт те, что новее `after`.
+        NeedTail { after: u32 },
+        /// Ответ на `NeedTail`: события своего журнала новее запрошенного, с прежними номерами.
+        Tail(Vec<Event>),
+        /// Игрок не вернулся за 30 с: его луноход убран.
+        PlayerLeft { player: u8 },
     }
 
     impl Packet for Control {
@@ -362,12 +368,48 @@ pub mod play {
         pub ready: bool,
     }
 
-    /// Контрольная точка мира. Сейчас — только тик и время забега; угрозу, таймеры волн, тревогу,
-    /// поезда и здоровье каждого `NetId` добавит задача 7.1.
+    /// Контрольная точка мира раз в 2 с (задача 7.1): то, что считает только хост и что нужно
+    /// новому хосту после смены и вернувшемуся игроку. Положения — в снимках, постоянные изменения —
+    /// в журнале событий.
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
     pub struct Checkpoint {
+        /// Время хоста, мс (`Time<Real>`).
         pub tick: u32,
         pub survival_time: f32,
+        /// Угроза: секунды забега и разрушения (`waves::Threat`).
+        pub threat: [f32; 2],
+        /// Номер последней волны и передышка до следующей, с; `None` — враги волны ещё выходят.
+        pub wave: u32,
+        pub lull: Option<f32>,
+        /// Тревога: очки, затишье и накопленное к спаду, с (`alarm::Alarm`).
+        pub alarm: [f32; 3],
+        /// Через сколько секунд следующий поезд (`trains`).
+        pub train: Option<f32>,
+        /// Последнее событие, выданное хостом.
+        pub last_event_id: u32,
+        /// Игроки забега: новый хост узнаёт по ним вернувшихся.
+        pub players: Vec<RosterEntry>,
+        /// Живые реплицируемые: номер, вид, здоровье, флаги.
+        pub entities: Vec<CheckpointEntity>,
+    }
+
+    /// Игрок в контрольной точке. `endpoint` — открытый ключ его узла: новый хост пускает `Rejoin`
+    /// только с него (ключ подтверждает TLS соединения).
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+    pub struct RosterEntry {
+        pub player: u8,
+        pub name: String,
+        pub device_class: DeviceClass,
+        pub endpoint: [u8; 32],
+    }
+
+    /// Реплицируемая сущность в контрольной точке.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct CheckpointEntity {
+        pub id: u32,
+        pub kind: u8,
+        pub health: u8,
+        pub flags: u8,
     }
 
     /// Событие-причина на потоке «События». `message` — номер типа сообщения из
@@ -593,8 +635,11 @@ mod tests {
             Control::Lobby(Lobby { difficulty: 1, players: vec![player.clone()] }),
             Control::StartRun { seed: 42, difficulty: 2, players: vec![player] },
             Control::ForceCorrection { pos: [1.0, -2.5, 3.0], vel: [0.0, 9.5, -1.0] },
-            Control::Checkpoint(Checkpoint { tick: 9, survival_time: 61.5 }),
+            Control::Checkpoint(Checkpoint { tick: 9, survival_time: 61.5, lull: Some(3.0), ..Default::default() }),
             Control::Rejoin { player: 3, session_token: 5, last_event_id: 1000 },
+            Control::NeedTail { after: 70 },
+            Control::Tail(vec![Event { event_id: 71, message: 0, body: vec![9] }]),
+            Control::PlayerLeft { player: 2 },
         ] {
             roundtrip(control);
         }
@@ -609,6 +654,30 @@ mod tests {
             ..Default::default()
         });
         roundtrip(Snapshot { tick: 100, center: [10.0, 0.0, -5.0], entities: vec![EntityState { id: 9, ..Default::default() }; 50] });
+    }
+
+    #[test]
+    fn контрольная_точка_90_сущностей_меньше_килобайта() {
+        use play::*;
+        let players = (0..4)
+            .map(|player| RosterEntry { player, name: "ANNA".into(), device_class: DeviceClass::Phone, endpoint: [200; 32] })
+            .collect();
+        // Номера новой эпохи (старшие биты) — самые длинные в `postcard`.
+        let entities = (0..90).map(|i| CheckpointEntity { id: (3 << 24) | (16 + i), kind: 12, health: 200, flags: 9 }).collect();
+        let point = Checkpoint {
+            tick: u32::MAX,
+            survival_time: 1234.5,
+            threat: [1200.0, 340.0],
+            wave: 31,
+            lull: Some(12.0),
+            alarm: [33.0, 4.0, 1.0],
+            train: Some(40.0),
+            last_event_id: 3 << 24 | 4000,
+            players,
+            entities,
+        };
+        let bytes = encode_packet(1, 1, &Control::Checkpoint(point)).unwrap();
+        assert!(bytes.len() < 1024, "контрольная точка {} байт", bytes.len());
     }
 
     #[test]

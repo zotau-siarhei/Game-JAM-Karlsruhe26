@@ -1,7 +1,7 @@
 //! Отладочные снимки: игра сама начинает забег, ставит сцену и сохраняет кадр.
 //!
 //! Включается переменными окружения, без них плагин ничего не добавляет:
-//! - `SPACE_GUARD_SHOT=путь.png` — снимок окна через `SPACE_GUARD_SHOT_AT` секунд (по умолчанию 8)
+//! - `SPACE_GUARD_SHOT=путь.png` — снимок окна через `SPACE_GUARD_SHOT_AT` секунд (по умолчанию 8; с `SPACE_GUARD_SHOT_RUN=1` — от начала забега)
 //!   реального времени, затем выход;
 //! - `SPACE_GUARD_AUTOSTART=1` — забег начинается сам, как по Enter;
 //! - `SPACE_GUARD_SCENE=fire` — через 2 с забега перед луноходом встают огни трёх размеров,
@@ -469,13 +469,20 @@ fn stage_collapse(
     state: Res<State<GameState>>,
     mut step: Local<u8>,
     mut clock: Local<f32>,
+    local: Query<Entity, With<crate::player::LocalPlayer>>,
 ) {
     if debug.scene.as_deref() != Some("collapse") || *state.get() != GameState::Playing {
         return;
     }
     // Время с начала забега: загрузка и меню идут дольше, чем ждёт сцена.
     *clock += time.delta_secs();
-    let Some(mut rover) = rover.iter_mut().next() else {
+    // В сетевой игре — свой луноход.
+    let own = local.single().ok().filter(|own| rover.contains(*own));
+    let picked = match own {
+        Some(own) => rover.get_mut(own).ok(),
+        None => rover.iter_mut().next(),
+    };
+    let Some(mut rover) = picked else {
         return;
     };
     let t = *clock;
@@ -899,13 +906,21 @@ fn take_shot(
     time: Res<Time<Real>>,
     mut debug: ResMut<DebugShot>,
     mut exit: MessageWriter<AppExit>,
+    state: Res<State<GameState>>,
+    mut run_start: Local<Option<f32>>,
 ) {
     let Some(path) = debug.path.clone() else {
         return;
     };
     let now = time.elapsed_secs();
+    // `SPACE_GUARD_SHOT_RUN=1`: `SPACE_GUARD_SHOT_AT` считается от начала забега, а не от запуска.
+    let from_run = std::env::var_os("SPACE_GUARD_SHOT_RUN").is_some();
+    if run_start.is_none() && *state.get() == GameState::Playing {
+        *run_start = Some(now);
+    }
+    let due = if from_run { run_start.is_some_and(|start| now - start >= debug.at) } else { now >= debug.at };
     match debug.taken {
-        None if now >= debug.at => {
+        None if due => {
             commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
             debug.taken = Some(now);
         }

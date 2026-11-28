@@ -14,7 +14,10 @@
 //! | `CrustBreached` | да | источник лавы (задача 5.6) |
 //! | `WaveStarted`, `TrainIncoming`, `TrainDerailed`, `ServiceArrived`, `InterceptStarted` | да | реплики, звук, интерфейс |
 //! | `ResidentDied`, `ResidentScared` | да | звук и тревога |
-//! | `BuildingDestroyed` | да | звук, реплика, тревога; руины — задача 6.2 |
+//! | `BuildingDestroyed` | да | звук, реплика, тревога |
+//! | `HouseRuined` | да, в журнал | руины по ключу дома `HouseId` сразу и при поздней подгрузке (задача 6.2) |
+//! | `RegionHouses` | да, в журнал | расстановка домов региона от хоста (задача 6.1) |
+//! | `LinkBroken` | да, в журнал | порванное звено пути по ключу `LinkKey` (задача 6.2) |
 //! | `InterceptorHit` | да | разряд перехватчика по луноходу |
 //! | `MedkitPicked` | да | звук; здоровье приходит снимком |
 //! | `WeaponPicked` | да, с числом зарядов | звук, надпись и боезапас своего лунохода у клиента |
@@ -25,8 +28,10 @@
 //! | `GroundPressed` | нет | колеи и трава — у каждого свои |
 //! | `SpawnDebris` | нет | обломки — косметика устройства |
 //! | `SpawnEnemy`, `SpawnBoss`, `SpawnService`, `SpawnCrate`, `SpawnLoot`, `SpawnUpgrade` | нет | просьбы; появление приходит событием `Appear` (`net::snapshot`) |
-//! | `DropCapsule` | нет | капсула — облик ИИ хоста; враги из неё приходят `Appear` |
-//! | `BreakDoor`, `CollapseHouse` | нет | дома — задача 6.2 (`CollapseHouse` несёт ручки материалов) |
+//! | `DropCapsule` | нет | просьба директора волн; место выбирает хост |
+//! | `CapsuleMarked` | да | отметка и падение капсулы у клиента; взрыв — `Explosion`, враг — `Appear` |
+//! | `AirstrikeCalled` | да | отметка, самолёт и бомбы у клиента; взрывы бомб — `Explosion` |
+//! | `BreakDoor`, `CollapseHouse` | нет | выбитая дверь — облик; обрушение клиент строит сам по `HouseRuined` (`CollapseHouse` несёт ручки материалов) |
 //! | `RepairChanged`, `AmmoRanOut`, `WeaponDenied`, `Shot` | нет | свои у каждого устройства |
 //!
 //! `VoiceCue` — тоже следствие: реплики штаба у клиента выводит `audio_events` из пересланных причин.
@@ -36,8 +41,11 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::airstrike::AirstrikeCalled;
 use crate::bullet::FireBullet;
-use crate::buildings::{BuildingDestroyed, DestroyCause};
+use crate::capsule::CapsuleMarked;
+use crate::enemy::EnemyKind;
+use crate::buildings::{BuildingDestroyed, DestroyCause, HouseRuined, RegionHouses};
 use crate::combat::{Died, Team};
 use crate::explosion::Explosion;
 use crate::interceptor::{InterceptStarted, InterceptorHit};
@@ -46,7 +54,7 @@ use crate::lava::CrustBreached;
 use crate::mortar::FireShell;
 use crate::netplay::{EntityIds, NetId, ReplicateMessage, Wire, team_from, team_u8};
 use crate::pickups::WeaponPicked;
-use crate::rails::TunnelOpened;
+use crate::rails::{LinkBroken, TunnelOpened};
 use crate::railway::{Family, LineId};
 use crate::repair::MedkitPicked;
 use crate::residents::{ResidentDied, ResidentScared};
@@ -93,7 +101,20 @@ pub fn register(app: &mut App) {
         .replicate_message::<InterceptorHit>()
         .replicate_message::<MedkitPicked>()
         .replicate_message::<WeaponPicked>()
-        .replicate_message::<UpgradePicked>();
+        .replicate_message::<UpgradePicked>()
+        .replicate_message::<HouseRuined>()
+        .replicate_message::<LinkBroken>()
+        .replicate_message::<RegionHouses>()
+        .replicate_message::<CapsuleMarked>()
+        .replicate_message::<AirstrikeCalled>();
+    // Постоянные изменения забега — в журнал: их досылают вернувшемуся и новому хосту.
+    super::events::journal::<Explosion>(app);
+    super::events::journal::<LaserCut>(app);
+    super::events::journal::<TunnelOpened>(app);
+    super::events::journal::<CrustBreached>(app);
+    super::events::journal::<HouseRuined>(app);
+    super::events::journal::<LinkBroken>(app);
+    super::events::journal::<RegionHouses>(app);
 }
 
 /// Сообщение, у которого форма — просто позиция.
@@ -245,6 +266,115 @@ impl Wire for TunnelOpened {
     fn from_wire(f: TunnelForm, _: &dyn EntityIds) -> Option<Self> {
         let family = if f.0 == 0 { Family::AlongX } else { Family::AlongZ };
         Some(TunnelOpened { line: LineId { family, index: f.1 }, segment: f.2 })
+    }
+}
+
+fn family_u8(family: Family) -> u8 {
+    match family {
+        Family::AlongX => 0,
+        Family::AlongZ => 1,
+    }
+}
+
+fn family_from(value: u8) -> Family {
+    if value == 0 { Family::AlongX } else { Family::AlongZ }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RuinedForm(i32, i32, u32, Option<V>);
+
+impl Wire for HouseRuined {
+    type Form = RuinedForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<RuinedForm> {
+        Some(RuinedForm(self.id.region.x, self.id.region.y, self.id.index as u32, self.blast.map(|b| b.to_array())))
+    }
+    fn from_wire(f: RuinedForm, _: &dyn EntityIds) -> Option<Self> {
+        let id = crate::settlements::HouseId { region: IVec2::new(f.0, f.1), index: f.2 as usize };
+        Some(HouseRuined { id, blast: f.3.map(v) })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RegionForm(i32, i32, Vec<(u8, [f32; 2], f32, u8, u8)>);
+
+impl Wire for RegionHouses {
+    type Form = RegionForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<RegionForm> {
+        use crate::settlements::HouseKind::*;
+        let houses = self
+            .houses
+            .iter()
+            .map(|h| {
+                let kind = match h.kind {
+                    Hut => 0,
+                    TwoStory => 1,
+                    Barrack => 2,
+                };
+                (kind, h.position.to_array(), h.yaw, h.wall_color as u8, h.roof_color as u8)
+            })
+            .collect();
+        Some(RegionForm(self.region.x, self.region.y, houses))
+    }
+    fn from_wire(f: RegionForm, _: &dyn EntityIds) -> Option<Self> {
+        use crate::settlements::HouseKind::*;
+        let houses = f
+            .2
+            .into_iter()
+            .map(|(kind, position, yaw, wall, roof)| crate::settlements::HouseLayout {
+                kind: match kind {
+                    0 => Hut,
+                    1 => TwoStory,
+                    _ => Barrack,
+                },
+                position: Vec2::from_array(position),
+                yaw,
+                wall_color: wall as usize,
+                roof_color: roof as usize,
+            })
+            .collect();
+        Some(RegionHouses { region: IVec2::new(f.0, f.1), houses })
+    }
+}
+
+const ENEMY_KINDS: [EnemyKind; 5] =
+    [EnemyKind::RamShooter, EnemyKind::Mortar, EnemyKind::HeavyTank, EnemyKind::LaserTank, EnemyKind::Interceptor];
+
+#[derive(Serialize, Deserialize)]
+pub struct CapsuleForm(V, u8);
+
+impl Wire for CapsuleMarked {
+    type Form = CapsuleForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<CapsuleForm> {
+        Some(CapsuleForm(self.target.to_array(), ENEMY_KINDS.iter().position(|k| *k == self.kind)? as u8))
+    }
+    fn from_wire(f: CapsuleForm, _: &dyn EntityIds) -> Option<Self> {
+        Some(CapsuleMarked { target: v(f.0), kind: *ENEMY_KINDS.get(f.1 as usize)? })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct StrikeForm(V, V, u32, f32);
+
+impl Wire for AirstrikeCalled {
+    type Form = StrikeForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<StrikeForm> {
+        Some(StrikeForm(self.center.to_array(), self.dir.to_array(), self.bombs, self.delay))
+    }
+    fn from_wire(f: StrikeForm, _: &dyn EntityIds) -> Option<Self> {
+        Some(AirstrikeCalled { center: v(f.0), dir: v(f.1), bombs: f.2, delay: f.3 })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct LinkForm(u8, i32, i32, u8);
+
+impl Wire for LinkBroken {
+    type Form = LinkForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<LinkForm> {
+        Some(LinkForm(family_u8(self.line.family), self.line.index, self.index, team_u8(self.team)))
+    }
+    fn from_wire(f: LinkForm, _: &dyn EntityIds) -> Option<Self> {
+        Some(LinkBroken { line: LineId { family: family_from(f.0), index: f.1 }, index: f.2, team: team_from(f.3) })
     }
 }
 
