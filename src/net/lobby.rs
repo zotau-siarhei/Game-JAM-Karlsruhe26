@@ -6,6 +6,12 @@
 //! хост, когда игроков от двух ([`can_start`]): `StartRun { seed, difficulty, players }` уходит всем, и
 //! каждый начинает забег с сидом хоста ([`begin_run`]). Обрыв в лобби просто убирает строку.
 //!
+//! В комнате службы (`rooms`) лобби показывает код комнаты крупно: C (или кнопка) копирует его в буфер
+//! обмена. В комнате быстрой игры сложность не меняется (по ней собирались), пока игрок один —
+//! «ищем напарников» и «играть одному» (одиночный забег без сети), а хост начинает сам: через 30 с
+//! после второго игрока или сразу, когда собрались четверо. Начиная забег, хост сообщает службе
+//! `RunStarted`: комната больше никого не принимает.
+//!
 //! Без рук: `SPACE_GUARD_NET_START=секунд` — хост сам начинает забег через столько секунд после того,
 //! как в лобби стало двое.
 
@@ -19,9 +25,34 @@ use crate::fade::Appear;
 use crate::frame::GameSet;
 use crate::netplay::{NetDriven, NetRole};
 use crate::player::{LocalPlayer, Player, PlayerCount, player_color};
+use crate::rooms::Room;
 use crate::rover::Rover;
 use crate::run::{self, GameState, HINT_COLOR, RecordsTable, RunWorld, TITLE_COLOR};
 use crate::settings::Settings;
+
+/// Быстрая игра: хост начинает сам через столько секунд после второго игрока.
+pub const QUICK_START: f32 = 30.0;
+
+/// Код комнаты скопирован (строка «скопировано» под кодом).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Copied(bool);
+
+/// Секунд до автостарта быстрой игры, для экрана (целые: экран перерисовывается раз в секунду).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Countdown(Option<u32>);
+
+/// Через сколько секунд хост начинает сам: быстрая игра — 30 с после второго, сразу при четверых;
+/// `SPACE_GUARD_NET_START` — для проверок без рук. `None` — только по кнопке.
+pub fn auto_start_after(quick: bool, players: usize, debug: Option<f32>) -> Option<f32> {
+    if quick && players >= super::protocol::MAX_PLAYERS as usize {
+        return Some(0.0);
+    }
+    match (quick, debug) {
+        (_, Some(after)) => Some(after),
+        (true, None) => Some(QUICK_START),
+        (false, None) => None,
+    }
+}
 
 /// Что показывает лобби: у хоста — свой список, у клиента — пришедший от хоста.
 #[derive(Resource, Debug, Default, Clone, PartialEq)]
@@ -37,7 +68,7 @@ struct LobbyScreen;
 
 /// Что сейчас нарисовано: экран перерисовывается, когда это меняется.
 #[derive(Resource, Debug, Default, PartialEq)]
-struct Drawn(Option<(LobbyView, NetStatus, NetRole)>);
+struct Drawn(Option<(LobbyView, NetStatus, NetRole, Room, Copied, Countdown, bool)>);
 
 /// Начать может только хост, вдвоём и больше и когда все загрузились.
 pub fn can_start(role: NetRole, lobby: &Lobby) -> bool {
@@ -51,12 +82,19 @@ impl Plugin for LobbyPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LobbyView>()
             .init_resource::<Drawn>()
+            .init_resource::<Copied>()
+            .init_resource::<Countdown>()
+            .add_systems(OnEnter(GameState::Lobby), |mut copied: ResMut<Copied>, mut countdown: ResMut<Countdown>| {
+                copied.0 = false;
+                countdown.0 = None;
+            })
             .add_systems(OnExit(GameState::Lobby), (run::hide_screen::<LobbyScreen>, |mut drawn: ResMut<Drawn>| drawn.0 = None))
+            .add_systems(OnEnter(GameState::GameOver), announce_run_over.run_if(resource_exists::<NetLink>))
             .add_systems(
                 Update,
                 (
                     // Список хоста и пакеты лобби — в любом состоянии: старт приходит и под занавесом.
-                    (host_lobby, client_lobby, send_ready).after(NetPoll),
+                    (host_lobby, client_lobby, send_ready, client_run_over).after(NetPoll),
                     (lobby_input, draw_lobby).chain().after(host_lobby).run_if(in_state(GameState::Lobby)),
                 )
                     .in_set(GameSet::Screens)
@@ -160,6 +198,38 @@ fn client_lobby(
     }
 }
 
+/// Хост: забег кончился (погиб последний луноход) — у всех экран конца забега с временем хоста.
+fn announce_run_over(role: Res<NetRole>, session: Res<Session>, link: Res<NetLink>, survival: Res<crate::combat::SurvivalTime>) {
+    if *role != NetRole::Host {
+        return;
+    }
+    info!("Сеть: конец забега, время {:.1} с, игрокам: {}", survival.0, session.players.len());
+    for peer in session.players.keys() {
+        link.send(*peer, &Control::RunOver { survival_time: survival.0 });
+    }
+}
+
+/// Клиент: конец забега от хоста — время хоста и экран конца забега.
+fn client_run_over(
+    role: Res<NetRole>,
+    mut controls: MessageReader<NetControl>,
+    state: Res<State<GameState>>,
+    mut survival: ResMut<crate::combat::SurvivalTime>,
+    mut next: ResMut<NextState<GameState>>,
+) {
+    for message in controls.read() {
+        let Control::RunOver { survival_time } = message.control else { continue };
+        if *role != NetRole::Client {
+            continue;
+        }
+        info!("Сеть: хост закончил забег, время {survival_time:.1} с");
+        survival.0 = survival_time;
+        if matches!(state.get(), GameState::Playing | GameState::Paused) {
+            next.set(GameState::GameOver);
+        }
+    }
+}
+
 /// Всё, что меняет начало сетевого забега.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct StartParams<'w, 's> {
@@ -205,7 +275,9 @@ fn arrange(rover: &mut EntityCommands, mine: bool) {
     }
 }
 
-/// Ввод лобби: хост меняет сложность стрелками и начинает забег, Esc выходит в меню без сети.
+/// Ввод лобби: хост меняет сложность стрелками и начинает забег, Esc выходит в меню без сети
+/// (выход из сети и комнаты — `rooms::client::leave_on_menu`). C копирует код комнаты, P в быстрой
+/// игре одного — одиночный забег.
 #[allow(clippy::too_many_arguments)]
 fn lobby_input(
     keys: Res<ButtonInput<KeyCode>>,
@@ -213,9 +285,12 @@ fn lobby_input(
     role: Res<NetRole>,
     link: Res<NetLink>,
     time: Res<Time<Real>>,
-    mut session: ResMut<Session>,
+    session: Res<Session>,
     mut settings: ResMut<Settings>,
     view: Res<LobbyView>,
+    room: Res<Room>,
+    (mut copied, mut countdown): (ResMut<Copied>, ResMut<Countdown>),
+    mut client: ResMut<crate::rooms::client::Client>,
     mut start: StartParams,
     mut together_since: Local<Option<f32>>,
 ) {
@@ -224,10 +299,28 @@ fn lobby_input(
     }
     if keys.just_pressed(KeyCode::Escape) {
         info!("Сеть: выход из лобби в меню");
-        start.commands.remove_resource::<NetLink>();
-        start.commands.insert_resource(NetRole::Offline);
-        *session = Session::default();
         start.world.leave_lobby();
+        return;
+    }
+    let (code, quick) = match &*room {
+        Room::InRoom { code, quick, .. } => (Some(code.as_str()), *quick),
+        _ => (None, false),
+    };
+    if keys.just_pressed(KeyCode::KeyC)
+        && let Some(code) = code
+    {
+        let done = crate::google_auth::copy_text(code);
+        info!("Сеть: код комнаты {code} скопирован: {done}");
+        copied.set_if_neq(Copied(done));
+    }
+    let alone = view.lobby.players.len() <= 1;
+    if quick && alone && keys.just_pressed(KeyCode::KeyP) {
+        // Играть одному: из комнаты — в одиночный забег той же сложности.
+        info!("Сеть: быстрая игра — играть одному");
+        start.difficulty.set_if_neq(RunDifficulty(settings.difficulty));
+        start.world.start_run();
+        crate::rooms::client::leave(&mut start.commands, Some(&link), &mut client);
+        start.commands.insert_resource(Room::Idle);
         return;
     }
     if *role != NetRole::Host {
@@ -235,14 +328,18 @@ fn lobby_input(
     }
     let step = keys.any_just_pressed([KeyCode::ArrowRight, KeyCode::KeyD]) as i32
         - keys.any_just_pressed([KeyCode::ArrowLeft, KeyCode::KeyA]) as i32;
-    if step != 0 {
+    if step != 0 && !quick {
         let index = (settings.difficulty.index() as i32 + step).clamp(0, Difficulty::ALL.len() as i32 - 1);
         settings.difficulty = Difficulty::ALL[index as usize];
     }
     let ready = can_start(*role, &view.lobby);
     let now = time.elapsed_secs();
     *together_since = if ready { Some(together_since.unwrap_or(now)) } else { None };
-    let auto = auto_start().zip(*together_since).is_some_and(|(after, since)| now - since >= after);
+    let after = auto_start_after(quick, view.lobby.players.len(), auto_start());
+    let left = after.zip(*together_since).map(|(after, since)| after - (now - since));
+    let shown = if quick { left.map(|left| left.max(0.0).ceil() as u32) } else { None };
+    countdown.set_if_neq(Countdown(shown));
+    let auto = left.is_some_and(|left| left <= 0.0);
     let pressed = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || tap.0.is_some();
     if ready && (pressed || auto) {
         let seed = crate::terrain::RunSeed::from_clock().0;
@@ -254,6 +351,8 @@ fn lobby_input(
                 &Control::StartRun { seed: u64::from(seed), difficulty: lobby.difficulty, players: lobby.players.clone() },
             );
         }
+        // Комната службы больше не принимает новых игроков (без службы пакет никуда не уходит).
+        link.send_service(super::protocol::ToService::RunStarted);
         begin_run(&mut start, seed, lobby.difficulty, &lobby.players, 0);
     }
 }
@@ -266,21 +365,27 @@ fn auto_start() -> Option<f32> {
 /// Строка устройства игрока.
 fn device_label(class: DeviceClass) -> &'static str {
     match class {
-        DeviceClass::Computer => "КОМПЬЮТЕР",
-        DeviceClass::PhoneHigh | DeviceClass::Phone | DeviceClass::PhoneLow => "ТЕЛЕФОН",
+        DeviceClass::Computer => "COMPUTER",
+        DeviceClass::PhoneHigh | DeviceClass::Phone | DeviceClass::PhoneLow => "PHONE",
     }
 }
 
-/// Рисует экран лобби заново, когда меняется список, статус или роль.
+/// Рисует экран лобби заново, когда меняется список, статус, роль, комната или отсчёт.
+#[allow(clippy::too_many_arguments)]
 fn draw_lobby(
     mut commands: Commands,
     view: Res<LobbyView>,
     session: Res<Session>,
     role: Res<NetRole>,
+    room: Res<Room>,
+    (copied, countdown): (Res<Copied>, Res<Countdown>),
+    device: Res<crate::gamepad::InputDevice>,
+    ui_scale: Res<UiScale>,
     mut drawn: ResMut<Drawn>,
     screens: Query<Entity, With<LobbyScreen>>,
 ) {
-    let now = Some((view.clone(), session.status.clone(), *role));
+    let touch = *device == crate::gamepad::InputDevice::Touch;
+    let now = Some((view.clone(), session.status.clone(), *role, room.clone(), *copied, *countdown, touch));
     if drawn.0 == now {
         return;
     }
@@ -289,29 +394,56 @@ fn draw_lobby(
     for screen in &screens {
         commands.entity(screen).despawn();
     }
+    let (code, quick) = match &*room {
+        Room::InRoom { code, quick, .. } => (Some(code.clone()), *quick),
+        _ => (None, false),
+    };
+    let alone = view.lobby.players.len() <= 1;
     let mut root = commands.spawn((LobbyScreen, run::screen_root(0.45)));
     if first {
         root.insert(Appear::over(run::MENU_APPEAR));
     }
     root.with_children(|screen| {
-        let title = if *role == NetRole::Host { "СЕТЕВАЯ ИГРА: ВЫ ХОСТ" } else { "СЕТЕВАЯ ИГРА" };
+        let title = match (quick, *role == NetRole::Host) {
+            (true, _) => "QUICK GAME",
+            (false, true) => "MULTIPLAYER: YOU ARE THE HOST",
+            (false, false) => "MULTIPLAYER",
+        };
         screen.spawn(run::screen_line(title, 48.0, TITLE_COLOR));
+        // Код комнаты крупно: его называют напарникам.
+        if let Some(code) = &code
+            && !quick
+        {
+            screen.spawn(run::screen_line("ROOM CODE", 18.0, HINT_COLOR));
+            screen.spawn(run::screen_line(code.clone(), 72.0, TITLE_COLOR));
+            let note = if copied.0 { "COPIED" } else { "" };
+            screen.spawn(run::hint_line_touch(
+                format!("C - COPY THE CODE   {note}"),
+                format!("TELL YOUR FRIENDS THE CODE   {note}"),
+                format!("TELL YOUR FRIENDS THE CODE   {note}"),
+                18.0,
+                HINT_COLOR,
+            ));
+            if touch {
+                screen.spawn(run::touch_key(crate::touch::TapAction::Key(KeyCode::KeyC), "COPY", 110.0, &ui_scale, Color::WHITE));
+            }
+        }
         screen.spawn(run::screen_line("", 8.0, Color::NONE));
         if let NetStatus::Failed(reason) = &session.status {
             screen.spawn(run::screen_line(reason.clone(), 30.0, Color::srgb(1.0, 0.4, 0.3)));
         } else if *role == NetRole::Client && session.status != NetStatus::Joined {
-            screen.spawn(run::screen_line("ПОДКЛЮЧЕНИЕ К ХОСТУ…", 30.0, HINT_COLOR));
+            screen.spawn(run::screen_line("CONNECTING TO THE HOST...", 30.0, HINT_COLOR));
         } else {
             for player in &view.lobby.players {
                 let mut label = format!("{:<5}  {}", player.name, device_label(player.device_class));
                 if player.player == 0 {
-                    label.push_str("  ХОСТ");
+                    label.push_str("  HOST");
                 }
                 if view.me == Some(player.player) {
-                    label.push_str("  (ВЫ)");
+                    label.push_str("  (YOU)");
                 }
                 if !player.ready {
-                    label.push_str("  ЗАГРУЗКА…");
+                    label.push_str("  LOADING...");
                 }
                 screen
                     .spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), ..default() })
@@ -325,24 +457,37 @@ fn draw_lobby(
             }
             screen.spawn(run::screen_line("", 8.0, Color::NONE));
             let difficulty = Difficulty::ALL.get(view.lobby.difficulty as usize).copied().unwrap_or_default();
-            let line = if *role == NetRole::Host {
-                format!("СЛОЖНОСТЬ  < {} >", difficulty.title())
+            let line = if *role == NetRole::Host && !quick {
+                format!("DIFFICULTY  < {} >", difficulty.title())
             } else {
-                format!("СЛОЖНОСТЬ  {}", difficulty.title())
+                format!("DIFFICULTY  {}", difficulty.title())
             };
             screen.spawn(run::screen_line(line, 26.0, HINT_COLOR));
             screen.spawn(run::screen_line("", 8.0, Color::NONE));
-            if can_start(*role, &view.lobby) {
-                screen.spawn(run::hint_line("ENTER — НАЧАТЬ", "{A} — НАЧАТЬ", 32.0, TITLE_COLOR));
+            if quick && alone {
+                screen.spawn(run::screen_line("LOOKING FOR TEAMMATES...", 32.0, HINT_COLOR));
+                screen.spawn(run::hint_line("P - PLAY ALONE", "P - PLAY ALONE", 22.0, Color::WHITE));
+                if touch {
+                    screen.spawn(run::touch_key(crate::touch::TapAction::Key(KeyCode::KeyP), "PLAY ALONE", 170.0, &ui_scale, Color::WHITE));
+                }
+            } else if let (true, Some(left)) = (quick, countdown.0) {
+                screen.spawn(run::screen_line(format!("THE RUN STARTS IN {left} S"), 32.0, TITLE_COLOR));
+                if can_start(*role, &view.lobby) {
+                    screen.spawn(run::hint_line_touch("ENTER - START NOW", "{A} - START NOW", "TAP - START NOW", 22.0, HINT_COLOR));
+                }
+            } else if can_start(*role, &view.lobby) {
+                screen.spawn(run::hint_line_touch("ENTER - START", "{A} - START", "TAP - START", 32.0, TITLE_COLOR));
             } else if *role == NetRole::Host {
-                screen.spawn(run::screen_line("ЖДЁМ ИГРОКОВ", 32.0, HINT_COLOR));
-                screen.spawn(run::screen_line("НАЧАТЬ (НУЖНО ДВА ИГРОКА)", 22.0, Color::srgb(0.45, 0.45, 0.48)));
+                screen.spawn(run::screen_line("WAITING FOR PLAYERS", 32.0, HINT_COLOR));
+                screen.spawn(run::screen_line("START (NEEDS TWO PLAYERS)", 22.0, Color::srgb(0.45, 0.45, 0.48)));
+            } else if quick {
+                screen.spawn(run::screen_line("WAITING FOR THE TEAM", 30.0, HINT_COLOR));
             } else {
-                screen.spawn(run::screen_line("ЖДЁМ, ПОКА ХОСТ НАЧНЁТ", 30.0, HINT_COLOR));
+                screen.spawn(run::screen_line("WAITING FOR THE HOST TO START", 30.0, HINT_COLOR));
             }
         }
         screen.spawn(run::screen_line("", 8.0, Color::NONE));
-        screen.spawn(run::hint_line("ESC — В МЕНЮ", "{B} — В МЕНЮ", 20.0, HINT_COLOR));
+        screen.spawn(run::hint_line("ESC - MENU", "{B} - MENU", 20.0, HINT_COLOR));
     });
 }
 
@@ -352,6 +497,14 @@ mod tests {
 
     fn player(number: u8) -> LobbyPlayer {
         LobbyPlayer { player: number, name: format!("P{number}"), device_class: DeviceClass::Computer, ready: true }
+    }
+
+    #[test]
+    fn автостарт_быстрой_игры() {
+        assert_eq!(auto_start_after(true, 2, None), Some(QUICK_START));
+        assert_eq!(auto_start_after(true, 4, None), Some(0.0), "четверо — сразу");
+        assert_eq!(auto_start_after(false, 2, None), None, "комната по коду — по кнопке");
+        assert_eq!(auto_start_after(false, 2, Some(5.0)), Some(5.0));
     }
 
     #[test]

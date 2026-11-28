@@ -120,6 +120,20 @@ pub trait Verify: Send + Sync + 'static {
     fn verify(&self, token: &str) -> Result<String, IdError>;
 }
 
+/// Только для отладки двух копий игры одного аккаунта на одном компьютере (`run --debug-accounts`):
+/// игра с `SPACE_GUARD_DEBUG_ACCOUNT=<метка>` шлёт `id_token#метка`, токен проверяется как обычно, а
+/// игрок — `sub#метка`. Без флага такой токен не проходит проверку подписи. В выкладке флага нет.
+pub struct DebugAccounts(pub std::sync::Arc<dyn Verify>);
+
+impl Verify for DebugAccounts {
+    fn verify(&self, token: &str) -> Result<String, IdError> {
+        match token.rsplit_once('#') {
+            Some((token, label)) if !label.is_empty() => Ok(format!("{}#{label}", self.0.verify(token)?)),
+            _ => self.0.verify(token),
+        }
+    }
+}
+
 /// Проверка ключами Google для клиентов игры `audiences`.
 pub struct Google {
     cache: std::sync::Mutex<KeyCache>,
@@ -270,6 +284,24 @@ fn base64url_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Проверка, которая знает только токен `good`.
+    struct OnlyGood;
+
+    impl Verify for OnlyGood {
+        fn verify(&self, token: &str) -> Result<String, IdError> {
+            if token == "good" { Ok("123".into()) } else { Err(IdError::BadSignature) }
+        }
+    }
+
+    #[test]
+    fn отладочная_метка_аккаунта_только_с_флагом() {
+        let debug = DebugAccounts(std::sync::Arc::new(OnlyGood));
+        assert_eq!(debug.verify("good").unwrap(), "123");
+        assert_eq!(debug.verify("good#2").unwrap(), "123#2");
+        assert!(debug.verify("bad#2").is_err());
+        assert!(OnlyGood.verify("good#2").is_err(), "без флага метка ломает токен");
+    }
 
     /// Ключ и токены, подписанные им и чужим ключом (`tests/google_id_fixture.json`, собран
     /// Python `cryptography`): закрытого ключа в репозитории нет.

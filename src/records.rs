@@ -40,6 +40,18 @@ pub struct Record {
     pub name: String,
     /// Время выживания в секундах.
     pub seconds: f64,
+    /// Сколько игроков было в сетевом забеге: в таблице «×N» при двух и больше. В старых файлах поля
+    /// нет — одиночный забег.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub players: u8,
+}
+
+fn one() -> u8 {
+    1
+}
+
+fn is_one(players: &u8) -> bool {
+    *players == 1
 }
 
 /// Таблица рекордов, отсортированная от лучшего времени к худшему.
@@ -109,14 +121,20 @@ impl Records {
 
     /// Вставляет результат и запоминает имя. Возвращает занятое место, считая с нуля,
     /// или `None`, если результат не попал в таблицу.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert(&mut self, name: &str, seconds: f64) -> Option<usize> {
+        self.insert_team(name, seconds, 1)
+    }
+
+    /// Как [`Self::insert`], но для забега `players` игроков по сети.
+    pub fn insert_team(&mut self, name: &str, seconds: f64, players: u8) -> Option<usize> {
         let name = name.to_ascii_uppercase();
         if !is_valid_name(&name) || !seconds.is_finite() || seconds < 0.0 {
             return None;
         }
         self.last_name.clone_from(&name);
         let place = self.place_for(seconds)?;
-        self.records.insert(place, Record { name, seconds });
+        self.records.insert(place, Record { name, seconds, players: players.max(1) });
         self.records.truncate(MAX_RECORDS);
         Some(place)
     }
@@ -199,6 +217,20 @@ mod tests {
             table.insert("AAA", 100.0 - 10.0 * index as f64).unwrap();
         }
         table
+    }
+
+    #[test]
+    fn старый_файл_читается_как_одиночные_забеги() {
+        let table = Records::parse(r#"{"last_name":"IVA","records":[{"name":"IVA","seconds":90.5}]}"#).unwrap();
+        assert_eq!(table.records[0].players, 1);
+        let mut team = table.clone();
+        assert_eq!(team.insert_team("SER", 120.0, 2), Some(0));
+        let json = team.to_json();
+        assert!(json.contains("\"players\": 2"), "{json}");
+        let back = Records::parse(&json).unwrap();
+        assert_eq!(back.records[0].players, 2);
+        assert_eq!(back.records[1].players, 1);
+        assert!(!table.to_json().contains("players"), "одиночный рекорд пишется по-старому");
     }
 
     #[test]

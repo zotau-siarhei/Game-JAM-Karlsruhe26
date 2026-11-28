@@ -95,6 +95,9 @@ pub enum AuthRequest {
     SignOut,
     /// Проверить в фоне, что вход ещё действителен: получить свежий `id_token`.
     Check,
+    /// Служба комнат не приняла вход (`SignInRequired`): экран просит войти снова. Файл входа
+    /// остаётся до нового входа: стирается он, только когда сам Google отказал в токене (`Check`).
+    Rejected,
 }
 
 /// Почему свежий `id_token` не получен.
@@ -281,6 +284,12 @@ fn handle_requests(
                 *state = signed_out();
             }
             AuthRequest::Check => check(&state, &mut worker),
+            AuthRequest::Rejected => {
+                if matches!(*state, SignIn::SignedIn(_)) {
+                    warn!("Вход Google: служба комнат не приняла вход");
+                    *state = SignIn::Failed(SIGN_IN_EXPIRED.into());
+                }
+            }
         }
     }
 }
@@ -470,7 +479,7 @@ fn base64url_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Копирует текст в буфер обмена. `false` — не вышло или платформа не умеет (iOS, браузер).
-fn copy_text(text: &str) -> bool {
+pub(crate) fn copy_text(text: &str) -> bool {
     #[cfg(target_os = "android")]
     {
         crate::android::copy_text(text);

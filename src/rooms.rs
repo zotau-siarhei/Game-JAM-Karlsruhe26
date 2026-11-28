@@ -1,33 +1,52 @@
-//! Клиент службы комнат (`room-server`): с экрана «Мультиплеер» вошедший через Google игрок создаёт
-//! комнату, входит по коду или в быструю игру. Ресурс [`Room`] — что показывать, действия —
+//! Игра через сервер комнат (`room-server`): с экрана «Мультиплеер» вошедший через Google игрок
+//! создаёт комнату, входит по коду или в быструю игру. Ресурс [`Room`] — что показывать, действия —
 //! сообщение [`RoomRequest`].
 //!
-//! Сеть живёт в своём потоке с рантаймом tokio и открывается только по первому действию: при запуске
-//! и в одиночной игре её нет. Первым пакетом службе идёт свежий `id_token` (`google_auth::fresh_id_token`).
-//! Хост раз в 0,5 с шлёт датаграмму `Alive`. Сам сетевой забег (лобби с игроками, старт) — `net-coop`.
+//! Сеть открывается только по первому действию: при запуске и в одиночной игре её нет. Тогда
+//! поднимается общий узел забега [`crate::net::link::NetLink`] со своим ретранслятором, и с него же
+//! идёт соединение со службой: ретранслятор пускает только узлы, вошедшие в службу. Первым пакетом
+//! службе идёт свежий `id_token` (`google_auth::fresh_id_token`, в своём потоке). Получив
+//! `RoomJoined`, хост ждёт игроков, клиент соединяется с хостом по адресу из пакета, и оба
+//! открывают лобби (`net::lobby`): дальше забег идёт как при `--join`.
 //!
-//! Адрес службы — `EndpointId@IP:порт`: переменная `SPACE_GUARD_SERVER` (компьютер) или [`SERVER`]
-//! (сборка для VPS). Без адреса экран пишет, что сервера нет.
+//! Адрес службы — `net::server` (константы сборки или `--server`, `--relay`). Без адреса экран
+//! пишет, что сервера нет.
+//!
+//! Без рук: `SPACE_GUARD_ROOM=create|quick|<код>` — вошедший игрок в меню сам создаёт комнату,
+//! идёт в быструю игру или входит по коду. `SPACE_GUARD_DEBUG_ACCOUNT=<метка>` — только для
+//! отладки двух копий одного аккаунта: метка уходит службе за `id_token`, и служба, запущенная с
+//! `--debug-accounts`, считает копию другим игроком. Обычная служба такой токен не принимает.
 
 use bevy::prelude::*;
 
 use crate::frame::GameSet;
-
-/// Служба комнат на VPS: `EndpointId@IP:порт`. Пока VPS нет — `None`.
-pub const SERVER: Option<&str> = None;
 
 /// Плагин клиента службы комнат.
 pub struct RoomsPlugin;
 
 impl Plugin for RoomsPlugin {
     fn build(&self, app: &mut App) {
-        let room = if server_text().is_some() { Room::Idle } else { Room::NoServer };
+        #[cfg(not(target_arch = "wasm32"))]
+        let room = if app.world().contains_resource::<crate::net::server::Server>() { Room::Idle } else { Room::NoServer };
+        #[cfg(target_arch = "wasm32")]
+        let room = Room::NoServer;
         app.insert_resource(room)
             .init_resource::<CodeEntry>()
-            .add_message::<RoomRequest>()
-            .add_systems(Update, (handle_requests, pump).chain().in_set(GameSet::Presentation));
+            .add_message::<RoomRequest>();
         #[cfg(not(target_arch = "wasm32"))]
-        app.init_resource::<link::Link>();
+        {
+            app.init_resource::<client::Client>()
+                .add_systems(OnEnter(crate::run::GameState::Menu), client::leave_on_menu)
+                .add_systems(
+                Update,
+                (client::auto_request, client::handle_requests, client::pump)
+                    .chain()
+                    .in_set(GameSet::Screens)
+                    .before(crate::net::direct::NetPoll),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        app.add_systems(Update, (|mut requests: MessageReader<RoomRequest>| requests.read().count()).in_set(GameSet::Presentation));
     }
 }
 
@@ -79,246 +98,369 @@ pub fn valid_code(code: &str) -> bool {
     }
 }
 
-/// Адрес службы: переменная окружения на компьютере важнее вшитого.
-fn server_text() -> Option<String> {
-    #[cfg(target_arch = "wasm32")]
-    return None;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Ok(value) = std::env::var("SPACE_GUARD_SERVER")
-            && !value.trim().is_empty()
-        {
-            return Some(value.trim().to_string());
-        }
-        SERVER.map(str::to_string)
-    }
-}
+/// Строки для экрана.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const LOST: &str = "CONNECTION TO THE SERVER LOST";
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub const NO_SERVER: &str = "NO CONNECTION TO THE SERVER";
 
-fn handle_requests(
-    mut requests: MessageReader<RoomRequest>,
-    mut room: ResMut<Room>,
-    #[cfg(not(target_arch = "wasm32"))] mut link: ResMut<link::Link>,
-) {
-    for request in requests.read() {
-        if *room == Room::NoServer {
-            continue;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if *request != RoomRequest::Leave {
-                room.set_if_neq(Room::Connecting);
-            } else {
-                room.set_if_neq(Room::Idle);
-            }
-            link.send(request.clone());
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (request, &mut room);
-    }
-}
-
-/// Переносит состояние из сетевого потока в ресурс.
-fn pump(
-    mut room: ResMut<Room>,
-    #[cfg(not(target_arch = "wasm32"))] link: Res<link::Link>,
-) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(next) = link.take() {
-        room.set_if_neq(next);
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = &mut room;
-}
-
-/// Сеть: поток с tokio, соединение со службой, кадры и `Alive`.
+/// Клиент службы: запуск узла, вход, пакеты службы → сессия забега.
 #[cfg(not(target_arch = "wasm32"))]
-mod link {
-    use std::net::SocketAddr;
+pub(crate) mod client {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use bevy::prelude::*;
-    use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
-    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
-    use tokio::sync::mpsc;
+    use iroh::EndpointAddr;
 
-    use super::{Room, RoomRequest};
-    use crate::google_auth::TokenError;
-    use crate::net::protocol::{
-        FromService, MAX_FRAME, PROTOCOL, ROOMS_ALPN, RoomError, ServiceDatagram, ServiceError,
-        ToService, decode, encode_frame,
-    };
+    use super::{LOST, NO_SERVER, Room, RoomRequest};
+    use crate::google_auth::{AuthRequest, SignIn, TokenError};
+    use crate::net::direct::{NetRole, NetStatus, Session};
+    use crate::net::link::{LinkConfig, NetLink, Relay, ServiceEvent};
+    use crate::net::protocol::{FromService, RoomError, ServiceError, ToService};
+    use crate::net::server::Server;
+    use crate::net::sim::NetSim;
+    use crate::run::GameState;
 
-    /// Сетевой поток: заводится при первом действии.
+    /// Где клиент: ждёт `id_token`, ждёт `Welcome`, вошёл в службу.
     #[derive(Resource, Default)]
-    pub struct Link {
-        commands: Option<mpsc::UnboundedSender<RoomRequest>>,
-        slot: Arc<Mutex<Option<Room>>>,
+    pub struct Client {
+        /// Свежий `id_token` из потока входа.
+        token: Option<Arc<Mutex<Option<Result<String, TokenError>>>>>,
+        /// Служба приняла `Hello`.
+        welcomed: bool,
+        /// Действие, которое уйдёт службе после `Welcome`.
+        pending: Option<ToService>,
     }
 
-    impl Link {
-        pub fn send(&mut self, request: RoomRequest) {
-            if self.commands.is_none() {
-                let (commands, inbox) = mpsc::unbounded_channel();
-                let slot = self.slot.clone();
-                let started = std::thread::Builder::new().name("rooms-net".into()).spawn(move || {
-                    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                        Ok(runtime) => runtime.block_on(run(inbox, slot)),
-                        Err(error) => {
-                            warn!("Комнаты: рантайм сети не запустился: {error}");
-                            publish(&slot, Room::Failed("NETWORK DID NOT START".into()));
-                        }
-                    }
-                });
-                if let Err(error) = started {
-                    warn!("Комнаты: поток сети не запустился: {error}");
-                    return;
+    /// Пакет службе по действию игрока.
+    fn packet(request: &RoomRequest) -> ToService {
+        match request {
+            RoomRequest::Create { difficulty } => ToService::CreateRoom { difficulty: *difficulty },
+            RoomRequest::Join { code } => ToService::JoinRoom { code: code.clone() },
+            RoomRequest::Quick { difficulty } => ToService::QuickMatch { difficulty: *difficulty },
+            RoomRequest::Leave => ToService::Leave,
+        }
+    }
+
+    /// `SPACE_GUARD_ROOM`: вошедший игрок в меню сам создаёт комнату или входит в неё.
+    pub fn auto_request(
+        state: Res<State<GameState>>,
+        sign_in: Res<SignIn>,
+        room: Res<Room>,
+        settings: Res<crate::settings::Settings>,
+        time: Res<Time<Real>>,
+        mut requests: MessageWriter<RoomRequest>,
+        mut done: Local<bool>,
+    ) {
+        if *done || *state.get() != GameState::Menu || *room != Room::Idle || !matches!(*sign_in, SignIn::SignedIn(_)) {
+            return;
+        }
+        let Ok(action) = std::env::var("SPACE_GUARD_ROOM") else {
+            *done = true;
+            return;
+        };
+        if time.elapsed_secs() < 1.0 {
+            return;
+        }
+        *done = true;
+        let difficulty = settings.difficulty.index() as u8;
+        let request = match action.trim() {
+            "create" => RoomRequest::Create { difficulty },
+            "quick" => RoomRequest::Quick { difficulty },
+            code => RoomRequest::Join { code: code.to_string() },
+        };
+        info!("Комнаты: без рук — {request:?}");
+        requests.write(request);
+    }
+
+    /// Действия игрока: узел поднимается при первом, вход в службу — после свежего `id_token`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_requests(
+        mut commands: Commands,
+        mut requests: MessageReader<RoomRequest>,
+        mut room: ResMut<Room>,
+        mut client: ResMut<Client>,
+        server: Option<Res<Server>>,
+        link: Option<Res<NetLink>>,
+        role: Res<NetRole>,
+    ) {
+        for request in requests.read() {
+            let Some(server) = server.as_deref() else { continue };
+            if *request == RoomRequest::Leave {
+                if link.is_some() && *role == NetRole::Offline {
+                    leave(&mut commands, link.as_deref(), &mut client);
                 }
-                self.commands = Some(commands);
+                room.set_if_neq(Room::Idle);
+                continue;
             }
-            if let Some(commands) = &self.commands {
-                let _ = commands.send(request);
+            // Сетевая игра уже идёт (лобби, `--host`): комнаты — только из меню.
+            if *role != NetRole::Offline {
+                continue;
             }
-        }
-
-        pub fn take(&self) -> Option<Room> {
-            self.slot.lock().ok()?.take()
-        }
-    }
-
-    fn publish(slot: &Mutex<Option<Room>>, room: Room) {
-        if let Ok(mut slot) = slot.lock() {
-            *slot = Some(room);
-        }
-    }
-
-    /// `EndpointId@IP:порт`.
-    fn parse_server(text: &str) -> Option<(EndpointId, SocketAddr)> {
-        let (id, addr) = text.split_once('@')?;
-        Some((id.trim().parse().ok()?, addr.trim().parse().ok()?))
-    }
-
-    /// Соединение со службой: поток для своих кадров и очередь пришедших.
-    struct Session {
-        _endpoint: Endpoint,
-        connection: Connection,
-        send: SendStream,
-    }
-
-    enum Event {
-        Request(Option<RoomRequest>),
-        Frame(Option<FromService>),
-        Alive,
-    }
-
-    async fn next_frame(frames: &mut Option<mpsc::UnboundedReceiver<FromService>>) -> Option<FromService> {
-        match frames {
-            Some(frames) => frames.recv().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn run(mut requests: mpsc::UnboundedReceiver<RoomRequest>, slot: Arc<Mutex<Option<Room>>>) {
-        let mut session: Option<Session> = None;
-        let mut frames: Option<mpsc::UnboundedReceiver<FromService>> = None;
-        let mut room = Room::Idle;
-        let mut alive = tokio::time::interval(Duration::from_millis(500));
-        loop {
-            let event = tokio::select! {
-                request = requests.recv() => Event::Request(request),
-                frame = next_frame(&mut frames) => Event::Frame(frame),
-                _ = alive.tick() => Event::Alive,
-            };
-            match event {
-                Event::Request(None) => break,
-                Event::Request(Some(request)) => {
-                    let packet = match request {
-                        RoomRequest::Create { difficulty } => ToService::CreateRoom { difficulty },
-                        RoomRequest::Join { code } => ToService::JoinRoom { code },
-                        RoomRequest::Quick { difficulty } => ToService::QuickMatch { difficulty },
-                        RoomRequest::Leave => ToService::Leave,
-                    };
-                    if packet == ToService::Leave {
-                        room = Room::Idle;
-                        publish(&slot, room.clone());
-                        if let Some(open) = session.as_mut() {
-                            let _ = write(&mut open.send, &packet).await;
-                        }
+            room.set_if_neq(Room::Connecting);
+            client.pending = Some(packet(request));
+            if client.welcomed && let Some(link) = link.as_deref() {
+                if let Some(packet) = client.pending.take() {
+                    link.send_service(packet);
+                }
+                continue;
+            }
+            if link.is_none() {
+                match start_link(server) {
+                    Ok(started) => commands.insert_resource(started),
+                    Err(error) => {
+                        warn!("Комнаты: {error}");
+                        *room = Room::Failed("NETWORK DID NOT START".into());
+                        client.pending = None;
                         continue;
                     }
-                    if session.is_none() {
-                        match connect().await {
-                            Ok((open, incoming)) => {
-                                session = Some(open);
-                                frames = Some(incoming);
-                            }
-                            Err(message) => {
-                                room = Room::Failed(message);
-                                publish(&slot, room.clone());
-                                continue;
-                            }
+                }
+            }
+            if client.token.is_none() {
+                client.token = Some(fetch_token());
+            }
+        }
+    }
+
+    /// Узел забега для комнаты: свежий ключ, свой ретранслятор (его адрес — после `Welcome`), приём
+    /// входящих (хост узнаётся только из ответа службы).
+    fn start_link(server: &Server) -> Result<NetLink, String> {
+        let relay = match server.relay_config() {
+            Some((roots, _)) => Relay::Custom { map: iroh::RelayMap::empty(), roots },
+            None => Relay::Disabled,
+        };
+        NetLink::start(LinkConfig { accept: true, relay, sim: NetSim::from_debug(), ..default() })
+    }
+
+    /// Свежий `id_token` в своём потоке: запрос к Google блокирует.
+    fn fetch_token() -> Arc<Mutex<Option<Result<String, TokenError>>>> {
+        let slot = Arc::new(Mutex::new(None));
+        let thread_slot = slot.clone();
+        let spawned = std::thread::Builder::new().name("rooms-token".into()).spawn(move || {
+            let token = crate::google_auth::fresh_id_token();
+            if let Ok(mut slot) = thread_slot.lock() {
+                *slot = Some(token);
+            }
+        });
+        if spawned.is_err()
+            && let Ok(mut slot) = slot.lock()
+        {
+            *slot = Some(Err(TokenError::Unavailable("поток не запущен".into())));
+        }
+        slot
+    }
+
+    /// Отладочная метка аккаунта (`SPACE_GUARD_DEBUG_ACCOUNT`) за `id_token`.
+    fn with_debug_account(token: String) -> String {
+        match crate::profile::debug_value("debug.account") {
+            Some(label) if !label.trim().is_empty() => {
+                warn!("Комнаты: отладочная метка аккаунта «{}» — пустит только служба с --debug-accounts", label.trim());
+                format!("{token}#{}", label.trim())
+            }
+            _ => token,
+        }
+    }
+
+    /// Выход из сетевой игры: служба узнаёт сразу (`Leave` уходит до закрытия узла), узел закрыт,
+    /// роль — одиночная игра.
+    pub fn leave(commands: &mut Commands, link: Option<&NetLink>, client: &mut Client) {
+        if let Some(link) = link {
+            link.send_service(ToService::Leave);
+        }
+        commands.remove_resource::<NetLink>();
+        commands.insert_resource(NetRole::Offline);
+        commands.insert_resource(Session::default());
+        *client = Client::default();
+    }
+
+    /// Возврат в меню из лобби, забега или конца забега — выход из сетевой игры и из комнаты.
+    pub fn leave_on_menu(
+        mut commands: Commands,
+        link: Option<Res<NetLink>>,
+        mut client: ResMut<Client>,
+        mut room: ResMut<Room>,
+    ) {
+        if link.is_some() {
+            info!("Комнаты: выход из сетевой игры");
+            leave(&mut commands, link.as_deref(), &mut client);
+        }
+        *client = Client::default();
+        if matches!(*room, Room::InRoom { .. } | Room::Connecting) {
+            *room = Room::Idle;
+        }
+    }
+
+    /// Всё, что меняет ответ службы.
+    #[derive(bevy::ecs::system::SystemParam)]
+    pub struct Pump<'w, 's> {
+        commands: Commands<'w, 's>,
+        room: ResMut<'w, Room>,
+        client: ResMut<'w, Client>,
+        server: Option<Res<'w, Server>>,
+        link: Option<Res<'w, NetLink>>,
+        role: Res<'w, NetRole>,
+        session: ResMut<'w, Session>,
+        state: Res<'w, State<GameState>>,
+        next: ResMut<'w, NextState<GameState>>,
+        auth: MessageWriter<'w, AuthRequest>,
+        settings: ResMut<'w, crate::settings::Settings>,
+    }
+
+    /// Токен готов — `Hello`; события службы — комната, роль и сессия забега.
+    pub fn pump(mut pump: Pump) {
+        let Some(link) = pump.link.as_deref() else { return };
+        let token = pump.client.token.as_ref().and_then(|slot| slot.lock().ok()?.take());
+        if let Some(token) = token {
+            pump.client.token = None;
+            match token {
+                Ok(token) => {
+                    if let Some(server) = pump.server.as_deref() {
+                        let device_class = crate::net::device_class(&crate::profile::get().name);
+                        info!("Комнаты: id_token получен, вход в службу");
+                        link.connect_service(server.service.clone(), with_debug_account(token), device_class);
+                    }
+                }
+                Err(error) => {
+                    let text = match error {
+                        TokenError::SignInRequired => {
+                            pump.auth.write(AuthRequest::Rejected);
+                            "SIGN IN WITH GOOGLE AGAIN".to_string()
                         }
-                    }
-                    let sent = match session.as_mut() {
-                        Some(open) => write(&mut open.send, &packet).await,
-                        None => Err(()),
+                        TokenError::Unavailable(error) => {
+                            warn!("Комнаты: id_token не получен: {error}");
+                            crate::google_auth::NO_CONNECTION.to_string()
+                        }
                     };
-                    if sent.is_err() {
-                        session = None;
-                        frames = None;
-                        room = Room::Failed(LOST.into());
-                        publish(&slot, room.clone());
+                    fail(&mut pump, text);
+                    return;
+                }
+            }
+        }
+        while let Some(event) = pump.link.as_deref().and_then(NetLink::poll_service) {
+            service_event(&mut pump, event);
+        }
+    }
+
+    /// Не вышло: строка на экран мультиплеера. Из меню узел закрывается; в забеге и лобби — своё.
+    fn fail(pump: &mut Pump, text: String) {
+        warn!("Комнаты: {text}");
+        *pump.room = Room::Failed(text);
+        let state = *pump.state.get();
+        if state == GameState::Menu {
+            leave(&mut pump.commands, pump.link.as_deref(), &mut pump.client);
+        } else if state == GameState::Lobby {
+            // Лобби без службы: выход в меню, там видна причина (`menu::open_main`).
+            pump.next.set(GameState::Menu);
+        }
+    }
+
+    fn service_event(pump: &mut Pump, event: ServiceEvent) {
+        match event {
+            ServiceEvent::Welcome => {
+                info!("Комнаты: вход в службу принят");
+                pump.client.welcomed = true;
+                if let (Some(link), Some(server)) = (pump.link.as_deref(), pump.server.as_deref()) {
+                    if let Some((_, relay)) = server.relay_config() {
+                        link.add_relay(relay);
+                    }
+                    if let Some(packet) = pump.client.pending.take() {
+                        link.send_service(packet);
                     }
                 }
-                Event::Frame(Some(packet)) => {
-                    room = apply(room, packet);
-                    publish(&slot, room.clone());
+            }
+            ServiceEvent::Refused(error) => {
+                if error == ServiceError::SignInRequired {
+                    pump.auth.write(AuthRequest::Rejected);
                 }
-                Event::Frame(None) => {
-                    session = None;
-                    frames = None;
-                    if !matches!(room, Room::Idle | Room::Failed(_)) {
-                        room = Room::Failed(LOST.into());
-                        publish(&slot, room.clone());
-                    }
+                fail(pump, service_error(error).into());
+            }
+            ServiceEvent::Unreachable(reason) => {
+                warn!("Комнаты: служба недоступна: {reason}");
+                fail(pump, NO_SERVER.into());
+            }
+            ServiceEvent::Closed(reason) => {
+                pump.client.welcomed = false;
+                if matches!(*pump.state.get(), GameState::Playing | GameState::Paused | GameState::GameOver) {
+                    // Забег идёт по уже открытым соединениям.
+                    warn!("Комнаты: связь со службой потеряна ({reason}), забег идёт дальше");
+                    return;
                 }
-                Event::Alive => {
-                    if let (Some(open), Room::InRoom { player, host, epoch, .. }) = (&session, &room)
-                        && player == host
-                        && let Ok(datagram) = postcard::to_stdvec(&ServiceDatagram::Alive { epoch: *epoch })
-                    {
-                        let _ = open.connection.send_datagram(datagram.into());
-                    }
+                warn!("Комнаты: связь со службой потеряна ({reason})");
+                fail(pump, LOST.into());
+            }
+            ServiceEvent::Frame(frame) => service_frame(pump, frame),
+        }
+    }
+
+    fn service_frame(pump: &mut Pump, frame: FromService) {
+        match frame {
+            FromService::Welcome => {}
+            FromService::RoomJoined { code, player, difficulty, quick, epoch, host, host_addr, .. } => {
+                joined(pump, code, player, difficulty, quick, epoch, host, &host_addr);
+            }
+            FromService::HostChanged { epoch, player: new_host, .. } => {
+                // Смена хоста — `room-server` 4.x: пока забег кончается, как при прямом подключении.
+                warn!("Комнаты: служба назначила нового хоста {new_host} (эпоха {epoch}); смены хоста в игре ещё нет");
+                if let Room::InRoom { host, epoch: current, .. } = &mut *pump.room {
+                    *host = new_host;
+                    *current = epoch;
                 }
+            }
+            FromService::RoomError(error) => {
+                let text = room_error(error).to_string();
+                warn!("Комнаты: {text}");
+                // Соединение со службой остаётся: можно сразу попробовать снова.
+                *pump.room = Room::Failed(text);
+            }
+            FromService::RoomClosed => fail(pump, "THE ROOM WAITED 30 MINUTES AND CLOSED".into()),
+            FromService::Refused(error) => {
+                pump.client.welcomed = false;
+                if matches!(*pump.state.get(), GameState::Playing | GameState::Paused | GameState::GameOver) {
+                    warn!("Комнаты: служба закрыла соединение: {}", service_error(error));
+                    return;
+                }
+                fail(pump, service_error(error).into());
             }
         }
     }
 
-    const LOST: &str = "CONNECTION TO THE SERVER LOST";
-
-    /// Состояние после пакета службы.
-    fn apply(room: Room, packet: FromService) -> Room {
-        match packet {
-            FromService::Welcome => room,
-            FromService::RoomJoined { code, player, difficulty, quick, epoch, host, .. } => {
-                info!("Комнаты: комната {code}, игрок {player}, хост {host}, эпоха {epoch}");
-                Room::InRoom { code, player, host, epoch, quick, difficulty }
-            }
-            FromService::HostChanged { epoch, player: new_host, .. } => match room {
-                Room::InRoom { code, player, quick, difficulty, .. } => {
-                    info!("Комнаты: новый хост {new_host}, эпоха {epoch}");
-                    Room::InRoom { code, player, host: new_host, epoch, quick, difficulty }
-                }
-                other => other,
-            },
-            FromService::RoomError(error) => Room::Failed(room_error(error).into()),
-            FromService::RoomClosed => Room::Failed("THE ROOM WAITED 30 MINUTES AND CLOSED".into()),
-            FromService::Refused(error) => Room::Failed(service_error(error).into()),
+    /// Игрок в комнате: хост ждёт игроков, клиент соединяется с хостом; оба — в лобби.
+    #[allow(clippy::too_many_arguments)]
+    fn joined(pump: &mut Pump, code: String, player: u8, difficulty: u8, quick: bool, epoch: u16, host: u8, host_addr: &[u8]) {
+        let Some(link) = pump.link.as_deref() else { return };
+        info!("Комнаты: комната {code}, игрок {player}, хост {host}, эпоха {epoch}, быстрая {quick}");
+        if *pump.state.get() != GameState::Menu || *pump.role != NetRole::Offline {
+            warn!("Комнаты: RoomJoined не в меню — пропущен");
+            return;
         }
+        link.set_epoch(epoch);
+        if player == host {
+            pump.commands.insert_resource(NetRole::Host);
+            *pump.session = Session::default();
+            pump.session.me = Some(player);
+            pump.session.status = NetStatus::Waiting;
+            link.set_alive(Some(epoch));
+            // Сложность забега — комнаты: в быстрой игре по ней собирались.
+            if let Some(level) = crate::difficulty::Difficulty::ALL.get(difficulty as usize) {
+                pump.settings.difficulty = *level;
+            }
+        } else {
+            let Ok(addr) = postcard::from_bytes::<EndpointAddr>(host_addr) else {
+                fail(pump, "THE SERVER SENT A BAD HOST ADDRESS".into());
+                return;
+            };
+            info!("Комнаты: соединение с хостом {}", crate::net::link::describe(&addr));
+            pump.commands.insert_resource(NetRole::Client);
+            *pump.session = Session::default();
+            pump.session.seat = Some(player);
+            pump.session.status = NetStatus::Waiting;
+            link.connect(addr);
+        }
+        *pump.room = Room::InRoom { code, player, host, epoch, quick, difficulty };
+        pump.next.set(GameState::Lobby);
     }
 
-    fn room_error(error: RoomError) -> &'static str {
+    pub fn room_error(error: RoomError) -> &'static str {
         match error {
             RoomError::NotFound => "ROOM NOT FOUND",
             RoomError::Full => "THE ROOM IS FULL",
@@ -329,7 +471,7 @@ mod link {
         }
     }
 
-    fn service_error(error: ServiceError) -> &'static str {
+    pub fn service_error(error: ServiceError) -> &'static str {
         match error {
             ServiceError::WrongVersion => "UPDATE THE GAME TO PLAY ONLINE",
             ServiceError::SignInRequired => "SIGN IN WITH GOOGLE AGAIN",
@@ -337,87 +479,5 @@ mod link {
             ServiceError::Replaced => "SIGNED IN ON ANOTHER DEVICE",
             ServiceError::BadRequest => "THE SERVER REJECTED THE REQUEST",
         }
-    }
-
-    async fn write(send: &mut SendStream, packet: &ToService) -> Result<(), ()> {
-        let frame = encode_frame(packet).map_err(|_| ())?;
-        send.write_all(&frame).await.map_err(|_| ())
-    }
-
-    async fn read_frame(recv: &mut RecvStream) -> Option<FromService> {
-        let mut length = [0u8; 4];
-        recv.read_exact(&mut length).await.ok()?;
-        let length = u32::from_le_bytes(length) as usize;
-        if length > MAX_FRAME {
-            return None;
-        }
-        let mut body = vec![0u8; length];
-        recv.read_exact(&mut body).await.ok()?;
-        decode(&body).ok()
-    }
-
-    /// Свежий `id_token`, свой узел iroh, соединение и `Hello`. Ответ — `Welcome` или причина отказа.
-    async fn connect() -> Result<(Session, mpsc::UnboundedReceiver<FromService>), String> {
-        let Some((service_id, service_addr)) = super::server_text().as_deref().and_then(parse_server) else {
-            return Err("BAD SERVER ADDRESS".into());
-        };
-        let id_token = match tokio::task::spawn_blocking(crate::google_auth::fresh_id_token).await {
-            Ok(Ok(token)) => token,
-            Ok(Err(TokenError::SignInRequired)) => return Err("SIGN IN WITH GOOGLE AGAIN".into()),
-            Ok(Err(TokenError::Unavailable(error))) => {
-                warn!("Комнаты: id_token не получен: {error}");
-                return Err("NO CONNECTION TO GOOGLE".into());
-            }
-            Err(_) => return Err("NO CONNECTION TO GOOGLE".into()),
-        };
-        let transport = QuicTransportConfig::builder()
-            .keep_alive_interval(Duration::from_secs(10))
-            .max_idle_timeout(Duration::from_secs(30).try_into().ok())
-            .build();
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .transport_config(transport)
-            .bind()
-            .await
-            .map_err(|error| {
-                warn!("Комнаты: узел не поднят: {error}");
-                "NETWORK DID NOT START".to_string()
-            })?;
-        let target = EndpointAddr::new(service_id).with_ip_addr(service_addr);
-        let no_server = |error: String| {
-            warn!("Комнаты: служба {service_addr} недоступна: {error}");
-            "NO CONNECTION TO THE SERVER".to_string()
-        };
-        let connection = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(target, ROOMS_ALPN))
-            .await
-            .map_err(|_| no_server("5 с без ответа".into()))?
-            .map_err(|error| no_server(error.to_string()))?;
-        let (mut send, mut recv) = connection.open_bi().await.map_err(|error| no_server(error.to_string()))?;
-        let device_class = crate::net::device_class(&crate::profile::get().name);
-        let hello = ToService::Hello {
-            protocol: PROTOCOL,
-            id_token,
-            device_class,
-            addr: postcard::to_stdvec(&endpoint.addr()).unwrap_or_default(),
-        };
-        write(&mut send, &hello).await.map_err(|_| no_server("Hello не ушёл".into()))?;
-        let welcome = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut recv))
-            .await
-            .map_err(|_| no_server("нет ответа на Hello".into()))?;
-        match welcome {
-            Some(FromService::Welcome) => {}
-            Some(FromService::Refused(error)) => return Err(service_error(error).into()),
-            other => return Err(no_server(format!("ответ на Hello: {other:?}"))),
-        }
-        info!("Комнаты: вход в службу {service_addr} принят");
-        let (incoming, frames) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(packet) = read_frame(&mut recv).await {
-                if incoming.send(packet).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok((Session { _endpoint: endpoint, connection, send }, frames))
     }
 }

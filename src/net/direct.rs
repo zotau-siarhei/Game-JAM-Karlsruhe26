@@ -104,6 +104,8 @@ pub struct Session {
     pub session_token: u64,
     /// Клиент: соединение с хостом.
     pub host: Option<PeerId>,
+    /// Клиент в комнате службы: своё место от службы, его просим у хоста в `Hello`.
+    pub seat: Option<u8>,
     /// Хост: соединения, ещё не приславшие `Hello`, и когда открыты.
     pending: HashMap<PeerId, Instant>,
 }
@@ -228,17 +230,20 @@ fn handshake(
                 warn!("Сеть: нет соединения с {}: {reason}", describe(&addr));
                 session.status = NetStatus::Failed("NO CONNECTION TO THE HOST".into());
             }
-            LinkEvent::Connected { peer, remote } => match *role {
-                NetRole::Host => {
+            LinkEvent::Connected { peer, remote, outgoing } => match *role {
+                NetRole::Host if !outgoing => {
                     info!("Сеть: входящее соединение от {}", remote.fmt_short());
                     session.pending.insert(peer, Instant::now());
                 }
-                _ => {
+                NetRole::Client if outgoing => {
                     session.host = Some(peer);
                     let name = records.table(settings.difficulty).last_name.clone();
                     let device_class = super::device_class(&crate::profile::get().name);
-                    link.send(peer, &Control::Hello { protocol: protocol(), name, device_class });
+                    let player = session.seat;
+                    link.send(peer, &Control::Hello { protocol: protocol(), name, device_class, player });
                 }
+                // Чужое соединение: клиенту никто не звонит, хост никому не звонит сам.
+                _ => link.disconnect(peer, "unexpected"),
             },
             LinkEvent::Packet(packet) => {
                 if packet.channel != super::protocol::play::Channel::Control {
@@ -272,7 +277,7 @@ fn handshake(
                     session.host = None;
                     if session.status == NetStatus::Joined {
                         warn!("Сеть: связь с хостом потеряна ({reason})");
-                        session.status = NetStatus::Failed("СВЯЗЬ С ХОСТОМ ПОТЕРЯНА".into());
+                        session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
                     }
                 }
             }
@@ -300,7 +305,7 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
         }
         return Some(control);
     }
-    let Control::Hello { protocol: theirs, name, device_class } = control else {
+    let Control::Hello { protocol: theirs, name, device_class, player: seat } = control else {
         refuse(link, peer, Refusal::BadRequest);
         return None;
     };
@@ -314,7 +319,10 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
         refuse(link, peer, Refusal::RunInProgress);
         return None;
     }
-    let Some(player) = (1..MAX_PLAYERS).find(|number| session.players.values().all(|taken| taken.player != *number)) else {
+    let free = |number: &u8| session.players.values().all(|taken| taken.player != *number);
+    // Место от службы комнат, если свободно; иначе — первое свободное.
+    let wanted = seat.filter(|number| (1..MAX_PLAYERS).contains(number) && free(number));
+    let Some(player) = wanted.or_else(|| (1..MAX_PLAYERS).find(free)) else {
         info!("Сеть: отказ «{name}»: уже {MAX_PLAYERS} игрока");
         refuse(link, peer, Refusal::Full);
         return None;
@@ -353,10 +361,10 @@ fn client_control(session: &mut Session, control: Control) -> Option<Control> {
 /// Причина отказа для игрока.
 pub fn refusal_text(reason: Refusal) -> &'static str {
     match reason {
-        Refusal::WrongVersion => "Другая версия игры",
-        Refusal::Full => "Игра заполнена",
-        Refusal::RunInProgress => "Забег уже идёт",
-        Refusal::BadRequest => "Хост не понял запрос",
+        Refusal::WrongVersion => "Another game version",
+        Refusal::Full => "The game is full",
+        Refusal::RunInProgress => "The run has already started",
+        Refusal::BadRequest => "The host did not understand the request",
     }
 }
 

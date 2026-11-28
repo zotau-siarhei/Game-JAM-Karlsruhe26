@@ -1,10 +1,11 @@
 //! Сервер Space Guard (`openspec/changes/room-server`): служба комнат и ретранслятор в одном процессе.
 //!
 //! - `space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС]
-//!   [--quic АДРЕС] [--google-client ID]… [--no-relay]` — служба комнат (UDP 7447) и ретранслятор
+//!   [--quic АДРЕС] [--google-client ID]… [--no-relay] [--debug-accounts]` — служба комнат (UDP 7447) и ретранслятор
 //!   (TCP 443, UDP 7842). Каталог данных по умолчанию `/var/lib/space-guard`: ключ службы
 //!   `service.key` (создаётся при первом запуске), сертификат ретранслятора `relay.pem`/`relay.key`,
 //!   клиенты Google игры — `google-clients.txt` (по строке) или `--google-client`.
+//!   `--debug-accounts` — только для отладки двух копий одного аккаунта (`google_id::DebugAccounts`).
 //! - `space_guard_server make-root ПАПКА` — свой корень сертификатов (хранить вне сервера).
 //! - `space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]` — сертификат ретранслятора на IP.
 //! - `space_guard_server check-account [путь/account.json]` — берёт вход игры с этого компьютера,
@@ -40,7 +41,7 @@ const SERVICE_KEY: &str = "service.key";
 const GOOGLE_CLIENTS: &str = "google-clients.txt";
 
 const USAGE: &str = "использование:
-  space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС] [--quic АДРЕС] [--google-client ID]... [--no-relay]
+  space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС] [--quic АДРЕС] [--google-client ID]... [--no-relay] [--debug-accounts]
   space_guard_server make-root ПАПКА
   space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]
   space_guard_server check-account [путь/account.json]
@@ -160,6 +161,8 @@ fn run(args: &[String]) -> Result<(), String> {
         quic: address(args, "--quic", "0.0.0.0:7842")?,
     };
     let no_relay = args.iter().any(|arg| arg == "--no-relay");
+    // Только для отладки: две копии игры одного аккаунта — разные игроки (`google_id::DebugAccounts`).
+    let debug_accounts = args.iter().any(|arg| arg == "--debug-accounts");
 
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
     runtime.block_on(async move {
@@ -181,7 +184,15 @@ fn run(args: &[String]) -> Result<(), String> {
         let endpoint = service::start(service::ServiceConfig {
             secret_key,
             bind: service_addr,
-            verifier: Arc::new(google_id::Google::new(clients.clone())),
+            verifier: {
+                let google: Arc<dyn google_id::Verify> = Arc::new(google_id::Google::new(clients.clone()));
+                if debug_accounts {
+                    tracing::warn!("ОТЛАДКА: --debug-accounts — id_token#метка считается отдельным игроком; не для выкладки");
+                    Arc::new(google_id::DebugAccounts(google))
+                } else {
+                    google
+                }
+            },
             allowed,
             relay_bytes,
         })

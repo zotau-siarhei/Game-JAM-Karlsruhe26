@@ -11,6 +11,14 @@
 //!
 //! Поток Bevy только кладёт команды в канал и забирает события ([`NetLink::poll`]) — сеть кадр
 //! не держит. Каналы — `tokio::sync::mpsc`: отправка и `try_recv` у них синхронные.
+//!
+//! В режиме комнаты тот же узел держит и соединение со службой комнат (ALPN `space-guard/rooms/1`):
+//! [`NetLink::connect_service`], [`NetLink::send_service`], события — [`NetLink::poll_service`].
+//! Ретранслятор пускает только узлы, вошедшие в службу, поэтому соединение со службой и забег идут
+//! с одного ключа. Свой ретранслятор узел получает после `Welcome` ([`NetLink::add_relay`]): иначе
+//! первая попытка к ретранслятору получила бы отказ и следующая ждала бы до 16 с. Пока узел хост,
+//! сетевой поток сам шлёт службе `Alive` раз в 0,5 с ([`NetLink::set_alive`]) и `UpdateAddr`, когда
+//! адрес узла меняется. Путь каждого соединения (ретранслятор или прямой) и RTT — в лог раз в 10 с.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,11 +30,14 @@ use bevy::log::warn;
 use bevy::prelude::Resource;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
 use iroh::tls::CaTlsConfig;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey, Watcher};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::protocol::play::{Channel, Header, MAX_DATAGRAM, MAX_FRAME, PLAY_ALPN, Packet, decode_body, stream_frame};
+use super::protocol::{
+    DeviceClass, FromService, PROTOCOL, ROOMS_ALPN, ServiceDatagram, ServiceError, ToService, encode_frame,
+};
 use super::sim::{NetSim, SimRng};
 
 /// Keep-alive: NAT держит запись UDP 30–120 с.
@@ -35,6 +46,14 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Соединение и открытие потоков.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ответ службы на `Hello`: она проверяет `id_token` (ключи Google могут скачиваться).
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Keep-alive соединения со службой: NAT держит запись UDP 30–120 с.
+const SERVICE_KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// `Alive` хоста службе.
+const ALIVE_EVERY: Duration = Duration::from_millis(500);
+/// Путь соединений и RTT — в лог.
+const PATH_LOG_EVERY: Duration = Duration::from_secs(10);
 
 /// Номер собеседника в этом `NetLink` (не номер игрока): с 1, не повторяется.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -92,15 +111,35 @@ pub enum LinkEvent {
     Failed(String),
     /// Исходящее соединение не удалось.
     ConnectFailed { addr: EndpointAddr, reason: String },
-    /// Соединение открыто, потоки готовы.
-    Connected { peer: PeerId, remote: EndpointId },
+    /// Соединение открыто, потоки готовы. `outgoing` — его открыли мы (`connect`).
+    Connected { peer: PeerId, remote: EndpointId, outgoing: bool },
     Packet(Received),
     /// Соединение закрыто (собеседником, нами или по таймауту).
     Disconnected { peer: PeerId, reason: String },
 }
 
+/// Что случилось с соединением со службой комнат.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServiceEvent {
+    /// Служба приняла `Hello`: вход проверен.
+    Welcome,
+    /// Пакет службы после `Welcome`.
+    Frame(FromService),
+    /// Служба отказала до `Welcome` (другая версия, вход не принят, занята).
+    Refused(ServiceError),
+    /// Службы не достучаться: нет ответа за 5 с или соединение не открылось.
+    Unreachable(String),
+    /// Соединение со службой закрыто после `Welcome`.
+    Closed(String),
+}
+
 enum Command {
     Connect(EndpointAddr),
+    ConnectService { addr: EndpointAddr, id_token: String, device_class: DeviceClass },
+    SendService(ToService),
+    /// Эпоха хоста для `Alive`; `None` — не хост.
+    Alive(Option<u16>),
+    AddRelay(RelayConfig),
     /// Эпоха — на момент вызова `send`, а не обработки команды.
     Send { peer: PeerId, channel: Channel, kind: u8, epoch: u16, body: Vec<u8> },
     Disconnect { peer: PeerId, reason: String },
@@ -136,6 +175,7 @@ impl Shared {
 pub struct NetLink {
     commands: mpsc::UnboundedSender<Command>,
     events: Mutex<mpsc::UnboundedReceiver<LinkEvent>>,
+    service_events: Mutex<mpsc::UnboundedReceiver<ServiceEvent>>,
     shared: Arc<Shared>,
 }
 
@@ -144,18 +184,50 @@ impl NetLink {
     pub fn start(config: LinkConfig) -> Result<NetLink, String> {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (events, outbox) = mpsc::unbounded_channel();
+        let (service_events, service_outbox) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared { epoch: AtomicU16::new(0), sim: Mutex::new((config.sim, SimRng::from_clock())) });
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("net-link".into())
             .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(run(config, inbox, events, thread_shared)),
+                Ok(runtime) => runtime.block_on(run(config, inbox, events, service_events, thread_shared)),
                 Err(error) => {
                     let _ = events.send(LinkEvent::Failed(format!("рантайм сети: {error}")));
                 }
             })
             .map_err(|error| format!("поток сети: {error}"))?;
-        Ok(NetLink { commands, events: Mutex::new(outbox), shared })
+        Ok(NetLink {
+            commands,
+            events: Mutex::new(outbox),
+            service_events: Mutex::new(service_outbox),
+            shared,
+        })
+    }
+
+    /// Соединиться со службой комнат с этого узла: `Hello` со свежим `id_token` и адресом узла.
+    /// Ответ — [`ServiceEvent::Welcome`], отказ или «недоступна».
+    pub fn connect_service(&self, addr: EndpointAddr, id_token: String, device_class: DeviceClass) {
+        let _ = self.commands.send(Command::ConnectService { addr, id_token, device_class });
+    }
+
+    /// Пакет службе комнат; без соединения с ней не уходит.
+    pub fn send_service(&self, packet: ToService) {
+        let _ = self.commands.send(Command::SendService(packet));
+    }
+
+    /// Хост комнаты с эпохой `epoch`: сетевой поток шлёт службе `Alive` раз в 0,5 с. `None` — не хост.
+    pub fn set_alive(&self, epoch: Option<u16>) {
+        let _ = self.commands.send(Command::Alive(epoch));
+    }
+
+    /// Свой ретранслятор: соединения идут через него сразу, а прямой путь подхватывается в фоне.
+    pub fn add_relay(&self, relay: RelayConfig) {
+        let _ = self.commands.send(Command::AddRelay(relay));
+    }
+
+    /// Следующее событие службы комнат или `None`.
+    pub fn poll_service(&self) -> Option<ServiceEvent> {
+        self.service_events.lock().ok()?.try_recv().ok()
     }
 
     /// Соединиться с узлом.
@@ -242,6 +314,7 @@ struct Opened {
     connection: Connection,
     control: (SendStream, RecvStream),
     events: (SendStream, RecvStream),
+    outgoing: bool,
 }
 
 /// Первый байт потока — какой это канал: порядок прихода потоков не важен.
@@ -274,10 +347,20 @@ async fn bind(config: &LinkConfig) -> Result<Endpoint, String> {
     builder.bind().await.map_err(|error| error.to_string())
 }
 
+/// Соединение со службой комнат после `Welcome`.
+struct Service {
+    connection: Connection,
+    writer: mpsc::UnboundedSender<ToService>,
+    writer_task: tokio::task::JoinHandle<()>,
+    /// Адрес узла, последним отправленный службе.
+    sent_addr: Vec<u8>,
+}
+
 async fn run(
     config: LinkConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<LinkEvent>,
+    service_events: mpsc::UnboundedSender<ServiceEvent>,
     shared: Arc<Shared>,
 ) {
     let endpoint = match bind(&config).await {
@@ -287,16 +370,48 @@ async fn run(
             return;
         }
     };
-    // Адрес узла: сразу и при каждой смене.
+    // Адрес узла: сразу и при каждой смене — игре и службе комнат.
     let mut addr_watch = endpoint.watch_addr();
     let addr_events = events.clone();
+    let (addr_tx, mut addr_rx) = mpsc::unbounded_channel::<EndpointAddr>();
     tokio::spawn(async move {
         loop {
-            if addr_events.send(LinkEvent::Addr(addr_watch.get())).is_err() || addr_watch.updated().await.is_err() {
+            let addr = addr_watch.get();
+            let _ = addr_tx.send(addr.clone());
+            if addr_events.send(LinkEvent::Addr(addr)).is_err() || addr_watch.updated().await.is_err() {
                 break;
             }
         }
     });
+    // Свой ретранслятор: подключён ли узел или ретранслятор отказал (вход в службу не пройден).
+    let mut relays = endpoint.home_relay_status();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        loop {
+            let status: Vec<String> = relays
+                .get()
+                .iter()
+                .map(|relay| match (relay.is_connected(), relay.auth_denied_reason()) {
+                    (true, _) => format!("{} подключён", relay.url()),
+                    (false, Some(reason)) => format!("{} отказ: {reason}", relay.url()),
+                    (false, None) => format!("{} нет связи", relay.url()),
+                })
+                .collect();
+            let line = status.join(", ");
+            if !line.is_empty() && line != last {
+                bevy::log::info!("Сеть: ретранслятор {line}");
+                last = line;
+            }
+            if relays.updated().await.is_err() {
+                break;
+            }
+        }
+    });
+    let (service_tx, mut service_rx) = mpsc::unbounded_channel::<(Connection, SendStream, RecvStream)>();
+    let mut service: Option<Service> = None;
+    let mut alive_epoch: Option<u16> = None;
+    let mut alive = tokio::time::interval(ALIVE_EVERY);
+    alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<Opened>();
     let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<PeerId>();
     if config.accept {
@@ -326,6 +441,34 @@ async fn run(
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
+                    Command::ConnectService { addr, id_token, device_class } => {
+                        if let Some(old) = service.take() {
+                            old.connection.close(0u32.into(), b"reconnect");
+                        }
+                        let endpoint = endpoint.clone();
+                        let service_tx = service_tx.clone();
+                        let service_events = service_events.clone();
+                        tokio::spawn(async move {
+                            match open_service(&endpoint, addr, id_token, device_class).await {
+                                Ok(opened) => {
+                                    let _ = service_tx.send(opened);
+                                }
+                                Err(event) => {
+                                    let _ = service_events.send(event);
+                                }
+                            }
+                        });
+                    }
+                    Command::SendService(packet) => {
+                        if let Some(open) = &service {
+                            let _ = open.writer.send(packet);
+                        }
+                    }
+                    Command::Alive(epoch) => alive_epoch = epoch,
+                    Command::AddRelay(relay) => {
+                        let url = relay.url.clone();
+                        endpoint.insert_relay(url, Arc::new(relay)).await;
+                    }
                     Command::Connect(addr) => {
                         let endpoint = endpoint.clone();
                         let opened_tx = opened_tx.clone();
@@ -377,16 +520,124 @@ async fn run(
                 let peer = PeerId(next_peer);
                 next_peer += 1;
                 let remote = opened.connection.remote_id();
-                let _ = events.send(LinkEvent::Connected { peer, remote });
+                let outgoing = opened.outgoing;
+                let _ = events.send(LinkEvent::Connected { peer, remote, outgoing });
                 peers.insert(peer, start_peer(peer, opened, &events, &shared, gone_tx.clone()));
             }
             Some(peer) = gone_rx.recv() => {
                 peers.remove(&peer);
             }
+            Some((connection, send, recv)) = service_rx.recv() => {
+                let sent_addr = postcard::to_stdvec(&endpoint.addr()).unwrap_or_default();
+                service = Some(start_service(connection, send, recv, &service_events, sent_addr));
+                let _ = service_events.send(ServiceEvent::Welcome);
+            }
+            Some(addr) = addr_rx.recv() => {
+                if let Some(open) = service.as_mut()
+                    && let Ok(bytes) = postcard::to_stdvec(&addr)
+                    && bytes != open.sent_addr
+                {
+                    open.sent_addr = bytes.clone();
+                    let _ = open.writer.send(ToService::UpdateAddr { addr: bytes });
+                }
+            }
+            _ = alive.tick() => {
+                if let (Some(epoch), Some(open)) = (alive_epoch, &service)
+                    && open.connection.close_reason().is_none()
+                    && let Ok(datagram) = postcard::to_stdvec(&ServiceDatagram::Alive { epoch })
+                {
+                    let _ = open.connection.send_datagram(datagram.into());
+                }
+            }
         }
     }
-    // `NetLink` удалён: собеседники узнают о закрытии сразу, а не по таймауту.
+    // `NetLink` удалён: последние пакеты службе (`Leave`) дописываются, собеседники узнают о
+    // закрытии сразу, а не по таймауту.
+    if let Some(open) = service.take() {
+        drop(open.writer);
+        let _ = tokio::time::timeout(Duration::from_millis(500), open.writer_task).await;
+        open.connection.close(0u32.into(), b"left");
+    }
     endpoint.close().await;
+}
+
+/// Соединение со службой: поток кадров, `Hello` со свежим `id_token`, ответ `Welcome` или отказ.
+async fn open_service(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    id_token: String,
+    device_class: DeviceClass,
+) -> Result<(Connection, SendStream, RecvStream), ServiceEvent> {
+    let unreachable = |error: String| ServiceEvent::Unreachable(error);
+    let options = iroh::endpoint::ConnectOptions::new().with_transport_config(
+        QuicTransportConfig::builder()
+            .keep_alive_interval(SERVICE_KEEP_ALIVE)
+            .max_idle_timeout(IDLE_TIMEOUT.try_into().ok())
+            .build(),
+    );
+    let connection = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        endpoint.connect_with_opts(addr, ROOMS_ALPN, options).await.map_err(|error| error.to_string())?.await.map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| unreachable("5 с без ответа".into()))?
+    .map_err(unreachable)?;
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|error| unreachable(error.to_string()))?;
+    let hello = ToService::Hello {
+        protocol: PROTOCOL,
+        id_token,
+        device_class,
+        addr: postcard::to_stdvec(&endpoint.addr()).unwrap_or_default(),
+    };
+    let frame = encode_frame(&hello).map_err(|error| unreachable(error.to_string()))?;
+    send.write_all(&frame).await.map_err(|error| unreachable(error.to_string()))?;
+    let reply = tokio::time::timeout(WELCOME_TIMEOUT, read_service_frame(&mut recv))
+        .await
+        .map_err(|_| unreachable("нет ответа на Hello".into()))?;
+    match reply {
+        Some(FromService::Welcome) => Ok((connection, send, recv)),
+        Some(FromService::Refused(error)) => Err(ServiceEvent::Refused(error)),
+        other => Err(unreachable(format!("ответ на Hello: {other:?}"))),
+    }
+}
+
+/// Кадр службы: длина `u32` LE и пакет. `None` — поток закрыт или кадр не разобран.
+async fn read_service_frame(recv: &mut RecvStream) -> Option<FromService> {
+    let bytes = read_frame(recv).await?;
+    super::protocol::decode(&bytes).ok()
+}
+
+/// Писатель и читатель соединения со службой.
+fn start_service(
+    connection: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    service_events: &mpsc::UnboundedSender<ServiceEvent>,
+    sent_addr: Vec<u8>,
+) -> Service {
+    let (writer, mut queue) = mpsc::unbounded_channel::<ToService>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(packet) = queue.recv().await {
+            let Ok(frame) = encode_frame(&packet) else { continue };
+            if send.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
+        // Очередь закрыта: `NetLink` удалён. Дописать и дождаться, пока служба прочтёт.
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(400), send.stopped()).await;
+    });
+    let events = service_events.clone();
+    let watched = connection.clone();
+    tokio::spawn(async move {
+        while let Some(packet) = read_service_frame(&mut recv).await {
+            if events.send(ServiceEvent::Frame(packet)).is_err() {
+                return;
+            }
+        }
+        let reason = watched.closed().await.to_string();
+        let _ = events.send(ServiceEvent::Closed(reason));
+    });
+    Service { connection, writer, writer_task, sent_addr }
 }
 
 /// Исходящее соединение: два потока с метками.
@@ -396,7 +647,7 @@ async fn open_streams(endpoint: &Endpoint, addr: EndpointAddr) -> Result<Opened,
     control.0.write_all(&[TAG_CONTROL]).await.map_err(|error| error.to_string())?;
     let mut events = connection.open_bi().await.map_err(|error| error.to_string())?;
     events.0.write_all(&[TAG_EVENTS]).await.map_err(|error| error.to_string())?;
-    Ok(Opened { connection, control, events })
+    Ok(Opened { connection, control, events, outgoing: true })
 }
 
 /// Входящее соединение: два потока, канал — по метке.
@@ -415,7 +666,7 @@ async fn accept_streams(incoming: iroh::endpoint::Incoming) -> Result<Opened, St
         }
     }
     match (control, events) {
-        (Some(control), Some(events)) => Ok(Opened { connection, control, events }),
+        (Some(control), Some(events)) => Ok(Opened { connection, control, events, outgoing: false }),
         _ => Err("нет потока «Управление» или «События»".into()),
     }
 }
@@ -428,7 +679,7 @@ fn start_peer(
     shared: &Arc<Shared>,
     gone: mpsc::UnboundedSender<PeerId>,
 ) -> Peer {
-    let Opened { connection, control: (control_send, control_recv), events: (events_send, events_recv) } = opened;
+    let Opened { connection, control: (control_send, control_recv), events: (events_send, events_recv), .. } = opened;
     let control = spawn_writer(control_send, Some(connection.clone()));
     let events_writer = spawn_writer(events_send, None);
     spawn_stream_reader(peer, Channel::Control, control_recv, events.clone(), shared.clone());
@@ -441,7 +692,38 @@ fn start_peer(
         let _ = gone.send(peer);
         let _ = closed_events.send(LinkEvent::Disconnected { peer, reason });
     });
+    spawn_path_log(peer, connection.clone());
     Peer { connection, control, events: events_writer, seq: [1; 3] }
+}
+
+/// Путь соединения в лог: через 2 с после открытия, затем раз в 10 с и при смене пути.
+fn spawn_path_log(peer: PeerId, connection: Connection) {
+    tokio::spawn(async move {
+        let mut last: Option<bool> = None;
+        let mut since_log = Duration::MAX;
+        let step = Duration::from_secs(2);
+        loop {
+            tokio::select! {
+                _ = connection.closed() => break,
+                _ = tokio::time::sleep(step) => {}
+            }
+            since_log = since_log.saturating_add(step);
+            let paths = connection.paths();
+            let Some(selected) = paths.iter().find(|path| path.is_selected()) else { continue };
+            let relay = selected.is_relay();
+            if last != Some(relay) || since_log >= PATH_LOG_EVERY {
+                let kind = if relay { "ретранслятор" } else { "прямой" };
+                let others = paths.len().saturating_sub(1);
+                bevy::log::info!(
+                    "Сеть: путь к собеседнику {}: {kind}, RTT {} мс (ещё путей: {others})",
+                    peer.0,
+                    selected.rtt().as_millis()
+                );
+                last = Some(relay);
+                since_log = Duration::ZERO;
+            }
+        }
+    });
 }
 
 /// Писатель потока: кадры по порядку, каждый не раньше своего `at` (имитация задержки) и не раньше
@@ -641,7 +923,7 @@ mod tests {
     #[test]
     fn три_канала_в_обе_стороны() {
         let (host, to_client, client, to_host) = pair();
-        let hello = Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer };
+        let hello = Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer, player: None };
         client.send(to_host, &hello);
         let got = packet(&host);
         assert_eq!((got.peer, got.channel), (to_client, Channel::Control));

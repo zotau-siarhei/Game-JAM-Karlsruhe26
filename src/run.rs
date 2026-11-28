@@ -176,6 +176,8 @@ pub(crate) struct Death {
 #[derive(Resource, Default)]
 struct RunResult {
     seconds: f32,
+    /// Игроков в сетевом забеге (1 — одиночный): рекорд с «×N».
+    players: u8,
     /// Место в таблице рекордов, считая с нуля. `None` — не попал.
     place: Option<usize>,
     /// Имя, которое игрок набирает. `None` — имя уже сохранено или результат не попал в таблицу.
@@ -263,7 +265,7 @@ const KEY_SIZE_DP: (f32, f32) = (52.0, 40.0);
 const COMPACT_GAP: f32 = 8.0;
 
 /// Кнопка экрана, которую нажимают пальцем: клавиша или пункт.
-fn touch_key(
+pub(crate) fn touch_key(
     action: crate::touch::TapAction,
     text: &str,
     width_dp: f32,
@@ -296,7 +298,7 @@ fn touch_key(
 }
 
 /// Экранная клавиатура имени рекорда: ряды букв и цифр, стереть, сохранить.
-fn spawn_keyboard(screen: &mut ChildSpawnerCommands, ui_scale: &UiScale) {
+pub(crate) fn spawn_keyboard(screen: &mut ChildSpawnerCommands, ui_scale: &UiScale, enter: &str) {
     use crate::touch::TapAction;
     let gap = Val::Px(crate::touch::dp_to_ui(6.0, ui_scale));
     screen
@@ -324,7 +326,7 @@ fn spawn_keyboard(screen: &mut ChildSpawnerCommands, ui_scale: &UiScale) {
                         // Последний ряд: стереть и сохранить.
                         if index == KEYBOARD_ROWS.len() - 1 {
                             line.spawn(touch_key(TapAction::Key(KeyCode::Backspace), "DEL", 70.0, ui_scale, Color::WHITE));
-                            line.spawn(touch_key(TapAction::Key(KeyCode::Enter), "SAVE", 90.0, ui_scale, TITLE_COLOR));
+                            line.spawn(touch_key(TapAction::Key(KeyCode::Enter), enter, 90.0, ui_scale, TITLE_COLOR));
                         }
                     });
             }
@@ -345,10 +347,10 @@ impl RecordsTable {
     }
 
     /// Вносит результат в таблицу уровня и записывает её файл. Возвращает занятое место.
-    fn add(&mut self, difficulty: Difficulty, name: &str, seconds: f32) -> Option<usize> {
+    fn add(&mut self, difficulty: Difficulty, name: &str, seconds: f32, players: u8) -> Option<usize> {
         let index = difficulty.index();
         let table = &mut self.tables[index];
-        let place = table.insert(name, f64::from(seconds));
+        let place = table.insert_team(name, f64::from(seconds), players);
         if let Some(path) = self.paths[index].as_deref()
             && let Err(error) = table.save(path)
         {
@@ -729,14 +731,18 @@ fn prepare_result(
     records: Res<RecordsTable>,
     difficulty: Res<RunDifficulty>,
     count: Res<crate::player::PlayerCount>,
+    role: Option<Res<crate::netplay::NetRole>>,
     mut result: ResMut<RunResult>,
     mut placed: MessageWriter<RecordPlaced>,
 ) {
-    // Таблица — уровня сложности этого забега. Забег с ботами (`--players`) в рекорды не пишется.
+    // Таблица — уровня сложности этого забега. Забег с ботами (`--players`) в рекорды не пишется,
+    // сетевой — пишется на каждом устройстве с числом игроков.
     let table = records.table(difficulty.0);
-    let place = if count.team() { None } else { table.place_for(f64::from(survival.0)) };
+    let online = role.is_some_and(|role| role.online());
+    let place = if count.team() && !online { None } else { table.place_for(f64::from(survival.0)) };
     *result = RunResult {
         seconds: survival.0,
+        players: if online { count.0 } else { 1 },
         place,
         entry: place.map(|_| NameEntry::new(&table.last_name)),
         input_delay: GAME_OVER_INPUT_DELAY,
@@ -760,7 +766,8 @@ fn rank_line(place: Option<usize>) -> String {
 
 /// Строка таблицы рекордов.
 pub(crate) fn table_row(place: usize, record: &Record) -> String {
-    format!("{:>2}. {:<5}  {:>7}", place + 1, record.name, format_time(record.seconds as f32))
+    let team = if record.players > 1 { format!("  ×{}", record.players) } else { "   ".to_string() };
+    format!("{:>2}. {:<5}  {:>7}{team}", place + 1, record.name, format_time(record.seconds as f32))
 }
 
 /// Перерисовывает экран конца забега, когда итог изменился: ввод имени или таблица.
@@ -771,8 +778,10 @@ fn draw_game_over(
     difficulty: Res<RunDifficulty>,
     device: Res<InputDevice>,
     ui_scale: Res<UiScale>,
+    role: Option<Res<crate::netplay::NetRole>>,
     old: Query<Entity, With<GameOverScreen>>,
 ) {
+    let online = role.is_some_and(|role| role.online());
     // Устройство сменилось — перерисовать: у касаний своя клавиатура и кнопки.
     if !result.is_changed() && !(device.is_changed() && !old.is_empty()) {
         return;
@@ -813,7 +822,7 @@ fn draw_game_over(
                     }
                 });
             if compact {
-                spawn_keyboard(screen, &ui_scale);
+                spawn_keyboard(screen, &ui_scale, "SAVE");
             } else {
                 screen.spawn(hint_line_touch(
                     "LETTERS, DIGITS, BACKSPACE     ENTER - SAVE",
@@ -848,9 +857,13 @@ fn draw_game_over(
                 })
                 .with_children(|buttons| {
                     use crate::touch::TapAction;
-                    buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), "RESTART", 130.0, &ui_scale, TITLE_COLOR));
+                    if !online {
+                        buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), "RESTART", 130.0, &ui_scale, TITLE_COLOR));
+                    }
                     buttons.spawn(touch_key(TapAction::Key(KeyCode::Escape), "MENU", 130.0, &ui_scale, Color::WHITE));
                 });
+        } else if online {
+            screen.spawn(hint_line("ENTER, ESC - MENU", "{A}, {B} - MENU", 22.0, HINT_COLOR));
         } else {
             screen.spawn(hint_line("ENTER - RESTART     ESC - MENU", "{A} - RESTART     {B} - MENU", 22.0, HINT_COLOR));
         }
@@ -867,6 +880,7 @@ fn game_over_input(
     difficulty: Res<RunDifficulty>,
     mut result: ResMut<RunResult>,
     mut records: ResMut<RecordsTable>,
+    role: Option<Res<crate::netplay::NetRole>>,
     mut world: RunWorld,
 ) {
     if world.transition.busy() {
@@ -893,7 +907,7 @@ fn game_over_input(
         let last = &records.table(difficulty.0).last_name;
         let name = entry.name().or_else(|| keep_last.then(|| last.clone()));
         if let (true, Some(name)) = (enter || escape, name) {
-            result.place = records.add(difficulty.0, &name, result.seconds);
+            result.place = records.add(difficulty.0, &name, result.seconds, result.players);
             result.entry = None;
         } else if result.entry.as_ref() != Some(&entry) {
             result.entry = Some(entry);
@@ -904,9 +918,11 @@ fn game_over_input(
         return;
     }
 
-    if enter {
+    // Сетевой забег заново не начинается: игроки собираются снова через лобби.
+    let online = role.is_some_and(|role| role.online());
+    if enter && !online {
         world.start_run();
-    } else if escape {
+    } else if escape || enter {
         world.open_menu();
     }
 }
@@ -1066,9 +1082,12 @@ mod tests {
         let record = Record {
             name: "IVA".to_string(),
             seconds: 187.25,
+            players: 1,
         };
-        assert_eq!(table_row(0, &record), " 1. IVA     3:07.2");
-        assert_eq!(table_row(9, &record), "10. IVA     3:07.2");
+        assert_eq!(table_row(0, &record), " 1. IVA     3:07.2   ");
+        assert_eq!(table_row(9, &record), "10. IVA     3:07.2   ");
+        let team = Record { players: 2, ..record };
+        assert_eq!(table_row(0, &team), " 1. IVA     3:07.2  ×2");
     }
 
     #[test]
@@ -1149,7 +1168,7 @@ mod tests {
     #[test]
     fn результат_на_лёгкой_не_попадает_в_таблицу_нормальной() {
         let mut records = RecordsTable::default();
-        assert_eq!(records.add(Difficulty::Easy, "IVA", 90.0), Some(0));
+        assert_eq!(records.add(Difficulty::Easy, "IVA", 90.0, 1), Some(0));
         assert_eq!(records.table(Difficulty::Easy).records.len(), 1);
         assert!(records.table(Difficulty::Normal).records.is_empty());
         assert!(records.table(Difficulty::Hard).records.is_empty());
@@ -1161,6 +1180,7 @@ mod tests {
         let record = Record {
             name: "IVA".to_string(),
             seconds: 187.25,
+            players: 1,
         };
         assert_eq!(best_line(Some(&record)).as_deref(), Some("BEST 3:07.2  IVA"));
     }

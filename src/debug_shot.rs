@@ -41,7 +41,8 @@
 //! - `SPACE_GUARD_SCENE=boss` — босс выходит сразу, после посадки встаёт в 26 м от лунохода
 //!   и гибнет: куски корпуса и ноги.
 //! - `SPACE_GUARD_SCENE=gameover` — на 2-й секунде забега луноход гибнет: экран конца забега, ввод
-//!   имени рекорда (с `--touch` или на телефоне — экранная клавиатура).
+//!   имени рекорда (с `--touch` или на телефоне — экранная клавиатура). Секунда — `SPACE_GUARD_DIE_AT`;
+//!   у хоста сетевой игры гибнут все луноходы: конец забега у всех.
 //! - `SPACE_GUARD_SCENE=downed` (с `--players=2`, без `--immortal`) — на 2-й секунде свой луноход
 //!   подбит, бот едет его поднимать; с `SPACE_GUARD_DOWN=bot` подбит бот в 70 м за краем экрана.
 //! - `SPACE_GUARD_MENU=difficulty|settings|records|records-hard|authors|online` — меню сразу открывает
@@ -389,7 +390,8 @@ fn stage_gameover(
     time: Res<Time<Real>>,
     debug: Res<DebugShot>,
     state: Res<State<GameState>>,
-    rover: Query<Entity, (With<Rover>, With<crate::player::LocalPlayer>)>,
+    rover: Query<(Entity, Has<crate::player::LocalPlayer>), With<Rover>>,
+    role: Option<Res<crate::netplay::NetRole>>,
     mut damage: MessageWriter<crate::combat::Damage>,
     mut since: Local<Option<f32>>,
     mut done: Local<bool>,
@@ -397,14 +399,18 @@ fn stage_gameover(
     if *done || debug.scene.as_deref() != Some("gameover") || *state.get() != GameState::Playing {
         return;
     }
+    let at = std::env::var("SPACE_GUARD_DIE_AT").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(2.0);
     let now = time.elapsed_secs();
-    if now - *since.get_or_insert(now) < 2.0 {
+    if now - *since.get_or_insert(now) < at {
         return;
     }
-    if let Ok(target) = rover.single() {
-        *done = true;
-        info!("Сцена gameover: луноход гибнет");
-        damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
+    let host = role.is_some_and(|role| *role == crate::netplay::NetRole::Host);
+    for (target, local) in &rover {
+        if local || host {
+            *done = true;
+            info!("Сцена gameover: луноход гибнет");
+            damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
+        }
     }
 }
 

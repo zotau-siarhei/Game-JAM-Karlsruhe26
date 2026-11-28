@@ -6774,6 +6774,7 @@ dependencies = [
  "objc2-game-controller",
  "postcard",
  "raw-window-handle",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",

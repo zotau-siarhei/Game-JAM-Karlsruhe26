@@ -303,8 +303,10 @@ pub mod play {
     /// Пакет «Управления».
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
     pub enum Control {
-        /// Первый пакет клиента. `name` — имя из рекордов, `device_class` — для выбора нового хоста.
-        Hello { protocol: u16, name: String, device_class: DeviceClass },
+        /// Первый пакет клиента. `name` — имя из рекордов, `device_class` — для выбора нового хоста,
+        /// `player` — место, которое дала служба комнат (`room-server`): хост даёт этот номер, если он
+        /// свободен. При прямом подключении — `None`, номер выбирает хост.
+        Hello { protocol: u16, name: String, device_class: DeviceClass, player: Option<u8> },
         /// Хост принял игрока: его номер (хост — 0) и ключ для переподключения.
         Welcome { player: u8, session_token: u64 },
         /// Хост не принял игрока и закрывает соединение.
@@ -322,6 +324,8 @@ pub mod play {
         Rejoin { player: u8, session_token: u64, last_event_id: u32 },
         /// Клиент загрузился и стоит в лобби: только теперь хост может начать забег.
         Ready,
+        /// Забег кончился у хоста (погиб последний луноход): у всех экран конца забега с этим временем.
+        RunOver { survival_time: f32 },
     }
 
     impl Packet for Control {
@@ -582,7 +586,8 @@ mod tests {
         }
         let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh, ready: true };
         for control in [
-            Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer },
+            Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer, player: Some(2) },
+            Control::RunOver { survival_time: 93.5 },
             Control::Welcome { player: 2, session_token: u64::MAX },
             Control::Refused { reason: Refusal::WrongVersion },
             Control::Lobby(Lobby { difficulty: 1, players: vec![player.clone()] }),

@@ -304,8 +304,14 @@ struct RowMarker(usize);
 struct RowValue(usize);
 
 /// Вход в меню: главная страница, выделена «Одиночная игра».
-fn open_main(mut menu: ResMut<Menu>) {
-    *menu = Menu::default();
+/// Возврат из сетевой игры (лобби, забег) — сразу экран мультиплеера: там видна причина, если
+/// забег оборвался, и можно войти в комнату снова.
+fn open_main(mut menu: ResMut<Menu>, role: Option<Res<crate::netplay::NetRole>>) {
+    *menu = if role.is_some_and(|role| role.online()) {
+        Menu { page: MenuPage::Online, selected: 0 }
+    } else {
+        Menu::default()
+    };
 }
 
 /// Ввод меню: выделение, значения, выбор и возврат.
@@ -748,6 +754,7 @@ fn draw_menu(
     gamepads: Query<(), With<Gamepad>>,
     device: Res<InputDevice>,
     (sign_in, room, code): (Res<SignIn>, Res<Room>, Res<CodeEntry>),
+    ui_scale: Res<UiScale>,
     old: Query<Entity, With<MenuScreen>>,
     mut shown: Local<Option<(MenuPage, Settings, bool, bool, SignIn, Room, CodeEntry)>>,
 ) {
@@ -882,7 +889,7 @@ fn draw_menu(
                 );
             }
             MenuPage::Online => draw_online(screen, online, &list),
-            MenuPage::JoinCode => draw_join_code(screen, online.code, &list),
+            MenuPage::JoinCode => draw_join_code(screen, online.code, &list, touch, &ui_scale),
             MenuPage::Authors => {
                 screen.spawn(run::screen_line("AUTHORS", 56.0, TITLE_COLOR));
                 spacer(screen, 4.0);
@@ -954,7 +961,6 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
                         format!("HOST: PLAYER {}", host + 1)
                     };
                     line(screen, &host_line, 20.0, HINT_COLOR);
-                    line(screen, "THE RUN ITSELF COMES WITH NETWORK PLAY (NET-COOP)", 16.0, HINT_COLOR);
                 }
             }
         }
@@ -991,7 +997,7 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
 }
 
 /// Экран ввода кода комнаты: набранные знаки и прочерки на месте недостающих.
-fn draw_join_code(screen: &mut ChildSpawnerCommands, code: &str, list: &[Item]) {
+fn draw_join_code(screen: &mut ChildSpawnerCommands, code: &str, list: &[Item], touch: bool, ui_scale: &UiScale) {
     screen.spawn(run::screen_line("JOIN BY CODE", 56.0, TITLE_COLOR));
     spacer(screen, 4.0);
     let shown: String = (0..CODE_LENGTH)
@@ -1005,6 +1011,10 @@ fn draw_join_code(screen: &mut ChildSpawnerCommands, code: &str, list: &[Item]) 
         "TYPE THE 4 CHARACTERS THE HOST SEES"
     };
     screen.spawn(run::screen_line(note, 18.0, HINT_COLOR));
+    // Касаниями код набирается экранной клавиатурой рекордов; её Enter — «войти».
+    if touch {
+        run::spawn_keyboard(screen, ui_scale, "JOIN");
+    }
     spacer(screen, 4.0);
     for (row, item) in list.iter().enumerate() {
         let label = if *item == Item::Back { "BACK" } else { "JOIN" };

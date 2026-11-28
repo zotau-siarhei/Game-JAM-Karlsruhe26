@@ -157,6 +157,12 @@ fn main() {
     // Прямое подключение для разработки: `--host` и `--join=адрес:порт` (см. `net/direct.rs`).
     #[cfg(not(target_arch = "wasm32"))]
     let direct = net::direct::Direct::from_args(args.clone());
+    // Служба комнат и ретранслятор: константы сборки или `--server`, `--relay` (см. `net/server.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let server = net::server::Server::resolve(&args).unwrap_or_else(|error| {
+        eprintln!("Сервер комнат: {error}, мультиплеер без сервера");
+        None
+    });
     // Проверка волн без гибели: `cargo run -- --immortal`; в замере луноход тоже бессмертен.
     let immortal = combat::Immortal(combat::Immortal::from_args(args.clone()).0 || bench.on);
     // Несколько луноходов без сети: `cargo run -- --players=2` — остальными управляет бот (`coop.rs`).
@@ -235,6 +241,10 @@ fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(direct) = direct {
         app.insert_resource(direct);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(server) = server {
+        app.insert_resource(server);
     }
     app.insert_resource(ClearColor(SKY_COLOR))
         .insert_resource(RunSeed::from_clock())
