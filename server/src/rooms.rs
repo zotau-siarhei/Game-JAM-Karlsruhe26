@@ -19,6 +19,8 @@ use crate::protocol::{
 pub const HOST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Место игрока, потерявшего связь, держится столько.
 pub const SEAT_HOLD: Duration = Duration::from_secs(30);
+/// Перерыв между `tick` дольше — служба сама стояла.
+pub const STALL: Duration = Duration::from_secs(1);
 /// Комната в лобби живёт столько.
 pub const LOBBY_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// Комнат на сервере не больше.
@@ -56,6 +58,9 @@ struct Seat {
     token: u64,
     session: Option<SessionId>,
     left_at: Option<Instant>,
+    /// Хост замолчал (нет `Alive`): соединение может ещё числиться живым до таймаута QUIC, но
+    /// новым хостом его не назначают, пока от него не придёт хоть что-то.
+    silent: bool,
 }
 
 struct Room {
@@ -110,6 +115,8 @@ pub struct Rooms {
     random: Box<dyn FnMut() -> u64 + Send>,
     /// Смен хоста с запуска: в журнал идёт разница за минуту.
     pub host_changes: u64,
+    /// Прошлый `tick`: служба, сама стоявшая дольше [`STALL`], не судит о потере хостов.
+    last_tick: Option<Instant>,
 }
 
 impl Rooms {
@@ -123,6 +130,7 @@ impl Rooms {
             next_session: 1,
             random: Box::new(random),
             host_changes: 0,
+            last_tick: None,
         }
     }
 
@@ -164,7 +172,20 @@ impl Rooms {
     }
 
     /// Датаграмма `Alive` от хоста.
+    /// От игрока что-то пришло: он на связи.
+    fn heard(&mut self, session: SessionId) {
+        let Some((code, player)) = self.sessions.get(&session).and_then(|s| s.seat.clone()) else {
+            return;
+        };
+        if let Some(seat) = self.rooms.get_mut(&code).and_then(|room| room.seats.get_mut(&player))
+            && seat.session == Some(session)
+        {
+            seat.silent = false;
+        }
+    }
+
     pub fn alive(&mut self, session: SessionId, epoch: u16, now: Instant) {
+        self.heard(session);
         let Some((code, player)) = self.sessions.get(&session).and_then(|s| s.seat.clone()) else {
             return;
         };
@@ -181,6 +202,7 @@ impl Rooms {
         if !self.sessions.contains_key(&session) {
             return Vec::new();
         }
+        self.heard(session);
         let error = |error: RoomError| vec![Out::Send(session, FromService::RoomError(error))];
         match packet {
             ToService::Hello { .. } => vec![Out::Close(session, ServiceError::BadRequest)],
@@ -332,6 +354,7 @@ impl Rooms {
             token,
             session: Some(session),
             left_at: None,
+            silent: false,
         };
         let room = self.rooms.get_mut(code).expect("комната есть");
         room.seats.insert(player, seat);
@@ -366,6 +389,7 @@ impl Rooms {
         let seat = room.seats.get_mut(&player).expect("место есть");
         seat.session = Some(session);
         seat.left_at = None;
+        seat.silent = false;
         seat.endpoint = endpoint;
         seat.device = device;
         seat.addr = addr;
@@ -405,7 +429,7 @@ impl Rooms {
         let Some(next) = room
             .seats
             .iter()
-            .filter(|(player, seat)| seat.session.is_some() && Some(**player) != room.host)
+            .filter(|(player, seat)| seat.session.is_some() && !seat.silent && Some(**player) != room.host)
             .min_by_key(|(player, seat)| (seat.device, **player))
             .map(|(player, _)| *player)
         else {
@@ -427,6 +451,15 @@ impl Rooms {
     /// Раз в доли секунды: потерянные хосты, истёкшие места, старые лобби, пустые комнаты.
     pub fn tick(&mut self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
+        // Служба сама стояла (машина под нагрузкой): `Alive` хостов могли не дойти по её вине —
+        // время ожидания сдвигается на простой.
+        let stalled = self.last_tick.map_or(Duration::ZERO, |last| now.duration_since(last)).saturating_sub(STALL);
+        self.last_tick = Some(now);
+        if !stalled.is_zero() {
+            for room in self.rooms.values_mut() {
+                room.host_alive += stalled;
+            }
+        }
         let codes: Vec<String> = self.rooms.keys().cloned().collect();
         for code in codes {
             let room = self.rooms.get_mut(&code).expect("комната есть");
@@ -449,6 +482,9 @@ impl Rooms {
                 continue;
             }
             if room.host.is_none() || now.duration_since(room.host_alive) > HOST_TIMEOUT {
+                if let Some(seat) = room.host.and_then(|host| room.seats.get_mut(&host)) {
+                    seat.silent = true;
+                }
                 out.extend(self.migrate(&code, now, None));
             }
         }
@@ -637,6 +673,48 @@ mod tests {
         let now = world.at(4.0);
         world.rooms.alive(strong, 2, now);
         assert!(world.rooms.tick(world.at(5.0)).is_empty());
+    }
+
+    #[test]
+    fn замолчавший_хост_не_становится_хостом_снова() {
+        let mut world = World::new();
+        let host = world.player(1, DeviceClass::Computer);
+        let second = world.player(2, DeviceClass::Computer);
+        let third = world.player(3, DeviceClass::Computer);
+        let (code, ..) = joined_code(&world.send(host, ToService::CreateRoom { difficulty: 1 }, 0.0));
+        world.send(second, ToService::JoinRoom { code: code.clone() }, 0.0);
+        world.send(third, ToService::JoinRoom { code }, 0.0);
+        // Хост убит: соединение ещё числится, но `Alive` нет — хостом становится игрок 1.
+        for k in 1..=10 {
+            world.rooms.tick(world.at(k as f32 * 0.25));
+        }
+        assert_eq!(world.rooms.host_changes, 1);
+        // Новый хост вышел: роль — игроку 2, а не замолчавшему 0.
+        let out = world.send(second, ToService::Leave, 2.6);
+        assert!(
+            out.iter().all(|out| matches!(out, Out::Send(_, FromService::HostChanged { player: 2, .. }))) && !out.is_empty(),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn служба_после_своей_остановки_не_меняет_хоста_сразу() {
+        let mut world = World::new();
+        let host = world.player(1, DeviceClass::Computer);
+        let guest = world.player(2, DeviceClass::Computer);
+        let (code, ..) = joined_code(&world.send(host, ToService::CreateRoom { difficulty: 1 }, 0.0));
+        world.send(guest, ToService::JoinRoom { code }, 0.0);
+        assert!(world.rooms.tick(world.at(0.25)).is_empty());
+        // Служба стояла 3 с: `Alive` хоста ещё в очереди — смены нет.
+        assert!(world.rooms.tick(world.at(3.25)).is_empty(), "служба сама стояла");
+        let now = world.at(3.3);
+        world.rooms.alive(host, 1, now);
+        assert!(world.rooms.tick(world.at(3.5)).is_empty());
+        // Хост и правда замолчал: через 2 с после последнего `Alive` — смена.
+        for k in 0..12 {
+            world.rooms.tick(world.at(3.75 + k as f32 * 0.25));
+        }
+        assert_eq!(world.rooms.host_changes, 1);
     }
 
     #[test]

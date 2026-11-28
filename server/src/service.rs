@@ -248,6 +248,8 @@ async fn run_actor(
 
     loop {
         let out = tokio::select! {
+            // Сначала события: после остановки процесса `Alive` в очереди раньше, чем суд о потере хоста.
+            biased;
             event = inbox.recv() => {
                 let Some(event) = event else { break };
                 let now = Instant::now();
