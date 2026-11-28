@@ -199,12 +199,14 @@ fn assign_ids(
     mut commands: Commands,
     role: Res<NetRole>,
     state: Res<State<GameState>>,
+    next: Res<NextState<GameState>>,
     mut ids: ResMut<Ids>,
     types: Res<EventTypes>,
     mut out: ResMut<Outbox>,
     fresh: Query<(Entity, &Replicated, &GlobalTransform, Option<&Player>, Has<crate::interceptor::Gadfly>), Without<NetId>>,
 ) {
-    if !matches!(state.get(), GameState::Playing | GameState::Paused | GameState::GameOver) {
+    // Сущности мира лобби (возврат после забега перестраивает мир в кадре заказа) номеров не получают.
+    if !crate::run::coming_state(&state, &next).in_run() {
         return;
     }
     let mut issued = 0;
@@ -441,16 +443,18 @@ fn log_traffic(
     info!("Сеть: луноходы — {}", places.join(", "));
     match *role {
         NetRole::Host => info!(
-            "Сеть: снимки — {} Б за 10 с ({:.1} КБ/с), частей {}, реплицируемых {}",
+            "Сеть: снимки — {} Б за 10 с ({:.1} КБ/с), частей {}, реплицируемых {} (луноходов {})",
             stats.bytes,
             stats.bytes as f32 / 10240.0,
             stats.parts,
-            ids.len()
+            ids.len(),
+            ids.rovers()
         ),
         NetRole::Client => info!(
-            "Сеть: принято частей снимков за 10 с — {}, сущностей {}; показов сущностей {}, из них стоя без снимков {}, телепортов {}",
+            "Сеть: принято частей снимков за 10 с — {}, сущностей {} (луноходов {}); показов сущностей {}, из них стоя без снимков {}, телепортов {}",
             stats.received,
             ids.len(),
+            ids.rovers(),
             stats.shown,
             stats.stalls,
             stats.teleports

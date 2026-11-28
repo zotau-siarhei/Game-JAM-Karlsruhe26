@@ -231,6 +231,9 @@ fn handshake(
 ) {
     let in_lobby = *state.get() == crate::run::GameState::Lobby || *state.get() == crate::run::GameState::Loading;
     let in_run = matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver);
+    // Клиент возвращается к хосту только в самом забеге (`net::rejoin`); на экране конца забега обрыв —
+    // как в лобби: «ещё раз» покажет причину.
+    let playing = matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused);
     let session = &mut *session;
     while let Some(event) = link.poll() {
         match event {
@@ -246,7 +249,7 @@ fn handshake(
             }
             LinkEvent::ConnectFailed { addr, reason } => {
                 warn!("Сеть: нет соединения с {}: {reason}", describe(&addr));
-                if !in_run {
+                if !playing {
                     // В забеге — повтор (`net::rejoin`).
                     session.status = NetStatus::Failed("NO CONNECTION TO THE HOST".into());
                 }
@@ -311,7 +314,7 @@ fn handshake(
                     left.write(PeerLeft { peer, player: None });
                     session.host = None;
                     session.host_id = None;
-                    if session.status == NetStatus::Joined && !in_run {
+                    if session.status == NetStatus::Joined && !playing {
                         warn!("Сеть: связь с хостом потеряна ({reason})");
                         session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
                     }

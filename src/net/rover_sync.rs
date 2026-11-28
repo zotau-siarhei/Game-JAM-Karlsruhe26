@@ -55,7 +55,18 @@ impl Plugin for RoverSyncPlugin {
                     (send_state, watch_host_moves).in_set(GameSet::Presentation),
                 )
                     .run_if(resource_exists::<NetLink>),
-            );
+            )
+            .add_systems(Update, forget_rovers.in_set(GameSet::Reset));
+    }
+}
+
+/// Новый мир (и следующий забег в той же комнате): прошлые пакеты луноходов забываются. Иначе хост
+/// поставил бы луноход клиента на место гибели в прошлом забеге и обрезал бы сдвиг от него, а хвост
+/// выстрелов прошлого забега выстрелил бы снова.
+fn forget_rovers(mut rebuilt: MessageReader<crate::run::WorldRebuilt>, mut remotes: ResMut<Remotes>, mut tail: ResMut<ShotTail>) {
+    if rebuilt.read().last().is_some() {
+        remotes.0.clear();
+        tail.0.clear();
     }
 }
 

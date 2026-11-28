@@ -132,6 +132,21 @@ impl GameState {
     pub fn in_menu(self) -> bool {
         matches!(self, GameState::Menu | GameState::Lobby)
     }
+
+    /// Мир забега: идёт забег, пауза или экран конца забега.
+    pub fn in_run(self) -> bool {
+        matches!(self, GameState::Playing | GameState::Paused | GameState::GameOver)
+    }
+}
+
+/// Состояние, которым кадр кончится: заказанное, если переход заказан, иначе текущее. Мир
+/// перестраивается за занавесом в кадре заказа (`RunWorld::reset`), и построенное в этом кадре уже
+/// принадлежит новому состоянию: хост сетевой игры не шлёт клиентам мир лобби как мир забега.
+pub fn coming_state(state: &State<GameState>, next: &NextState<GameState>) -> GameState {
+    match next {
+        NextState::Pending(to) | NextState::PendingIfDifferent(to) => *to,
+        NextState::Unchanged => *state.get(),
+    }
 }
 
 /// Мир перестроен: рельеф заменён новым с этим сидом, сущности с [`RunScoped`] удалены, луноход
@@ -495,6 +510,18 @@ impl RunWorld<'_, '_> {
         self.reset(Visibility::Hidden);
         self.next.set(GameState::Menu);
     }
+
+    /// Сетевой забег кончился — снова в лобби той же комнаты через затемнение: сеть, комната и
+    /// сессия остаются, хост начинает следующий забег, когда вернутся все (`net::lobby`).
+    pub(crate) fn open_lobby(&mut self) {
+        self.transition.request(Action::OpenLobby);
+    }
+
+    /// Возврат в лобби сейчас: мир забега убран, как при выходе в меню, но состояние — лобби.
+    fn open_lobby_now(&mut self) {
+        self.reset(Visibility::Hidden);
+        self.next.set(GameState::Lobby);
+    }
 }
 
 /// Что сделать за закрытым занавесом.
@@ -502,6 +529,7 @@ impl RunWorld<'_, '_> {
 enum Action {
     StartRun,
     OpenMenu,
+    OpenLobby,
 }
 
 /// Ход перехода через затемнение.
@@ -575,6 +603,7 @@ fn run_transition(time: Res<Time<Real>>, mut curtain: ResMut<Curtain>, mut world
     match action {
         Some(Action::StartRun) => world.start_run_now(),
         Some(Action::OpenMenu) => world.open_menu_now(),
+        Some(Action::OpenLobby) => world.open_lobby_now(),
         None => {}
     }
     if open {
@@ -857,13 +886,12 @@ fn draw_game_over(
                 })
                 .with_children(|buttons| {
                     use crate::touch::TapAction;
-                    if !online {
-                        buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), "RESTART", 130.0, &ui_scale, TITLE_COLOR));
-                    }
+                    let again = if online { "AGAIN" } else { "RESTART" };
+                    buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), again, 130.0, &ui_scale, TITLE_COLOR));
                     buttons.spawn(touch_key(TapAction::Key(KeyCode::Escape), "MENU", 130.0, &ui_scale, Color::WHITE));
                 });
         } else if online {
-            screen.spawn(hint_line("ENTER, ESC - MENU", "{A}, {B} - MENU", 22.0, HINT_COLOR));
+            screen.spawn(hint_line("ENTER - AGAIN     ESC - MENU", "{A} - AGAIN     {B} - MENU", 22.0, HINT_COLOR));
         } else {
             screen.spawn(hint_line("ENTER - RESTART     ESC - MENU", "{A} - RESTART     {B} - MENU", 22.0, HINT_COLOR));
         }
@@ -871,7 +899,8 @@ fn draw_game_over(
 }
 
 /// Конец забега. Пока вводится имя: буквы, цифры, Backspace, Enter сохраняет результат.
-/// После этого Enter начинает новый забег, Esc возвращает в меню. Первые
+/// После этого Enter начинает новый забег (в сетевой игре — снова в лобби той же комнаты),
+/// Esc возвращает в меню (в сетевой — с выходом из комнаты). Первые
 /// [`GAME_OVER_INPUT_DELAY`] секунд клавиши не принимаются.
 fn game_over_input(
     time: Res<Time<Real>>,
@@ -918,11 +947,15 @@ fn game_over_input(
         return;
     }
 
-    // Сетевой забег заново не начинается: игроки собираются снова через лобби.
+    // Сетевой забег заново сразу не начинается: «ещё раз» — в лобби той же комнаты, следующий
+    // забег начнёт хост, когда вернутся все.
     let online = role.is_some_and(|role| role.online());
-    if enter && !online {
+    if enter && online {
+        info!("Сеть: конец забега — снова в лобби");
+        world.open_lobby();
+    } else if enter {
         world.start_run();
-    } else if escape || enter {
+    } else if escape {
         world.open_menu();
     }
 }

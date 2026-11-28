@@ -482,8 +482,9 @@ pub(crate) mod client {
             }
             FromService::HostChanged { epoch, player: new_host, addr, checkpoint } => {
                 info!("Комнаты: служба назначила нового хоста {new_host} (эпоха {epoch})");
-                if *pump.state.get() == GameState::Lobby {
-                    // В лобби хост ушёл: собираются заново.
+                if matches!(*pump.state.get(), GameState::Lobby | GameState::GameOver) {
+                    // В лобби или после забега хост ушёл: собираются заново (с экрана конца забега
+                    // «ещё раз» ведёт в меню, там видна причина).
                     fail(pump, "THE HOST LEFT THE ROOM".into());
                     return;
                 }

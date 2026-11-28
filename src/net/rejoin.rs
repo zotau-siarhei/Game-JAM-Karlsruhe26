@@ -17,6 +17,10 @@
 //!   последнего события, состав мира и точку; не вернувшийся — луноход убирается, у всех надпись
 //!   «<имя> LEFT».
 //!
+//! Слежка за связью (молчание, `HostLost`, возврат, `Absent`) идёт только в самом забеге (`Playing`,
+//! `Paused`): на экране конца забега и в лобби `RoverState` и снимки не ходят. При каждом входе в лобби
+//! и меню она начинается заново.
+//!
 //! Окно игры закрывается — службе уходит `Leave`, соединения закрываются сразу ([`leave_on_exit`]):
 //! место не держится 30 с, а хост сменяется без ожидания `Alive`.
 //!
@@ -73,10 +77,8 @@ impl Plugin for RejoinPlugin {
             .init_resource::<Notices>()
             .init_resource::<RejoinQueue>()
             .add_systems(Startup, spawn_banner)
-            .add_systems(OnEnter(GameState::Menu), |mut presence: ResMut<Presence>, mut hold: ResMut<NetHold>| {
-                *presence = Presence::default();
-                hold.0 = false;
-            })
+            .add_systems(OnEnter(GameState::Menu), forget_presence)
+            .add_systems(OnEnter(GameState::Lobby), forget_presence)
             .add_systems(
                 Update,
                 (
@@ -150,6 +152,17 @@ fn in_run(state: &GameState) -> bool {
     matches!(state, GameState::Playing | GameState::Paused | GameState::GameOver)
 }
 
+/// Идёт сам забег: луноходы шлют состояние, хост — снимки. Только здесь молчание — обрыв.
+fn playing(state: &GameState) -> bool {
+    matches!(state, GameState::Playing | GameState::Paused)
+}
+
+/// Меню или лобби: связь следующего забега считается заново (запас начала забега, `run_since`).
+fn forget_presence(mut presence: ResMut<Presence>, mut hold: ResMut<NetHold>) {
+    *presence = Presence::default();
+    hold.0 = false;
+}
+
 /// Имя игрока из лобби.
 pub fn player_name(view: &LobbyView, player: u8) -> String {
     view.lobby.players.iter().find(|p| p.player == player).map_or_else(|| format!("PLAYER {}", player + 1), |p| p.name.clone())
@@ -178,7 +191,8 @@ fn watch_host(
         presence.reveal = None;
         curtain.open(0.5);
     }
-    let running = in_run(state.get());
+    // Экран конца забега — не забег: хост уже может быть в лобби и снимков не шлёт.
+    let running = playing(state.get());
     if presence.run_since.is_none() && *state.get() == GameState::Playing {
         presence.run_since = Some(now);
         presence.heard = now;
@@ -342,10 +356,22 @@ fn mark_absent(
     role: Res<NetRole>,
     session: Res<Session>,
     remotes: Res<Remotes>,
+    state: Res<State<GameState>>,
     rovers: Query<(Entity, &Player, Has<Absent>), (With<Rover>, With<NetDriven>)>,
     mut since: Local<HashMap<Entity, f32>>,
 ) {
     if *role != NetRole::Host {
+        return;
+    }
+    if !playing(state.get()) {
+        // Конец забега и лобби: клиент `RoverState` не шлёт, это не обрыв. Следующий забег считает
+        // запас начала заново: луноход тот же, а «появление» — новое.
+        since.clear();
+        for (entity, _, absent) in &rovers {
+            if absent {
+                commands.entity(entity).try_remove::<Absent>();
+            }
+        }
         return;
     }
     let now = time.elapsed_secs();

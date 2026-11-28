@@ -91,12 +91,8 @@ impl Plugin for MigratePlugin {
             .init_resource::<Migration>()
             .init_resource::<Switches>()
             .init_resource::<Tails>()
-            .add_systems(OnEnter(GameState::Menu), |mut migration: ResMut<Migration>, mut time: ResMut<Time<Virtual>>| {
-                if migration.paused {
-                    time.unpause();
-                }
-                *migration = Migration::default();
-            })
+            .add_systems(OnEnter(GameState::Menu), forget_migration)
+            .add_systems(OnEnter(GameState::Lobby), forget_migration)
             .add_systems(
                 Update,
                 (
@@ -112,6 +108,14 @@ impl Plugin for MigratePlugin {
                     .run_if(resource_exists::<NetLink>),
             );
     }
+}
+
+/// Меню или лобби (и после забега): смена хоста прошлого забега забыта, уход в фон снова отдаёт роль.
+fn forget_migration(mut migration: ResMut<Migration>, mut time: ResMut<Time<Virtual>>) {
+    if migration.paused {
+        time.unpause();
+    }
+    *migration = Migration::default();
 }
 
 #[derive(Resource, Default)]

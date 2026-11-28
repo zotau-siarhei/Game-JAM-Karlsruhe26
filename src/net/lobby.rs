@@ -12,6 +12,11 @@
 //! после второго игрока или сразу, когда собрались четверо. Начиная забег, хост сообщает службе
 //! `RunStarted`: комната больше никого не принимает.
 //!
+//! После забега «ещё раз» (Enter на экране конца забега) возвращает устройство в лобби той же комнаты:
+//! сеть и сессия остаются. Начиная забег, хост снимает у всех отметку `ready`, поэтому следующий
+//! начнётся, только когда в лобби вернутся все; клиент шлёт `Ready` при каждом входе в лобби.
+//! Пока хост сам на экране конца забега, его строка в лобби — «LOADING...».
+//!
 //! Без рук: `SPACE_GUARD_NET_START=секунд` — хост сам начинает забег через столько секунд после того,
 //! как в лобби стало двое.
 
@@ -40,6 +45,15 @@ struct Copied(bool);
 /// Секунд до автостарта быстрой игры, для экрана (целые: экран перерисовывается раз в секунду).
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Countdown(Option<u32>);
+
+/// Хост: с какого момента все в лобби готовы (`Time<Real>`, с); сбрасывается при каждом входе в лобби,
+/// иначе после забега отсчёт быстрой игры шёл бы от прошлого лобби.
+#[derive(Resource, Debug, Default)]
+struct Together(Option<f32>);
+
+/// Сколько луноходов было при запуске (`--players=N`): после сетевой игры меню возвращает их.
+#[derive(Resource, Debug, Clone, Copy)]
+struct SoloPlayers(u8);
 
 /// Через сколько секунд хост начинает сам: быстрая игра — 30 с после второго, сразу при четверых;
 /// `SPACE_GUARD_NET_START` — для проверок без рук. `None` — только по кнопке.
@@ -84,10 +98,10 @@ impl Plugin for LobbyPlugin {
             .init_resource::<Drawn>()
             .init_resource::<Copied>()
             .init_resource::<Countdown>()
-            .add_systems(OnEnter(GameState::Lobby), |mut copied: ResMut<Copied>, mut countdown: ResMut<Countdown>| {
-                copied.0 = false;
-                countdown.0 = None;
-            })
+            .init_resource::<Together>()
+            .add_systems(Startup, |mut commands: Commands, count: Res<PlayerCount>| commands.insert_resource(SoloPlayers(count.0)))
+            .add_systems(OnEnter(GameState::Lobby), enter_lobby)
+            .add_systems(OnEnter(GameState::Menu), restore_solo_rovers)
             .add_systems(OnExit(GameState::Lobby), (run::hide_screen::<LobbyScreen>, |mut drawn: ResMut<Drawn>| drawn.0 = None))
             .add_systems(OnEnter(GameState::GameOver), announce_run_over.run_if(resource_exists::<NetLink>))
             .add_systems(
@@ -104,7 +118,59 @@ impl Plugin for LobbyPlugin {
     }
 }
 
-/// Хост собирает список лобби из принятых игроков и шлёт его, когда он изменился.
+/// Вход в лобби (и возврат после забега): отсчёт и отметки экрана заново. Хост забывает места
+/// ушедших в прошлом забеге: в следующий они не вернутся. Комната, закрытая, пока шёл экран конца
+/// забега (ушёл хост), — сразу меню: там видна причина.
+fn enter_lobby(
+    (mut copied, mut countdown, mut together): (ResMut<Copied>, ResMut<Countdown>, ResMut<Together>),
+    session: Option<ResMut<Session>>,
+    room: Res<Room>,
+    mut next: ResMut<NextState<GameState>>,
+) {
+    copied.0 = false;
+    countdown.0 = None;
+    together.0 = None;
+    if let Some(mut session) = session {
+        session.away.clear();
+    }
+    if let Room::Failed(reason) = &*room {
+        info!("Сеть: в лобби не вернуться — {reason}");
+        next.set(GameState::Menu);
+    }
+}
+
+/// Меню после сетевой игры: луноходы чужих игроков убираются, свой снова первый, как при запуске
+/// (`rover::spawn_rover`), — одиночный забег без «мёртвых» напарников.
+fn restore_solo_rovers(
+    mut commands: Commands,
+    solo: Res<SoloPlayers>,
+    mut count: ResMut<PlayerCount>,
+    terrain: Res<crate::terrain::Terrain>,
+    rovers: Query<(Entity, &Player, Has<NetDriven>, Has<LocalPlayer>), With<Rover>>,
+) {
+    let foreign = rovers.iter().any(|(_, player, driven, local)| driven || (local && player.0 != 0));
+    if !foreign {
+        return;
+    }
+    info!("Сеть: меню после сетевой игры — луноходы одиночной игры ({})", solo.0);
+    for (entity, ..) in &rovers {
+        commands.entity(entity).despawn();
+    }
+    count.set_if_neq(PlayerCount(solo.0));
+    for index in 0..solo.0 {
+        let rover = crate::rover::spawn_player_rover(&mut commands, &terrain, Player(index));
+        let mut rover = commands.entity(rover);
+        rover.insert(Visibility::Hidden);
+        if index == 0 {
+            rover.insert(LocalPlayer);
+        } else {
+            rover.insert(crate::coop::Bot::default());
+        }
+    }
+}
+
+/// Хост собирает список лобби из принятых игроков и шлёт его, когда он изменился. И на экране конца
+/// забега: вернувшиеся в лобби раньше хоста видят, кто ещё не вернулся (хост — тоже, пока он не в лобби).
 fn host_lobby(
     role: Res<NetRole>,
     session: Res<Session>,
@@ -114,11 +180,12 @@ fn host_lobby(
     state: Res<State<GameState>>,
     mut view: ResMut<LobbyView>,
 ) {
-    if *role != NetRole::Host || *state.get() != GameState::Lobby {
+    let in_lobby = *state.get() == GameState::Lobby;
+    if *role != NetRole::Host || !(in_lobby || *state.get() == GameState::GameOver) {
         return;
     }
     let mut players = vec![LobbyPlayer {
-        ready: true,
+        ready: in_lobby,
         player: 0,
         name: records.table(settings.difficulty).last_name.clone(),
         device_class: super::device_class(&crate::profile::get().name),
@@ -140,7 +207,8 @@ fn host_lobby(
     }
 }
 
-/// Клиент: загрузка кончилась и экран лобби открыт — хост узнаёт, что можно начинать.
+/// Клиент: загрузка кончилась и экран лобби открыт — хост узнаёт, что можно начинать. И при каждом
+/// возврате в лобби после забега: начиная забег, хост снимает отметку.
 fn send_ready(
     role: Res<NetRole>,
     session: Res<Session>,
@@ -148,7 +216,11 @@ fn send_ready(
     state: Res<State<GameState>>,
     mut sent: Local<Option<super::link::PeerId>>,
 ) {
-    if *role != NetRole::Client || *state.get() != GameState::Lobby || session.status != NetStatus::Joined {
+    if *state.get() != GameState::Lobby {
+        *sent = None;
+        return;
+    }
+    if *role != NetRole::Client || session.status != NetStatus::Joined {
         return;
     }
     let Some(host) = session.host else { return };
@@ -190,6 +262,11 @@ fn client_lobby(
             }
             Control::StartRun { seed, difficulty, players } => {
                 let Some(me) = session.me else { continue };
+                if *state.get() != GameState::Lobby {
+                    // Хост начинает, только когда все в лобби: старт на экране конца забега — чужой.
+                    warn!("Сеть: старт забега от хоста не в лобби ({:?}) — пропущен", state.get());
+                    continue;
+                }
                 info!("Сеть: хост начал забег, сид {seed}, игроков {}", players.len());
                 begin_run(&mut start, *seed as u32, *difficulty, players, me);
             }
@@ -285,14 +362,13 @@ fn lobby_input(
     role: Res<NetRole>,
     link: Res<NetLink>,
     time: Res<Time<Real>>,
-    session: Res<Session>,
+    mut session: ResMut<Session>,
     mut settings: ResMut<Settings>,
     view: Res<LobbyView>,
     room: Res<Room>,
-    (mut copied, mut countdown): (ResMut<Copied>, ResMut<Countdown>),
+    (mut copied, mut countdown, mut together): (ResMut<Copied>, ResMut<Countdown>, ResMut<Together>),
     mut leave: MessageWriter<crate::rooms::LeaveNetwork>,
     mut start: StartParams,
-    mut together_since: Local<Option<f32>>,
 ) {
     if start.world.busy() {
         return;
@@ -333,9 +409,9 @@ fn lobby_input(
     }
     let ready = can_start(*role, &view.lobby);
     let now = time.elapsed_secs();
-    *together_since = if ready { Some(together_since.unwrap_or(now)) } else { None };
+    together.0 = if ready { Some(together.0.unwrap_or(now)) } else { None };
     let after = auto_start_after(quick, view.lobby.players.len(), auto_start());
-    let left = after.zip(*together_since).map(|(after, since)| after - (now - since));
+    let left = after.zip(together.0).map(|(after, since)| after - (now - since));
     let shown = if quick { left.map(|left| left.max(0.0).ceil() as u32) } else { None };
     countdown.set_if_neq(Countdown(shown));
     let auto = left.is_some_and(|left| left <= 0.0);
@@ -352,6 +428,10 @@ fn lobby_input(
         }
         // Комната службы больше не принимает новых игроков (без службы пакет никуда не уходит).
         link.send_service(super::protocol::ToService::RunStarted);
+        // Следующий забег — когда все снова в лобби: каждый вернувшийся пришлёт `Ready`.
+        for player in session.players.values_mut() {
+            player.ready = false;
+        }
         begin_run(&mut start, seed, lobby.difficulty, &lobby.players, 0);
     }
 }

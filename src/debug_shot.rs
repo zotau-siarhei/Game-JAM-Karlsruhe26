@@ -51,6 +51,9 @@
 //!   по одной раз в 0,4 с (`up`, `down`, `left`, `right`, `enter`, `space`, `esc`, `q`, `c`, `p`): пройти
 //!   меню без рук. С `SPACE_GUARD_KEYS_IN=lobby` — после входа в лобби сетевой игры.
 //! - `SPACE_GUARD_PAUSE_AT=секунд` — на этой секунде забега нажимается Esc: пауза.
+//! - `SPACE_GUARD_OVER_KEYS=enter@3,esc@2` — на экране конца забега клавиша через столько секунд:
+//!   первая — на первом экране, вторая — на втором и так далее (сетевое «ещё раз» и выход в меню).
+//! - `SPACE_GUARD_SHOT_RUN=2` — `SPACE_GUARD_SHOT_AT` от начала второго забега (`1` — от первого).
 
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
@@ -107,7 +110,7 @@ impl Plugin for DebugShotPlugin {
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
-        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, pause_at, take_shot).before(GameSet::Screens));
+        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, pause_at, press_over_keys, take_shot).before(GameSet::Screens));
     }
 }
 
@@ -207,6 +210,42 @@ fn pause_at(time: Res<Time<Real>>, state: Res<State<GameState>>, mut keys: ResMu
         *done = true;
         keys.press(KeyCode::Escape);
     }
+}
+
+/// `SPACE_GUARD_OVER_KEYS`: на n-м экране конца забега — n-я клавиша через свои секунды.
+fn press_over_keys(
+    time: Res<Time<Real>>,
+    state: Res<State<GameState>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut screen: Local<usize>,
+    mut since: Local<Option<f32>>,
+    mut held: Local<Option<KeyCode>>,
+) {
+    if let Some(key) = held.take() {
+        keys.release(key);
+    }
+    let Ok(list) = std::env::var("SPACE_GUARD_OVER_KEYS") else { return };
+    if *state.get() != GameState::GameOver {
+        if since.take().is_some() {
+            *screen += 1;
+        }
+        return;
+    }
+    let now = time.elapsed_secs();
+    let entered = *since.get_or_insert(now);
+    let Some((name, delay)) = list.split(',').nth(*screen).and_then(|entry| entry.trim().split_once('@')) else { return };
+    let Ok(delay) = delay.trim().parse::<f32>() else { return };
+    if now - entered < delay || now - entered - time.delta_secs() >= delay {
+        return;
+    }
+    let key = match name.trim() {
+        "enter" => KeyCode::Enter,
+        "esc" => KeyCode::Escape,
+        _ => return,
+    };
+    info!("Отладка: экран конца забега {} — клавиша {key:?}", *screen + 1);
+    keys.press(key);
+    *held = Some(key);
 }
 
 /// Сцена `drive`: газ всё время, с 3-й по 5-ю секунду забега — поворот налево.
@@ -908,6 +947,7 @@ fn take_shot(
     mut exit: MessageWriter<AppExit>,
     state: Res<State<GameState>>,
     mut run_start: Local<Option<f32>>,
+    (mut runs, mut was_playing, mut last_state): (Local<u32>, Local<bool>, Local<Option<GameState>>),
 ) {
     let Some(path) = debug.path.clone() else {
         return;
@@ -915,7 +955,15 @@ fn take_shot(
     let now = time.elapsed_secs();
     // `SPACE_GUARD_SHOT_RUN=1`: `SPACE_GUARD_SHOT_AT` считается от начала забега, а не от запуска.
     let from_run = std::env::var_os("SPACE_GUARD_SHOT_RUN").is_some();
-    if run_start.is_none() && *state.get() == GameState::Playing {
+    // Номер забега, от начала которого считать (`SPACE_GUARD_SHOT_RUN=2` — от второго).
+    let wanted = std::env::var("SPACE_GUARD_SHOT_RUN").ok().and_then(|text| text.trim().parse::<u32>().ok()).unwrap_or(1).max(1);
+    let playing = *state.get() == GameState::Playing;
+    if playing && !*was_playing && !matches!(*last_state, Some(GameState::Paused)) {
+        *runs += 1;
+    }
+    *was_playing = playing;
+    *last_state = Some(*state.get());
+    if run_start.is_none() && playing && *runs >= wanted {
         *run_start = Some(now);
     }
     let due = if from_run { run_start.is_some_and(|start| now - start >= debug.at) } else { now >= debug.at };

@@ -137,10 +137,12 @@
   службы и ретранслятора — `src/net/server.rs`: вшивается при сборке переменными `SPACE_GUARD_BUILD_SERVER=EndpointId@IP:порт`,
   `SPACE_GUARD_BUILD_RELAY=https://IP:порт`, `SPACE_GUARD_BUILD_RELAY_ROOT="$(cat root.pem)"` (без них сервера в сборке нет; отладка — `--server=EndpointId@IP:порт
   --relay=https://IP:порт --relay-root=root.pem [--relay-quic=порт]`). Выход в меню из лобби или забега — выход
-  из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Две копии одного аккаунта на
+  из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Enter на экране конца сетевого забега
+  («AGAIN») — снова в лобби той же комнаты (`RunWorld::open_lobby`): хост начнёт, когда вернутся все (`ready` снимается при старте). Две копии одного аккаунта на
   одном компьютере: сервер `run … --debug-accounts`, игры с `SPACE_GUARD_DEBUG_ACCOUNT=host|client`; без рук —
   `SPACE_GUARD_ROOM=create|quick|<код>`, `SPACE_GUARD_NET_START=секунд`, `SPACE_GUARD_SCENE=gameover
-  SPACE_GUARD_DIE_AT=секунд` (у хоста гибнут все), `SPACE_GUARD_KEYS_IN=lobby SPACE_GUARD_KEYS=c,p`.
+  SPACE_GUARD_DIE_AT=секунд` (у хоста гибнут все), `SPACE_GUARD_KEYS_IN=lobby SPACE_GUARD_KEYS=c,p`, на экранах конца забега по очереди — `SPACE_GUARD_OVER_KEYS=enter@3,esc@2`,
+  снимок второго забега — `SPACE_GUARD_SHOT_RUN=2`.
 - Устойчивость сетевого забега: контрольная точка раз в 2 с — `src/net/checkpoint.rs`, журнал постоянных изменений —
   `events::Journal` (новый постоянный тип события — `events::journal::<T>()` в `net::wire::register`), обрыв, возврат
   (`Rejoin`, `Reconnect` через службу) и «<имя> LEFT» через 30 с — `src/net/rejoin.rs`, смена хоста — `src/net/migrate.rs`

@@ -60,6 +60,11 @@ impl Ids {
         self.by_id.len()
     }
 
+    /// Из них луноходов: их номера переживают перестройку мира (луноходы — не `RunScoped`).
+    pub fn rovers(&self) -> usize {
+        self.by_id.keys().filter(|id| id.0 & 0x00FF_FFFF < FIRST_COUNTER).count()
+    }
+
     /// Новый мир: остаются только луноходы.
     pub fn reset(&mut self) {
         self.by_id.retain(|id, _| id.0 & 0x00FF_FFFF < FIRST_COUNTER);

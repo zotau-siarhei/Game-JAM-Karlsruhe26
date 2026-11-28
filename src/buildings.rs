@@ -752,11 +752,14 @@ fn report_regions(
     mut settlements: ResMut<Settlements>,
     role: Option<Res<crate::netplay::NetRole>>,
     state: Res<State<crate::run::GameState>>,
+    next: Res<NextState<crate::run::GameState>>,
     mut out: MessageWriter<RegionHouses>,
 ) {
     let fresh = settlements.take_fresh();
     let host = role.is_some_and(|role| *role == crate::netplay::NetRole::Host);
-    if !host || !matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver) {
+    // По состоянию, которым кадр кончится: регионы мира лобби (возврат после забега) не шлются, а
+    // регионы у старта, построенные в кадре начала забега, — шлются.
+    if !host || !crate::run::coming_state(&state, &next).in_run() {
         return;
     }
     for region in fresh {

@@ -189,6 +189,12 @@ impl Plugin for EventsPlugin {
             .init_resource::<Replayed>()
             .init_resource::<Inbox>()
             .configure_sets(Last, (NetSend::Assign, NetSend::Collect, NetSend::Flush).chain())
+            // Меню — сети нет: номера событий следующей комнаты начнутся у её хоста с нуля, и старый
+            // `last_applied` отбросил бы их как повторы.
+            .add_systems(OnEnter(crate::run::GameState::Menu), |mut log: ResMut<EventLog>, mut inbox: ResMut<Inbox>| {
+                *log = EventLog::default();
+                inbox.0.clear();
+            })
             .add_systems(Last, flush_events.in_set(NetSend::Flush).run_if(resource_exists::<NetLink>))
             .add_systems(
                 Update,
@@ -247,11 +253,18 @@ pub fn flush_events(
     link: Res<NetLink>,
     session: Res<Session>,
     types: Res<EventTypes>,
+    (state, next): (Option<Res<State<crate::run::GameState>>>, Option<Res<NextState<crate::run::GameState>>>),
     mut out: ResMut<Outbox>,
     mut log: ResMut<EventLog>,
     mut journal: ResMut<Journal>,
 ) {
-    if *role != NetRole::Host {
+    // Вне мира забега (лобби, в том числе кадр возврата в него после забега) событий нет: клиент,
+    // уже стоящий в лобби, применил бы их к следующему забегу.
+    let in_run = match (state, next) {
+        (Some(state), Some(next)) => crate::run::coming_state(&state, &next).in_run(),
+        _ => true,
+    };
+    if *role != NetRole::Host || !in_run {
         out.0.clear();
         return;
     }
