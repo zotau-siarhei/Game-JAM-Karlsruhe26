@@ -20,12 +20,12 @@ use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayUrl};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 
-/// Служба комнат на VPS: `EndpointId` и адрес. Пока VPS нет — `None`.
-pub const SERVICE: Option<(&str, &str)> = None;
-/// Ретранслятор на VPS (сертификат на IP, подписан своим корнем).
-pub const RELAY_URL: Option<&str> = None;
+/// Служба комнат этой сборки: `EndpointId@IP:порт`.
+pub const SERVICE: Option<&str> = option_env!("SPACE_GUARD_BUILD_SERVER");
+/// Ретранслятор этой сборки (сертификат на IP, подписан своим корнем).
+pub const RELAY_URL: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY");
 /// Корень сертификата ретранслятора (PEM).
-pub const RELAY_ROOT: Option<&str> = None;
+pub const RELAY_ROOT: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY_ROOT");
 
 /// Служба комнат и ретранслятор этой сборки или из флагов отладки.
 #[derive(bevy::prelude::Resource, Debug, Clone)]
@@ -59,9 +59,9 @@ impl Server {
                 (address, id, relay.or(RELAY_URL.map(str::to_string)), root_pem)
             }
             None => match SERVICE {
-                Some((id, address)) => (
+                Some(address) => (
                     address.to_string(),
-                    Some(id.to_string()),
+                    None,
                     RELAY_URL.map(str::to_string),
                     RELAY_ROOT.map(|pem| pem.as_bytes().to_vec()),
                 ),

@@ -134,7 +134,8 @@
 - Игра через сервер — `src/rooms.rs` (`Room`, `RoomRequest`, `rooms::client`): по первому действию в «Мультиплеере»
   поднимается `NetLink` со своим ретранслятором, с него же — соединение со службой (`NetLink::connect_service`);
   после `RoomJoined` хост ждёт, клиент соединяется с хостом, оба в лобби (`net::lobby`: код, быстрая игра). Адрес
-  службы и ретранслятора — `src/net/server.rs` (константы, пока `None`; отладка — `--server=EndpointId@IP:порт
+  службы и ретранслятора — `src/net/server.rs`: вшивается при сборке переменными `SPACE_GUARD_BUILD_SERVER=EndpointId@IP:порт`,
+  `SPACE_GUARD_BUILD_RELAY=https://IP:порт`, `SPACE_GUARD_BUILD_RELAY_ROOT="$(cat root.pem)"` (без них сервера в сборке нет; отладка — `--server=EndpointId@IP:порт
   --relay=https://IP:порт --relay-root=root.pem [--relay-quic=порт]`). Выход в меню из лобби или забега — выход
   из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Две копии одного аккаунта на
   одном компьютере: сервер `run … --debug-accounts`, игры с `SPACE_GUARD_DEBUG_ACCOUNT=host|client`; без рук —
