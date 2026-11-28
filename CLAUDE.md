@@ -163,7 +163,7 @@
   луноходу в игровой логике — перебор или `nearest_target`, не `Single`. Командная игра — `src/coop.rs`:
   подбитый луноход (`Downed`) вместо гибели при живых напарниках, ремонт напарника (`repair.rs`), поводок
   150 м, бот; `--players=N` ставит N луноходов, остальными управляет бот (сцена `downed` в `debug_shot`).
-  Интерфейс напарников — `src/team_hud.rs`, облик игрока — `rover_look::player_paint`, угроза по числу
+  Интерфейс напарников — `src/team_hud.rs`, облик игрока — `rover_look::player_paint` (скины корпуса и гусениц — `assets/models/skins`, делает `scripts/rover_skins.py`), угроза по числу
   игроков — `waves::balance::PLAYER_SCALE`/`PLAYER_HEALTH`, подгрузка вокруг всех луноходов — `terrain::StreamFoci`.
 - Снаряд мортиры — сообщением `FireShell { origin, target, team, power }` из `src/mortar.rs`, и у игрока, и у врагов.
 - Лечение — только сообщением `Heal { target, amount }` из `src/combat.rs`.

@@ -50,9 +50,10 @@ fn shrink_model_textures(
         let AssetEvent::Added { id } = event else {
             continue;
         };
-        let from_model = asset_server
-            .get_path(*id)
-            .is_some_and(|path| path.path().extension().is_some_and(|ext| ext == "glb"));
+        // Текстуры из моделей и скины луноходов (`rover_look`): у тех и других данные только в рендере.
+        let from_model = asset_server.get_path(*id).is_some_and(|path| {
+            path.path().extension().is_some_and(|ext| ext == "glb") || path.path().starts_with("models/skins")
+        });
         if !from_model {
             continue;
         }

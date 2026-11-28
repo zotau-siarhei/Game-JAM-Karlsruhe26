@@ -16,12 +16,15 @@
 //! половины здоровья луноход дымит, тем гуще, чем меньше здоровья осталось. Частиц — по доле
 //! ступени качества.
 //!
-//! Луноходы игроков различаются цветом: материалы игрока — копии исходных, перекрашенные
-//! [`player_paint`] (`paint_rovers`). Первый игрок — исходный облик.
+//! Луноходы игроков различаются цветом: материалы игрока — копии исходных, у которых текстура цвета
+//! заменена скином игрока из `assets/models/skins` ([`player_paint`], `paint_rovers`). Скины
+//! собирает `scripts/rover_skins.py` из текстур моделей. Первый игрок — исходный облик.
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 
+use bevy::asset::{AssetPath, RenderAssetUsages};
+use bevy::image::ImageLoaderSettings;
 use bevy::prelude::*;
 use bevy_hanabi::prelude::*;
 
@@ -112,7 +115,7 @@ pub struct RoverLookPlugin;
 
 impl Plugin for RoverLookPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.add_systems(Startup, load_skins).add_systems(
             Update,
             (attach_look, paint_rovers, run_tracks, fit_suspension, emit_dust_and_smoke, apply_soot)
                 .chain()
@@ -121,21 +124,91 @@ impl Plugin for RoverLookPlugin {
     }
 }
 
-/// Материал лунохода игрока из исходного материала модели или запасного облика: единственное место,
-/// где игроки получают свой облик. Сейчас — подкраска цветом игрока, позже — текстура-скин.
-/// Флаги материала не меняются: класс конвейера тот же, прогрев шейдеров его уже собрал.
-pub fn player_paint(player: Player, original: &StandardMaterial) -> StandardMaterial {
-    let mut painted = original.clone();
-    if player.0 > 0 {
-        let tint = Color::WHITE.mix(&player_color(player), 0.7).to_linear();
-        let base = original.base_color.to_linear();
-        painted.base_color = Color::LinearRgba(LinearRgba::new(
-            base.red * tint.red,
-            base.green * tint.green,
-            base.blue * tint.blue,
-            base.alpha,
-        ));
+/// Цвета скинов игроков 2–4: части имён файлов `models/skins/rover_<часть>_<цвет>.png`.
+const SKIN_COLORS: [&str; 3] = ["red", "green", "yellow"];
+
+/// Часть лунохода, у которой есть скин.
+#[derive(Clone, Copy)]
+enum Part {
+    Body,
+    Track,
+}
+
+impl Part {
+    /// Часть по пути текстуры цвета исходного материала: она из файла модели корпуса или гусеницы.
+    fn of(texture: Option<&AssetPath>) -> Option<Part> {
+        let path = texture?.path().to_string_lossy();
+        if path.contains(BODY_MODEL) {
+            Some(Part::Body)
+        } else if path.contains(TRACK_MODEL) {
+            Some(Part::Track)
+        } else {
+            None
+        }
     }
+}
+
+/// Текстуры-скины игроков 2–4 для корпуса и гусеничного блока.
+#[derive(Resource)]
+pub struct RoverSkins {
+    body: [Handle<Image>; 3],
+    track: [Handle<Image>; 3],
+}
+
+impl RoverSkins {
+    fn get(&self, player: Player, part: Part) -> Option<&Handle<Image>> {
+        let slot = usize::from(player.0).checked_sub(1)?.min(SKIN_COLORS.len() - 1);
+        Some(match part {
+            Part::Body => &self.body[slot],
+            Part::Track => &self.track[slot],
+        })
+    }
+}
+
+/// Грузит скины при запуске: загрузка игры их ждёт, а на телефоне их уменьшает `lod`, как текстуры
+/// моделей. Данные нужны только рендеру.
+fn load_skins(mut commands: Commands, asset_server: Res<AssetServer>, mut preload: ResMut<crate::loading::Preload>) {
+    let mut load = |part: &str, color: &str| -> Handle<Image> {
+        let handle = asset_server
+            .load_builder()
+            .with_settings(|settings: &mut ImageLoaderSettings| {
+                settings.asset_usage = RenderAssetUsages::RENDER_WORLD;
+            })
+            .load(format!("models/skins/rover_{part}_{color}.png"));
+        preload.track(handle.clone());
+        handle
+    };
+    let body = SKIN_COLORS.map(|color| load("body", color));
+    let track = SKIN_COLORS.map(|color| load("track", color));
+    commands.insert_resource(RoverSkins { body, track });
+}
+
+/// Материал лунохода игрока из исходного материала модели или запасного облика: единственное место,
+/// где игроки получают свой облик. У корпуса и гусеницы модели — текстура-скин игрока, у запасного
+/// облика без текстуры — подкраска цветом игрока. Флаги материала не меняются: класс конвейера
+/// тот же, прогрев шейдеров его уже собрал.
+pub fn player_paint(
+    player: Player,
+    original: &StandardMaterial,
+    texture: Option<&AssetPath>,
+    skins: &RoverSkins,
+) -> StandardMaterial {
+    let mut painted = original.clone();
+    if player.0 == 0 {
+        return painted;
+    }
+    if let Some(skin) = Part::of(texture).and_then(|part| skins.get(player, part)) {
+        painted.base_color_texture = Some(skin.clone());
+        return painted;
+    }
+    let tint = Color::WHITE.mix(&player_color(player), 0.7).to_linear();
+    let base = original.base_color.to_linear();
+    painted.base_color = Color::LinearRgba(LinearRgba::new(
+        base.red * tint.red,
+        base.green * tint.green,
+        base.blue * tint.blue,
+        base.alpha,
+    ));
     painted
 }
 
@@ -160,6 +233,8 @@ fn paint_rovers(
     >,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut paints: Local<Paints>,
+    skins: Res<RoverSkins>,
+    asset_server: Res<AssetServer>,
     added: Query<(), Added<Mesh3d>>,
     mut flash_ended: RemovedComponents<crate::combat::FlashedMesh>,
 ) {
@@ -181,7 +256,11 @@ fn paint_rovers(
                         let Some(original) = materials.get(id) else {
                             continue;
                         };
-                        let painted = player_paint(*player, original);
+                        let texture = original
+                            .base_color_texture
+                            .as_ref()
+                            .and_then(|texture| asset_server.get_path(texture.id()));
+                        let painted = player_paint(*player, original, texture.as_ref(), &skins);
                         let handle = materials.add(painted);
                         paints.0.insert((*player, id), handle.clone());
                         handle

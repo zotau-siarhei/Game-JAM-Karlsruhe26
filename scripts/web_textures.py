@@ -1,4 +1,4 @@
-"""Уменьшает текстуры внутри моделей glb для браузерной сборки.
+"""Уменьшает текстуры внутри моделей glb и скины луноходов (`models/skins/*.png`) для браузерной сборки.
 
     python3 -I scripts/web_textures.py <папка assets> <кэш> [предел, по умолчанию 1024]
 
@@ -101,15 +101,16 @@ def main() -> None:
     before = after = 0
     for directory, _, names in os.walk(assets):
         for name in sorted(names):
-            if not name.endswith(".glb"):
+            skin = name.endswith(".png") and os.path.basename(directory) == "skins"
+            if not name.endswith(".glb") and not skin:
                 continue
             path = os.path.join(directory, name)
             with open(path, "rb") as handle:
                 raw = handle.read()
             key = hashlib.sha256(raw + str(limit).encode()).hexdigest()[:24]
-            cached = os.path.join(cache, key + ".glb")
+            cached = os.path.join(cache, key + (".png" if skin else ".glb"))
             if not os.path.exists(cached):
-                smaller = shrink_glb(raw, limit) or raw
+                smaller = (shrink_image(raw, limit) if skin else shrink_glb(raw, limit)) or raw
                 with open(cached + ".tmp", "wb") as handle:
                     handle.write(smaller)
                 os.replace(cached + ".tmp", cached)
