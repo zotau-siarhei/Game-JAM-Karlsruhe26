@@ -7,7 +7,8 @@
 Графика лежит рядом: значок `icon-512.png` (512×512), обложка `feature-graphic.png` (1024×500), снимки экрана
 `screenshots/*.jpg` (1920×1080, 7 штук; Play берёт от 2 до 8 для телефона). Сняты сборкой для компьютера с профилем `android-high` и `--touch` (`src/debug_shot.rs`).
 
-Категория: **Игры → Аркады** (Arcade). Теги: Shooter, Arcade, Action, Offline, Single player.
+Категория: **Игры → Аркады** (Arcade). Теги: Shooter, Arcade, Action, Offline, Single player. Выпуск с
+мультиплеером (ветка `uplink`) меняет теги и последнюю строку описания — см. `play-console.md`, «Выпуск с мультиплеером».
 
 ## App name (26 символов)
 

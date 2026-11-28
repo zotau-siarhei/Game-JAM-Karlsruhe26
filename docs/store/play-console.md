@@ -69,6 +69,31 @@
   к ней доступа не имеет.
 - Итог в карточке: «No data collected», «No data shared».
 
+### Выпуск с мультиплеером (ветка `uplink`)
+
+Пока в Play выпуски без сети, действуют ответы выше. Выпуск с «Мультиплеером» (вход Google, сервер комнат,
+ретранслятор; `PRIVACY.md` уже описывает его) меняет анкеты так:
+
+- **App access** — «All or some functionality is restricted»: мультиплеер требует входа в любой аккаунт Google
+  (вход по коду на google.com/device). Инструкция для проверки: «Multiplayer → Sign in with Google, enter the
+  shown code at google.com/device with any Google account; single player needs no sign-in». Свой тестовый аккаунт
+  давать не нужно.
+- **Data safety** — «Does your app collect or share…» — **Yes**, только при мультиплеере:
+  - Personal info → **User IDs** (идентификатор аккаунта Google `sub`): collected, not shared; purpose — App
+    functionality, Account management; optional (одиночная игра без него); на сервере только пока открыта комната.
+  - Personal info → **Name**, **Email address**: лежат в ID token, который уходит серверу; сервер их не хранит и
+    не пишет в журнал — collected, **processed ephemerally**, not shared; purpose — Account management; optional.
+  - Остальные типы (местоположение, контакты, файлы, сообщения, история, идентификаторы устройства) — нет.
+    Сетевой адрес соединения служба держит в памяти, пока игрок в комнате, в журнал он не попадает.
+  - Data encrypted in transit — **Yes** (HTTPS к Google, QUIC/TLS к серверу и между игроками).
+  - Deletion — данные на сервере не хранятся после закрытия комнаты; на устройстве вход стирается выходом из
+    аккаунта в «Мультиплеере» или удалением игры.
+- **Content rating** — «Users can interact» — **Yes**: совместная игра до 4 игроков без чата; другие игроки
+  видят только имя для рекордов (до 5 символов). Передачи местоположения и покупок нет.
+- Карточка: теги — Shooter, Arcade, Action, **Multiplayer, Co-op**; последнюю строку описания «Fully offline…»
+  заменить на «Single player works fully offline. Co-op multiplayer for up to 4 players needs a Google account.
+  No ads, no in-app purchases, no data sold.» (`listing.md`).
+
 ### Content rating (анкета IARC)
 
 Категория: **Game**. Факты для ответов:
@@ -79,7 +104,7 @@
   Крови, расчленения и жестокости к людям нет. Оружие: пулемёт, мортира, ракеты, лазер, авиаудар.
 - Страх и ужасы — нет. Сексуальное содержание, нагота — нет. Ненормативная лексика — нет (реплики штаба проверены).
 - Наркотики, алкоголь, табак — нет. Азартные игры и их имитация — нет.
-- Общение пользователей, обмен контентом, передача местоположения — нет (игра без сети).
+- Общение пользователей, обмен контентом, передача местоположения — нет (выпуск без сети; с мультиплеером — см. выше).
 - Покупки в приложении, цифровые товары — нет.
 
 ### Target audience and content

@@ -1,15 +1,17 @@
 # Privacy Policy
 
-*Effective date: November 23, 2026. Applies to Space Guard for Android (`io.github.zotausiarhei.spaceguard`).*
+*Effective date: November 28, 2026. Applies to Space Guard (`io.github.zotausiarhei.spaceguard`) on all platforms.*
 
 [Русская версия ниже](#политика-конфиденциальности)
 
-Space Guard does not collect, store on a server, share or sell any personal or device data.
+Space Guard does not collect, share or sell personal data, and has no ads, analytics, in-app purchases or
+crash reporting of its own. The single-player game works without the Internet; the network is used only for
+multiplayer, and only after you choose it in the "Multiplayer" menu.
 
-- **No network access.** The game does not request the Internet permission, so nothing it handles can leave the
-  device through the game.
-- **No accounts, ads, analytics, in-app purchases or crash reporting.** The game contains no third-party SDKs that
-  track players.
+**Single player**
+
+- **No network traffic.** A single-player run sends nothing anywhere.
+- **No third-party SDKs that track players.** No ads, no analytics, no accounts.
 - **Google Play statistics.** If you allow your device to share usage and diagnostics data with Google,
   Google Play may show the developers anonymous, aggregated crash and performance statistics (Android vitals).
   Google collects them under the [Google Privacy Policy](https://policies.google.com/privacy), not the game.
@@ -17,10 +19,31 @@ Space Guard does not collect, store on a server, share or sell any personal or d
 - **Local data only.** Game settings (graphics quality, volumes, subtitles, difficulty) and the high-score tables
   (a name of up to five letters or digits typed by the player and the survival time) are stored in the game's
   private storage on the device. They are deleted when the game is uninstalled. If you have turned on Android
-  backup for your Google account, Android may include these files in that backup; the developers have no access
-  to it.
+  backup for your Google account, Android may include the high-score tables in that backup; the developers have
+  no access to it.
 
-**Children.** The game is not directed at children under 13 and collects no data from anyone.
+**Multiplayer (only if you use it)**
+
+- **Sign-in with Google.** Multiplayer needs a Google account. You sign in on Google's own page
+  (google.com/device), on this or any other device; the game never sees your password. The game receives from
+  Google your account identifier, name and e-mail address and a sign-in token, and keeps them only on the device
+  (a file next to the settings, excluded from Android backup). Signing out or uninstalling the game deletes it.
+- **Room server.** To create or join a room, the game sends a short-lived Google ID token to the game's room
+  server. The server checks it with Google's public keys and identifies players only by the Google account
+  identifier (`sub`); the name and e-mail address inside the token are not stored or logged. While you play, the
+  server knows your account identifier, your room code, the type of your device (phone, tablet or computer) and
+  the network address of your connection, and forgets them when the room closes. It keeps no player history; its
+  log contains only totals (rooms, players, host changes, relayed bytes) without addresses or identifiers.
+- **Relay.** If players cannot connect to each other directly, their traffic goes through the relay on the same
+  server. The game traffic is end-to-end encrypted between the players; the relay forwards it and cannot read it.
+  The relay only lets in signed-in players.
+- **Other players.** Players in your room see the name you typed for the high-score table (up to five letters or
+  digits), your rover and what happens in the run. When the connection is direct, the devices in a room learn each
+  other's network (IP) addresses, as in any online game. Your Google name and e-mail address are not sent to other
+  players.
+- **No data is sold or used for advertising.** Nothing is shared with third parties except Google for sign-in.
+
+**Children.** The game is not directed at children under 13.
 
 **Changes.** Any change to this policy will be published in this file in the project repository:
 <https://github.com/zotau-siarhei/Game-JAM-Karlsruhe26/blob/main/PRIVACY.md>
@@ -31,15 +54,16 @@ Space Guard does not collect, store on a server, share or sell any personal or d
 
 # Политика конфиденциальности
 
-*Действует с 23 ноября 2026 года. Относится к игре Space Guard для Android (`io.github.zotausiarhei.spaceguard`).*
+*Действует с 28 ноября 2026 года. Относится к игре Space Guard (`io.github.zotausiarhei.spaceguard`) на всех платформах.*
 
-Space Guard не собирает, не хранит на серверах, не передаёт и не продаёт никакие персональные данные и данные
-устройства.
+Space Guard не собирает, не передаёт и не продаёт персональные данные; своей рекламы, аналитики, покупок и
+отчётов о сбоях в игре нет. Одиночная игра работает без интернета; сеть нужна только для мультиплеера и только
+после того, как вы выбрали его в меню «Мультиплеер».
 
-- **Нет доступа к сети.** Игра не запрашивает разрешение на доступ в интернет, поэтому ничто не может покинуть
-  устройство через игру.
-- **Нет аккаунтов, рекламы, аналитики, покупок и отчётов о сбоях.** В игре нет сторонних SDK, которые отслеживают
-  игроков.
+**Одиночная игра**
+
+- **Без сетевого трафика.** Одиночный забег ничего никуда не отправляет.
+- **Нет сторонних SDK, которые отслеживают игроков.** Нет рекламы, аналитики и аккаунтов.
 - **Статистика Google Play.** Если на устройстве разрешена отправка в Google данных об использовании и диагностике,
   Google Play может показывать разработчикам обезличенную сводную статистику сбоев и скорости (Android vitals).
   Её собирает Google по своей [политике конфиденциальности](https://policies.google.com/privacy?hl=ru), а не игра.
@@ -47,9 +71,29 @@ Space Guard не собирает, не хранит на серверах, не
 - **Только локальные данные.** Настройки игры (качество картинки, громкость, субтитры, сложность) и таблицы рекордов
   (имя до пяти букв или цифр, которое вводит игрок, и время выживания) хранятся в закрытом хранилище игры на
   устройстве и удаляются вместе с игрой. Если в аккаунте Google включено резервное копирование Android, система
-  может включить эти файлы в копию; у разработчиков доступа к ней нет.
+  может включить таблицы рекордов в копию; у разработчиков доступа к ней нет.
 
-**Дети.** Игра не предназначена для детей младше 13 лет и ни у кого не собирает данных.
+**Мультиплеер (только если вы им пользуетесь)**
+
+- **Вход через Google.** Для мультиплеера нужен аккаунт Google. Вход идёт на странице самого Google
+  (google.com/device), на этом или любом другом устройстве; пароль игра не видит. От Google игра получает
+  идентификатор аккаунта, имя, адрес почты и токен входа и хранит их только на устройстве (файл рядом с
+  настройками, в резервную копию Android не входит). Выход из аккаунта или удаление игры стирают его.
+- **Сервер комнат.** Чтобы создать комнату или войти в неё, игра отправляет серверу комнат короткоживущий токен
+  Google (ID token). Сервер проверяет его открытыми ключами Google и различает игроков только по идентификатору
+  аккаунта Google (`sub`); имя и почту из токена он не хранит и не пишет в журнал. Пока идёт игра, сервер знает
+  идентификатор аккаунта, код комнаты, тип устройства (телефон, планшет, компьютер) и сетевой адрес соединения и
+  забывает их, когда комната закрывается. Истории игроков нет; в журнале сервера — только итоги (комнаты, игроки,
+  смены хоста, байты ретранслятора) без адресов и идентификаторов.
+- **Ретранслятор.** Если игроки не могут соединиться напрямую, их трафик идёт через ретранслятор на том же
+  сервере. Трафик игры зашифрован между самими игроками: ретранслятор пересылает его и прочитать не может. Пускает
+  он только вошедших игроков.
+- **Другие игроки.** Игроки в комнате видят имя, которое вы ввели для таблицы рекордов (до пяти букв или цифр),
+  ваш луноход и ход забега. При прямом соединении устройства в комнате узнают сетевые (IP) адреса друг друга, как
+  в любой сетевой игре. Имя и почта вашего аккаунта Google другим игрокам не отправляются.
+- **Данные не продаются и не используются для рекламы.** Третьим лицам ничего не передаётся, кроме Google для входа.
+
+**Дети.** Игра не предназначена для детей младше 13 лет.
 
 **Изменения.** Любое изменение политики публикуется в этом файле репозитория проекта:
 <https://github.com/zotau-siarhei/Game-JAM-Karlsruhe26/blob/main/PRIVACY.md>
