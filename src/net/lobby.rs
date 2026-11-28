@@ -290,7 +290,7 @@ fn lobby_input(
     view: Res<LobbyView>,
     room: Res<Room>,
     (mut copied, mut countdown): (ResMut<Copied>, ResMut<Countdown>),
-    mut client: ResMut<crate::rooms::client::Client>,
+    mut leave: MessageWriter<crate::rooms::LeaveNetwork>,
     mut start: StartParams,
     mut together_since: Local<Option<f32>>,
 ) {
@@ -309,7 +309,7 @@ fn lobby_input(
     if keys.just_pressed(KeyCode::KeyC)
         && let Some(code) = code
     {
-        let done = crate::google_auth::copy_text(code);
+        let done = copy_code(code);
         info!("Сеть: код комнаты {code} скопирован: {done}");
         copied.set_if_neq(Copied(done));
     }
@@ -319,8 +319,7 @@ fn lobby_input(
         info!("Сеть: быстрая игра — играть одному");
         start.difficulty.set_if_neq(RunDifficulty(settings.difficulty));
         start.world.start_run();
-        crate::rooms::client::leave(&mut start.commands, Some(&link), &mut client);
-        start.commands.insert_resource(Room::Idle);
+        leave.write(crate::rooms::LeaveNetwork);
         return;
     }
     if *role != NetRole::Host {
@@ -354,6 +353,37 @@ fn lobby_input(
         // Комната службы больше не принимает новых игроков (без службы пакет никуда не уходит).
         link.send_service(super::protocol::ToService::RunStarted);
         begin_run(&mut start, seed, lobby.difficulty, &lobby.players, 0);
+    }
+}
+
+/// Код комнаты в буфер обмена. На компьютере — `arboard`: буфер живёт, пока жив его владелец, поэтому
+/// он хранится до конца игры (на X11 содержимое отдаёт процесс игры). На телефоне — как код входа Google.
+fn copy_code(code: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+        let Ok(mut slot) = CLIPBOARD.lock() else { return false };
+        if slot.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => *slot = Some(clipboard),
+                Err(error) => {
+                    warn!("Сеть: буфер обмена недоступен: {error}");
+                    return crate::google_auth::copy_text(code);
+                }
+            }
+        }
+        match slot.as_mut().map(|clipboard| clipboard.set_text(code)) {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                warn!("Сеть: код не скопирован: {error}");
+                crate::google_auth::copy_text(code)
+            }
+            None => false,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        crate::google_auth::copy_text(code)
     }
 }
 

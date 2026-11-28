@@ -35,6 +35,11 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 # Корень сертификата своего ретранслятора из PEM (`src/net/server.rs`).
 rustls-pki-types = { version = "1", features = ["alloc"] }
 
+# Код комнаты в буфер обмена на компьютере (`net::lobby`): Wayland, X11, macOS, Windows без внешних
+# программ. На телефонах — «Поделиться» системы.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
 # Браузерная сборка (`scripts/build-web.sh`): частицы bevy_hanabi считаются вычислительными
 # шейдерами, поэтому нужен WebGPU, а не WebGL2. На нативную сборку секция не влияет.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

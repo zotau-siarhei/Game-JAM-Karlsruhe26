@@ -75,6 +75,11 @@ impl Room {
         self.seats.iter().filter_map(|(player, seat)| Some((*player, seat.session?)))
     }
 
+    /// Хост на связи: в лобби без хоста новому игроку не к кому соединяться.
+    fn host_online(&self) -> bool {
+        self.host.and_then(|host| self.seats.get(&host)).is_some_and(|seat| seat.session.is_some())
+    }
+
     fn free_place(&self) -> Option<u8> {
         (0..MAX_PLAYERS).find(|player| !self.seats.contains_key(player))
     }
@@ -203,7 +208,7 @@ impl Rooms {
                 let open = self
                     .rooms
                     .iter()
-                    .filter(|(_, room)| room.quick && !room.running && room.difficulty == difficulty)
+                    .filter(|(_, room)| room.quick && !room.running && room.difficulty == difficulty && room.host_online())
                     .filter(|(_, room)| room.seats.len() < MAX_PLAYERS as usize)
                     .max_by_key(|(_, room)| (room.seats.len(), std::cmp::Reverse(room.created)))
                     .map(|(code, _)| code.clone());
@@ -301,6 +306,10 @@ impl Rooms {
         };
         if room.running {
             return error(RoomError::RunInProgress);
+        }
+        // Лобби, где хост оборвался и ещё не вернулся: соединяться не с кем.
+        if !room.host_online() {
+            return error(RoomError::NotFound);
         }
         let Some(player) = room.free_place() else {
             return error(RoomError::Full);
@@ -585,6 +594,21 @@ mod tests {
         let (code3, ..) = joined_code(&world.send(other, ToService::QuickMatch { difficulty: 2 }, 0.2));
         assert_eq!((code1.as_str(), player1, player2), (code2.as_str(), 0, 1));
         assert_ne!(code3, code1, "другая сложность — другая комната");
+    }
+
+    #[test]
+    fn в_лобби_без_хоста_не_входят() {
+        let mut world = World::new();
+        let host = world.player(1, DeviceClass::Computer);
+        let (code, ..) = joined_code(&world.send(host, ToService::QuickMatch { difficulty: 1 }, 0.0));
+        world.rooms.disconnect(host, world.at(0.5));
+        let late = world.player(2, DeviceClass::Computer);
+        let (other, player, _) = joined_code(&world.send(late, ToService::QuickMatch { difficulty: 1 }, 1.0));
+        assert_ne!(other, code, "быстрая игра не ставит в комнату с оборванным хостом");
+        assert_eq!(player, 0, "новый игрок — хост своей комнаты");
+        let third = world.player(3, DeviceClass::Computer);
+        let out = world.send(third, ToService::JoinRoom { code }, 1.5);
+        assert!(matches!(&out[..], [Out::Send(_, FromService::RoomError(RoomError::NotFound))]), "{out:?}");
     }
 
     #[test]

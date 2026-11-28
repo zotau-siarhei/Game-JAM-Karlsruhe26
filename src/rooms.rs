@@ -32,11 +32,14 @@ impl Plugin for RoomsPlugin {
         let room = Room::NoServer;
         app.insert_resource(room)
             .init_resource::<CodeEntry>()
-            .add_message::<RoomRequest>();
+            .add_message::<RoomRequest>()
+            .add_message::<LeaveNetwork>();
         #[cfg(not(target_arch = "wasm32"))]
         {
             app.init_resource::<client::Client>()
                 .add_systems(OnEnter(crate::run::GameState::Menu), client::leave_on_menu)
+                // В начале кадра: посреди `Update` системы с `Res<NetLink>` уже могли пройти проверку условий.
+                .add_systems(First, client::leave_on_request)
                 .add_systems(
                 Update,
                 (client::auto_request, client::handle_requests, client::pump)
@@ -77,6 +80,11 @@ pub enum RoomRequest {
     Quick { difficulty: u8 },
     Leave,
 }
+
+/// Выйти из сетевой игры и комнаты, не уходя в меню (быстрая игра — «играть одному»). Выполняется
+/// в начале следующего кадра.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct LeaveNetwork;
 
 /// Код, который игрок набирает на экране «Войти по коду».
 #[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
@@ -288,6 +296,22 @@ pub(crate) mod client {
         if matches!(*room, Room::InRoom { .. } | Room::Connecting) {
             *room = Room::Idle;
         }
+    }
+
+    /// [`super::LeaveNetwork`]: выход из сети и комнаты.
+    pub fn leave_on_request(
+        mut commands: Commands,
+        mut requests: MessageReader<super::LeaveNetwork>,
+        link: Option<Res<NetLink>>,
+        mut client: ResMut<Client>,
+        mut room: ResMut<Room>,
+    ) {
+        if requests.read().count() == 0 {
+            return;
+        }
+        info!("Комнаты: выход из сетевой игры");
+        leave(&mut commands, link.as_deref(), &mut client);
+        *room = Room::Idle;
     }
 
     /// Всё, что меняет ответ службы.

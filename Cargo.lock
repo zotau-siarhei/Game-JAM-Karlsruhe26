@@ -6761,6 +6761,7 @@ checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
 name = "space_guard"
 version = "0.4.1"
 dependencies = [
+ "arboard",
  "bevy",
  "bevy_hanabi",
  "bevy_trauma_shake",

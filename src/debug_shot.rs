@@ -48,8 +48,8 @@
 //! - `SPACE_GUARD_MENU=difficulty|settings|records|records-hard|authors|online` — меню сразу открывает
 //!   этот подэкран (`menu`): снять его без рук.
 //! - `SPACE_GUARD_KEYS=down,down,enter,left` — через секунду после входа в меню клавиши нажимаются
-//!   по одной раз в 0,4 с (`up`, `down`, `left`, `right`, `enter`, `space`, `esc`, `q`): пройти
-//!   меню без рук.
+//!   по одной раз в 0,4 с (`up`, `down`, `left`, `right`, `enter`, `space`, `esc`, `q`, `c`, `p`): пройти
+//!   меню без рук. С `SPACE_GUARD_KEYS_IN=lobby` — после входа в лобби сетевой игры.
 //! - `SPACE_GUARD_PAUSE_AT=секунд` — на этой секунде забега нажимается Esc: пауза.
 
 use bevy::prelude::*;
@@ -87,6 +87,8 @@ impl Plugin for DebugShotPlugin {
                 "space" => Some(KeyCode::Space),
                 "esc" => Some(KeyCode::Escape),
                 "q" => Some(KeyCode::KeyQ),
+                "c" => Some(KeyCode::KeyC),
+                "p" => Some(KeyCode::KeyP),
                 _ => None,
             })
             .collect();
@@ -163,7 +165,9 @@ fn press_keys(
         keys.release(key);
     }
     let now = time.elapsed_secs();
-    if start.is_none() && *state.get() == GameState::Menu {
+    // `SPACE_GUARD_KEYS_IN=lobby` — клавиши после входа в лобби сетевой игры, а не в меню.
+    let wanted = if std::env::var("SPACE_GUARD_KEYS_IN").is_ok_and(|value| value == "lobby") { GameState::Lobby } else { GameState::Menu };
+    if start.is_none() && *state.get() == wanted {
         *start = Some(now + 1.0);
     }
     let Some(begin) = *start else {
