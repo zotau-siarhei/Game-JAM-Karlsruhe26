@@ -14,7 +14,7 @@ use noise::{NoiseFn, Perlin};
 
 use crate::fire::Fire;
 use crate::camera::Focus;
-use crate::frame::GameSet;
+use crate::frame::{GameSet, RunMessages};
 use crate::models::Models;
 use crate::obstacles::{Obstacle, Shape};
 use crate::rover::Rover;
@@ -89,14 +89,19 @@ impl Plugin for PropsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Props>()
             .init_resource::<SpawnedProps>()
+            .add_run_message::<PropBroken>()
             .add_systems(Startup, create_prop_assets)
             .add_systems(
                 Update,
                 (
                     reset_props.in_set(GameSet::Reset),
                     crush_small_props.in_set(GameSet::Simulation),
-                    shockwave_props.run_if(crate::netplay::authority).in_set(GameSet::Damage),
+                    // У клиента — только качание деревьев: мелочь и деревья рушит хост (`PropBroken`).
+                    shockwave_props.in_set(GameSet::Damage),
                     (remember_prop_health, break_props).chain().in_set(GameSet::Death),
+                    props_from_host.run_if(crate::netplay::client).in_set(GameSet::SimulationShared),
+                    // До подгрузки: участки, построенные заново, появятся в этом же кадре.
+                    rebuild_replaced.run_if(crate::netplay::client).in_set(GameSet::Streaming).before(stream_props),
                     remove_dead_props.in_set(GameSet::Cleanup),
                     // После луж: объекты на месте лужи уступают ей до появления.
                     stream_props.after(crate::puddles::place_puddles).after(crate::paths::paint_paths).in_set(GameSet::Streaming),
@@ -120,6 +125,19 @@ pub enum PropKind {
 }
 
 impl PropKind {
+    /// Все виды по порядку: номер вида в сетевом пакете.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub const ALL: [PropKind; 8] = [
+        PropKind::Tree,
+        PropKind::Bush,
+        PropKind::Rock,
+        PropKind::Boulder,
+        PropKind::Crystal,
+        PropKind::Fence,
+        PropKind::Post,
+        PropKind::Antenna,
+    ];
+
     /// Крупный объект — препятствие. Мелкий машина сносит на ходу.
     pub fn is_large(self) -> bool {
         matches!(self, PropKind::Tree | PropKind::Boulder | PropKind::Crystal)
@@ -203,6 +221,126 @@ impl Props {
 
     pub fn get_mut(&mut self, coord: IVec2, index: usize) -> Option<&mut PropState> {
         self.chunks.get_mut(&coord)?.get_mut(index)
+    }
+
+    /// Номер объекта по ключу хоста: участок, номер, вид и основание. Обычно номер совпадает; если
+    /// участок у клиента построился иначе (рельеф под порогом уклона успел измениться), — ближайший
+    /// объект того же вида не дальше [`KEY_TOLERANCE`]. Участок строится сейчас, если его ещё нет.
+    pub fn locate(&mut self, key: &PropBroken, terrain: &Terrain, settlements: &mut Settlements) -> Option<usize> {
+        let states = self.chunk(key.chunk, terrain, settlements);
+        let gap = |s: &PropState| s.transform.translation.xz().distance(key.base.xz());
+        let fits = |s: &PropState| s.kind == key.kind && gap(s) < KEY_TOLERANCE;
+        if states.get(key.index as usize).is_some_and(fits) {
+            return Some(key.index as usize);
+        }
+        states
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| fits(s))
+            .min_by(|(_, a), (_, b)| gap(a).total_cmp(&gap(b)))
+            .map(|(i, _)| i)
+    }
+
+    /// Построенные участки и разрушенные в них объекты: номер и `F` — упавшее дерево, `D` — нет
+    /// объекта. Для сверки хоста и клиента (`debug_checks`, сцена `net`).
+    pub fn broken(&self) -> impl Iterator<Item = (IVec2, Vec<(usize, char)>)> + '_ {
+        self.chunks.iter().map(|(coord, states)| {
+            let list = states
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s.status {
+                    PropStatus::Intact => None,
+                    PropStatus::Fallen(_) => Some((i, 'F')),
+                    PropStatus::Destroyed => Some((i, 'D')),
+                })
+                .collect();
+            (*coord, list)
+        })
+    }
+}
+
+impl Props {
+    /// Клиент: дома региона `region` заменены расстановкой хоста — участки рядом с ним строятся заново
+    /// (заборы, столбы и антенны у новых домов, чистое место вокруг них). Разрушенное раньше остаётся
+    /// разрушенным: состояние переносится на объект того же вида на том же месте. Возвращает участки.
+    pub fn rebuild_near(&mut self, region: IVec2, terrain: &Terrain, settlements: &mut Settlements) -> Vec<IVec2> {
+        let (Some(seed), Some(masks)) = (self.seed, self.masks.as_ref()) else {
+            return Vec::new();
+        };
+        // Участок задевают дома регионов в 20 м от его края (`nearby_houses`).
+        let margin = 20.0 + CHUNK_SIZE as f32;
+        let center = region.as_vec2() * REGION_SIZE;
+        let reach = REGION_SIZE * 0.5 + margin;
+        let coords: Vec<IVec2> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|c| {
+                let mid = chunk_origin(*c) + Vec2::splat(CHUNK_SIZE as f32 * 0.5);
+                (mid - center).abs().max_element() < reach
+            })
+            .collect();
+        for &coord in &coords {
+            let old = self.chunks.remove(&coord).unwrap_or_default();
+            let mut fresh = generate_chunk(seed, masks, coord, terrain, settlements);
+            for state in fresh.iter_mut() {
+                let at = state.transform.translation.xz();
+                if let Some(was) = old.iter().find(|o| o.kind == state.kind && o.transform.translation.xz().distance(at) < 0.3) {
+                    state.status = was.status;
+                    state.health = was.health;
+                }
+            }
+            self.chunks.insert(coord, fresh);
+        }
+        coords
+    }
+}
+
+/// Клиент: участки у заменённого региона построены заново, их сущности убираются — `stream_props`
+/// поставит новые.
+fn rebuild_replaced(
+    mut commands: Commands,
+    mut replaced: MessageReader<crate::buildings::RegionReplaced>,
+    mut props: ResMut<Props>,
+    mut spawned: ResMut<SpawnedProps>,
+    mut settlements: ResMut<Settlements>,
+    terrain: Res<Terrain>,
+) {
+    for event in replaced.read() {
+        let coords = props.rebuild_near(event.0, &terrain, &mut settlements);
+        for coord in &coords {
+            for entity in spawned.0.remove(coord).unwrap_or_default() {
+                commands.entity(entity).try_despawn();
+            }
+        }
+        info!("Сеть: регион {} по хосту — объектов участков построено заново: {}", event.0, coords.len());
+    }
+}
+
+/// Насколько основание объекта у клиента может отстоять от основания у хоста, м.
+const KEY_TOLERANCE: f32 = 1.5;
+
+/// Объект поверхности разрушен у хоста — по ключу участка и номера (`net-coop` 6.2): клиент рушит его
+/// сразу, а выгруженный — в хранилище, и при подгрузке участка он встаёт пнём и стволом или не
+/// встаёт вовсе. `base` — основание для сверки, `away` — куда падает дерево и летят осколки.
+#[derive(Message, Debug, Clone, Copy, PartialEq)]
+pub struct PropBroken {
+    pub chunk: IVec2,
+    pub index: u32,
+    pub kind: PropKind,
+    pub base: Vec3,
+    pub away: Vec2,
+}
+
+impl PropBroken {
+    fn new(prop: &Prop, state: &PropState, away: Vec3) -> Self {
+        Self {
+            chunk: prop.chunk,
+            index: prop.index as u32,
+            kind: prop.kind,
+            base: state.transform.translation,
+            away: away.xz(),
+        }
     }
 }
 
@@ -889,6 +1027,7 @@ fn crush_small_props(
     crushable: Query<(&Prop, &Crushable, &Transform)>,
     breaker: Breaker,
     mut crushed: Local<Vec<Entity>>,
+    mut broken: MessageWriter<PropBroken>,
 ) {
     crushed.clear();
     for (vehicle, collider) in &vehicles {
@@ -905,12 +1044,13 @@ fn crush_small_props(
                 continue;
             }
             crushed.push(entity);
+            let away = (p - vehicle.translation).with_y(0.0).normalize_or(Vec3::X);
             if let Some(state) = props.get_mut(prop.chunk, prop.index) {
                 state.status = PropStatus::Destroyed;
+                broken.write(PropBroken::new(prop, state, away));
             }
             commands.entity(entity).despawn();
 
-            let away = (p - vehicle.translation).with_y(0.0).normalize_or(Vec3::X);
             shatter(&mut commands, transform, &breaker, entity, away);
         }
     }
@@ -1103,7 +1243,7 @@ struct TreeFall {
 }
 
 /// Дерево качается от дальнего взрыва: затухающая пружина наклона.
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 struct Sway {
     rest: Quat,
     axis: Vec3,
@@ -1158,7 +1298,10 @@ fn shockwave_props(
     breaker: Breaker,
     mut damage: MessageWriter<Damage>,
     mut shattered: Local<Vec<Entity>>,
+    mut broken: MessageWriter<PropBroken>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    let authority = role.is_none_or(|role| role.authority());
     // Два взрыва в одном кадре не разбивают одну мелочь дважды: команды удаления применятся позже.
     shattered.clear();
     for explosion in explosions.read() {
@@ -1187,6 +1330,9 @@ fn shockwave_props(
                 }
                 continue;
             }
+            if !authority {
+                continue;
+            }
             if !prop.kind.is_large() {
                 if shattered.contains(&entity) {
                     continue;
@@ -1194,6 +1340,7 @@ fn shockwave_props(
                 shattered.push(entity);
                 if let Some(state) = props.get_mut(prop.chunk, prop.index) {
                     state.status = PropStatus::Destroyed;
+                    broken.write(PropBroken::new(prop, state, away));
                 }
                 shatter(&mut commands, transform, &breaker, entity, away);
                 commands.entity(entity).despawn();
@@ -1229,6 +1376,7 @@ fn break_props(
     objects: Query<(&Prop, &Transform, Option<&PropBlastFrom>, Option<&Sway>)>,
     mut breaker: Breaker,
     bank: Res<crate::models::ModelBank>,
+    mut broken: MessageWriter<PropBroken>,
 ) {
     for death in died.read() {
         let Ok((prop, transform, blast, sway)) = objects.get(death.entity) else {
@@ -1244,6 +1392,25 @@ fn break_props(
         let away = blast
             .map(|b| (p - b.0).with_y(0.0).normalize_or(Vec3::X))
             .unwrap_or_else(|| Quat::from_rotation_y(p.x * 7.3 + p.z * 3.1) * Vec3::X);
+        let mut ruin = Ruin { commands: &mut commands, assets: &assets, spawned: &mut spawned, breaker: &mut breaker, bank: &bank };
+        ruin.large(death.entity, prop, state, transform, away, sway);
+        broken.write(PropBroken::new(prop, state, away));
+    }
+}
+
+/// Что нужно, чтобы разрушить объект в сцене: у хоста — по гибели, у клиента — по ключу от хоста.
+struct Ruin<'a, 'w, 's, 'bw, 'bs> {
+    commands: &'a mut Commands<'w, 's>,
+    assets: &'a PropAssets,
+    spawned: &'a mut SpawnedProps,
+    breaker: &'a mut Breaker<'bw, 'bs>,
+    bank: &'a crate::models::ModelBank,
+}
+
+impl Ruin<'_, '_, '_, '_, '_> {
+    /// Крупный объект: дерево падает от `away` и горит, валун и кристалл разлетаются кусками.
+    fn large(&mut self, entity: Entity, prop: &Prop, state: &mut PropState, transform: &Transform, away: Vec3, sway: Option<&Sway>) {
+        let p = transform.translation;
         match prop.kind {
             PropKind::Tree => {
                 let axis = Vec3::Y.cross(away).normalize_or(Vec3::X);
@@ -1263,14 +1430,14 @@ fn break_props(
                 let burn = 4.0 + (p.x * 1.7).sin().abs() * 2.0;
                 // Только «мягкие» команды: дерево могло исчезнуть в этом же кадре, и это не паника.
                 // Огонь — на кроне, ребёнком падающего дерева; пламя модуля стоит вертикально.
-                commands.spawn((
+                self.commands.spawn((
                     CrownFire { remaining: burn + 0.2 },
                     Fire::new(1.4 * transform.scale.y, 0.9).for_seconds(burn).then_smoke(CROWN_SMOKE),
-                    ChildOf(death.entity),
+                    ChildOf(entity),
                     Transform::from_xyz(0.0, flame_height, 0.0),
                 ));
-                commands
-                    .entity(death.entity)
+                self.commands
+                    .entity(entity)
                     .try_remove::<(Obstacle, Health, Sway)>()
                     .try_insert((
                         TreeFall {
@@ -1284,16 +1451,16 @@ fn break_props(
                             stump: false,
                         },
                     ));
-                let stump = spawn_stump(&mut commands, &assets, prop.chunk, prop.index, state.transform);
-                spawned.0.entry(prop.chunk).or_default().push(stump);
+                let stump = spawn_stump(self.commands, self.assets, prop.chunk, prop.index, state.transform);
+                self.spawned.0.entry(prop.chunk).or_default().push(stump);
             }
             PropKind::Boulder | PropKind::Crystal => {
                 state.status = PropStatus::Destroyed;
                 let boulder = prop.kind == PropKind::Boulder;
                 let scale = transform.scale.max_element();
                 // Куски своей модели со своих мест, разлёт от стороны удара.
-                let pieces = breaker.burst(
-                    death.entity,
+                let pieces = self.breaker.burst(
+                    entity,
                     Burst {
                         from: p - away * scale - Vec3::Y * 0.5 * scale,
                         speed: 4.0,
@@ -1311,13 +1478,13 @@ fn break_props(
                     (FormKind::Shard, GEM_COLORS[state.variant], Vec3::new(0.18, 0.5, 0.18))
                 };
                 let count = if pieces > 0 { 4 } else { 7 } + prop.index % 3;
-                let colors = prop_model(prop.kind, state.variant).and_then(|id| bank.colors(id));
+                let colors = prop_model(prop.kind, state.variant).and_then(|id| self.bank.colors(id));
                 for i in 0..count {
                     let color = colors.as_ref().map_or(color, |c| c.any(i + prop.index));
                     let a = i as f32 / count as f32 * std::f32::consts::TAU + p.x;
                     let dir = (Quat::from_rotation_y(a) * Vec3::X + away).normalize_or(Vec3::X);
                     let crumb = boulder && i % 3 == 2;
-                    breaker.debris.write(SpawnDebris {
+                    self.breaker.debris.write(SpawnDebris {
                         position: p + Vec3::Y * (0.5 + 0.2 * i as f32) * scale,
                         velocity: dir * (3.0 + i as f32 * 0.6) + Vec3::Y * (5.0 + (i % 3) as f32 * 2.0),
                         size: if crumb { size * 0.4 } else { size } * scale * (0.7 + (i % 2) as f32 * 0.5),
@@ -1331,6 +1498,74 @@ fn break_props(
             _ => {
                 state.status = PropStatus::Destroyed;
             }
+        }
+    }
+}
+
+/// Клиент сетевой игры: объект, разрушенный у хоста, — по ключу. Стоит в сцене — рушится, как у
+/// хоста: дерево падает и горит, валун разлетается, мелочь — осколками. Участок не загружен — в
+/// хранилище: при подгрузке встанут пень и ствол или ничего.
+#[allow(clippy::too_many_arguments)]
+fn props_from_host(
+    mut commands: Commands,
+    mut events: MessageReader<PropBroken>,
+    mut props: ResMut<Props>,
+    mut spawned: ResMut<SpawnedProps>,
+    mut settlements: ResMut<Settlements>,
+    terrain: Res<Terrain>,
+    assets: Res<PropAssets>,
+    objects: Query<(&Prop, &Transform, Option<&Sway>), Without<Remains>>,
+    mut breaker: Breaker,
+    bank: Res<crate::models::ModelBank>,
+) {
+    if props.seed.is_none() || settlements.seed().is_none() {
+        events.clear();
+        return;
+    }
+    for event in events.read() {
+        let Some(index) = props.locate(event, &terrain, &mut settlements) else {
+            warn!("Сеть: разрушенного объекта {:?} №{} у {:?} у клиента нет", event.kind, event.index, event.base);
+            continue;
+        };
+        let Some(state) = props.get_mut(event.chunk, index) else {
+            continue;
+        };
+        if state.status != PropStatus::Intact {
+            continue;
+        }
+        let away = Vec3::new(event.away.x, 0.0, event.away.y).normalize_or(Vec3::X);
+        let shown = spawned.0.get(&event.chunk).and_then(|list| {
+            list.iter().copied().find(|e| objects.get(*e).is_ok_and(|(p, ..)| p.index == index))
+        });
+        let Some(entity) = shown else {
+            // Не в сцене: только состояние. Ствол лежит так же, как лёг бы у хоста.
+            state.status = if state.kind == PropKind::Tree {
+                let axis = Vec3::Y.cross(away).normalize_or(Vec3::X);
+                PropStatus::Fallen(Transform {
+                    rotation: Quat::from_axis_angle(axis, std::f32::consts::FRAC_PI_2) * state.transform.rotation,
+                    ..state.transform
+                })
+            } else {
+                PropStatus::Destroyed
+            };
+            continue;
+        };
+        let Ok((prop, transform, sway)) = objects.get(entity) else {
+            continue;
+        };
+        let (prop, transform) = (*prop, *transform);
+        if !prop.kind.is_large() {
+            state.status = PropStatus::Destroyed;
+            shatter(&mut commands, &transform, &breaker, entity, away);
+            commands.entity(entity).despawn();
+            continue;
+        }
+        let sway = sway.copied();
+        let mut ruin = Ruin { commands: &mut commands, assets: &assets, spawned: &mut spawned, breaker: &mut breaker, bank: &bank };
+        ruin.large(entity, &prop, state, &transform, away, sway.as_ref());
+        // У хоста валун и кристалл уходят в уборке по нулевому здоровью; у клиента здоровья не тратят.
+        if prop.kind != PropKind::Tree {
+            commands.entity(entity).try_despawn();
         }
     }
 }

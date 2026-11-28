@@ -633,7 +633,16 @@ fn sound_props(
     mut removed: RemovedComponents<Prop>,
     mut known: Local<HashMap<Entity, (PropKind, Vec3)>>,
     mut sounds: MessageWriter<PlaySound>,
+    mut from_host: MessageReader<crate::props::PropBroken>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    // Клиент сетевой игры: гибели объектов у него нет, разрушение приходит ключом от хоста.
+    let client = role.is_some_and(|role| *role == crate::netplay::NetRole::Client);
+    for broken in from_host.read() {
+        if let Some(sound) = prop_death_sound(broken.kind).filter(|_| client) {
+            sounds.write(PlaySound::at(sound, broken.base));
+        }
+    }
     for (entity, prop, transform) in &added {
         known.insert(entity, (prop.kind, transform.translation));
     }

@@ -18,6 +18,7 @@
 //! | `HouseRuined` | да, в журнал | руины по ключу дома `HouseId` сразу и при поздней подгрузке (задача 6.2) |
 //! | `RegionHouses` | да, в журнал | расстановка домов региона от хоста (задача 6.1) |
 //! | `LinkBroken` | да, в журнал | порванное звено пути по ключу `LinkKey` (задача 6.2) |
+//! | `PropBroken` | да, в журнал | дерево, куст, камень, валун, кварц, забор, столб, антенна по ключу участка и номера (задача 6.2) |
 //! | `InterceptorHit` | да | разряд перехватчика по луноходу |
 //! | `MedkitPicked` | да | звук; здоровье приходит снимком |
 //! | `WeaponPicked` | да, с числом зарядов | звук, надпись и боезапас своего лунохода у клиента |
@@ -54,6 +55,7 @@ use crate::lava::CrustBreached;
 use crate::mortar::FireShell;
 use crate::netplay::{EntityIds, NetId, ReplicateMessage, Wire, team_from, team_u8};
 use crate::pickups::WeaponPicked;
+use crate::props::{PropBroken, PropKind};
 use crate::rails::{LinkBroken, TunnelOpened};
 use crate::railway::{Family, LineId};
 use crate::repair::MedkitPicked;
@@ -106,7 +108,8 @@ pub fn register(app: &mut App) {
         .replicate_message::<LinkBroken>()
         .replicate_message::<RegionHouses>()
         .replicate_message::<CapsuleMarked>()
-        .replicate_message::<AirstrikeCalled>();
+        .replicate_message::<AirstrikeCalled>()
+        .replicate_message::<PropBroken>();
     // Постоянные изменения забега — в журнал: их досылают вернувшемуся и новому хосту.
     super::events::journal::<Explosion>(app);
     super::events::journal::<LaserCut>(app);
@@ -115,6 +118,7 @@ pub fn register(app: &mut App) {
     super::events::journal::<HouseRuined>(app);
     super::events::journal::<LinkBroken>(app);
     super::events::journal::<RegionHouses>(app);
+    super::events::journal::<PropBroken>(app);
 }
 
 /// Сообщение, у которого форма — просто позиция.
@@ -375,6 +379,30 @@ impl Wire for LinkBroken {
     }
     fn from_wire(f: LinkForm, _: &dyn EntityIds) -> Option<Self> {
         Some(LinkBroken { line: LineId { family: family_from(f.0), index: f.1 }, index: f.2, team: team_from(f.3) })
+    }
+}
+
+/// Объект поверхности: участок, номер, вид, основание (5 см) и направление падения (курс `u8`).
+#[derive(Serialize, Deserialize)]
+pub struct PropForm(i32, i32, u16, u8, [i32; 3], u8);
+
+impl Wire for PropBroken {
+    type Form = PropForm;
+    fn to_wire(&self, _: &dyn EntityIds) -> Option<PropForm> {
+        let kind = PropKind::ALL.iter().position(|k| *k == self.kind)? as u8;
+        let base = (self.base * 20.0).round().as_ivec3().to_array();
+        let heading = (self.away.y.atan2(self.away.x) / std::f32::consts::TAU * 256.0).round() as i32;
+        Some(PropForm(self.chunk.x, self.chunk.y, u16::try_from(self.index).ok()?, kind, base, heading.rem_euclid(256) as u8))
+    }
+    fn from_wire(f: PropForm, _: &dyn EntityIds) -> Option<Self> {
+        let angle = f.5 as f32 / 256.0 * std::f32::consts::TAU;
+        Some(PropBroken {
+            chunk: IVec2::new(f.0, f.1),
+            index: u32::from(f.2),
+            kind: *PropKind::ALL.get(f.3 as usize)?,
+            base: IVec3::from_array(f.4).as_vec3() / 20.0,
+            away: Vec2::new(angle.cos(), angle.sin()),
+        })
     }
 }
 

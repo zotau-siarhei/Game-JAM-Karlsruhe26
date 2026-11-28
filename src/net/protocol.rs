@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола: при несовпадении служба отвечает [`ServiceError::WrongVersion`].
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 
 /// ALPN службы комнат.
 pub const ROOMS_ALPN: &[u8] = b"space-guard/rooms/1";

@@ -55,6 +55,7 @@ impl Plugin for PathsPlugin {
             Update,
             (
                 reset_paths.in_set(GameSet::Reset),
+                forget_replaced.in_set(GameSet::Streaming).before(paint_paths),
                 // После луж, до объектов и пересборки мешей: тропинка попадает в меш сразу, а
                 // деревья на ней убираются до своего появления.
                 paint_paths
@@ -170,6 +171,14 @@ fn reset_paths(mut rebuilt: MessageReader<WorldRebuilt>, mut paths: ResMut<Villa
     }
     paths.regions.clear();
     paths.painted.clear();
+}
+
+/// Клиент: дома региона заменены расстановкой хоста — тропинки региона прокладываются заново при
+/// следующем обращении (прогулки жителей, трава). Краска на уже покрашенной земле остаётся прежней.
+fn forget_replaced(mut replaced: MessageReader<crate::buildings::RegionReplaced>, mut paths: ResMut<VillagePaths>) {
+    for event in replaced.read() {
+        paths.regions.remove(&event.0);
+    }
 }
 
 /// Красит тропинки на земле новых участков и убирает с них деревья, кусты и камни.

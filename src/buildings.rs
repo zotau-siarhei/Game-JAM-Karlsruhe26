@@ -69,6 +69,7 @@ impl Plugin for BuildingsPlugin {
             .add_run_message::<BuildingDestroyed>()
             .add_run_message::<HouseRuined>()
             .add_run_message::<RegionHouses>()
+            .add_run_message::<RegionReplaced>()
             .add_systems(
                 Update,
                 (
@@ -206,6 +207,11 @@ pub struct RegionHouses {
     pub region: IVec2,
     pub houses: Vec<crate::settlements::HouseLayout>,
 }
+
+/// Клиент: регион, построенный своей отбраковкой иначе, чем у хоста, заменён его расстановкой.
+/// Тропинки (`paths`) и заборы с объектами вокруг домов (`props`) строятся заново.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct RegionReplaced(pub IVec2);
 
 /// Центр последнего взрыва, задевшего дом: стены падают от него.
 #[derive(Component, Debug, Clone, Copy)]
@@ -767,9 +773,11 @@ fn houses_from_host(
     mut settlements: ResMut<Settlements>,
     mut spawned: ResMut<SpawnedHouses>,
     mut visible: ResMut<VisibleChunks>,
+    mut replaced: MessageWriter<RegionReplaced>,
 ) {
     for event in regions.read() {
         if settlements.preset(event.region, event.houses.clone()) {
+            replaced.write(RegionReplaced(event.region));
             warn!("Сеть: дома региона {} у клиента разошлись с хостом — ставятся по хосту", event.region);
             spawned.0.retain(|id, entity| {
                 let keep = id.region != event.region;
