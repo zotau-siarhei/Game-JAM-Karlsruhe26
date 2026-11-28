@@ -246,7 +246,13 @@ fn watch_host(
         link.send_service(ToService::HostLost);
     }
     let Some(since) = presence.gone_since else { return };
-    if session.host.is_some() {
+    if let Some(host) = session.host {
+        // Соединение открылось, а ответа на `Rejoin` нет: закрыть и попробовать снова.
+        if session.rejoin && now - since > 8.0 && now >= presence.next_try {
+            warn!("Сеть: хост не ответил на возврат — новая попытка");
+            presence.next_try = now + RETRY;
+            link.disconnect(host, "no welcome");
+        }
         return;
     }
     let limit = if in_room { ROOM_HOST_GONE } else { HOST_GONE };
@@ -406,6 +412,7 @@ fn debug_cut(
         && now >= until
     {
         presence.cut_until = None;
+        link.set_sim(super::sim::NetSim::from_debug());
         info!("Сеть: проверка обрыва — связь снова есть");
         if matches!(*room, Room::InRoom { .. }) {
             requests.write(RoomRequest::Reconnect);
@@ -431,6 +438,8 @@ fn debug_cut(
     presence.cut_until = Some(now + length);
     warn!("Сеть: проверка обрыва — {length} с без связи");
     link.close_service();
+    // Пакеты не ходят ни туда, ни обратно: к молчащему не подключиться и по старому адресу.
+    link.set_sim(super::sim::NetSim { rtt_ms: 0.0, jitter_ms: 0.0, loss: 1.0 });
     let peers: Vec<PeerId> = session.players.keys().copied().chain(session.host).collect();
     for peer in peers {
         link.disconnect(peer, "cut");

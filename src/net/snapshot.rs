@@ -112,7 +112,9 @@ impl RawEvent for Resync {
             let mut query = world.query::<(&NetId, Has<Player>)>();
             query.iter(world).filter(|(id, rover)| !*rover && !wanted.contains(&id.0)).map(|(id, _)| *id).collect()
         };
-        let (gone, appeared) = (stale.len(), self.0.iter().filter(|s| world.resource::<Ids>().entity(NetId(s.id)).is_none()).count());
+        let fresh: Vec<(u32, u8)> = self.0.iter().filter(|s| world.resource::<Ids>().entity(NetId(s.id)).is_none()).map(|s| (s.id, s.kind)).collect();
+        let (gone, appeared) = (stale.len(), fresh.len());
+        debug!("Сеть: состав мира — новые (номер, вид): {fresh:?}, убраны: {stale:?}");
         for id in stale {
             Gone(id.0).apply(world);
         }

@@ -110,8 +110,10 @@ impl Plugin for ResidentsPlugin {
                 (
                     reset_danger.in_set(GameSet::Reset),
                     // Походка считается от высоты, которую ставит `walk`: только вместе с ним.
+                    // Идёт и у клиента сетевой игры (ничего не ставит): иначе, став хостом после смены,
+                    // он увидел бы все дома «новыми» и населил их заново.
+                    spawn_residents.in_set(GameSet::SimulationShared),
                     (
-                        spawn_residents,
                         gather_danger,
                         react_to_danger,
                         run_to_rescue,
@@ -329,7 +331,11 @@ fn spawn_residents(
     houses: Query<&House, Added<House>>,
     ruins: Query<&Ruin, Added<Ruin>>,
     residents: Query<&Resident>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    if role.is_some_and(|role| !role.authority()) {
+        return;
+    }
     let homes: Vec<HouseId> = houses.iter().map(|h| h.0).chain(ruins.iter().map(|r| r.0)).collect();
     for id in homes {
         let Some(state) = settlements.house(id) else {
