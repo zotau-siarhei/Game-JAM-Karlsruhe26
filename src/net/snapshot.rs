@@ -280,8 +280,12 @@ pub struct SnapshotStats {
     /// Клиент: кадры сущностей, стоявших дольше экстраполяции без снимков, и телепорты.
     pub stalls: u64,
     pub teleports: u64,
+    /// Клиент: показов сущностей (сущность × кадр), а не кадров.
     pub shown: u64,
     timer: f32,
+    /// Кадров за 10 с и самый долгий кадр, с.
+    frames: u64,
+    longest: f32,
 }
 
 /// Слать ли сущность на расстоянии `distance` в снимке номер `index`.
@@ -412,12 +416,25 @@ fn log_traffic(
     mut stats: ResMut<SnapshotStats>,
     ids: Res<Ids>,
     rovers: Query<(&Player, &GlobalTransform), With<crate::rover::Rover>>,
+    window: Option<Single<&Window, With<bevy::window::PrimaryWindow>>>,
 ) {
     stats.timer += time.delta_secs();
+    stats.frames += 1;
+    stats.longest = stats.longest.max(time.delta_secs());
     if stats.timer < 10.0 {
         return;
     }
-    stats.timer = 0.0;
+    let seconds = std::mem::take(&mut stats.timer);
+    let focused = window.is_some_and(|w| w.focused);
+    info!(
+        "Сеть: кадров за {seconds:.1} с — {} ({:.0} в секунду), самый долгий {:.0} мс, окно {}",
+        stats.frames,
+        stats.frames as f32 / seconds,
+        stats.longest * 1000.0,
+        if focused { "в фокусе" } else { "не в фокусе" }
+    );
+    stats.frames = 0;
+    stats.longest = 0.0;
     let mut places: Vec<(u8, Vec3)> = rovers.iter().map(|(p, t)| (p.0, t.translation())).collect();
     places.sort_by_key(|(p, _)| *p);
     let places: Vec<String> = places.iter().map(|(p, at)| format!("{p}: {:.1} {:.1}", at.x, at.z)).collect();
@@ -431,7 +448,7 @@ fn log_traffic(
             ids.len()
         ),
         NetRole::Client => info!(
-            "Сеть: принято частей снимков за 10 с — {}, сущностей {}; кадров показа {}, из них стоя без снимков {}, телепортов {}",
+            "Сеть: принято частей снимков за 10 с — {}, сущностей {}; показов сущностей {}, из них стоя без снимков {}, телепортов {}",
             stats.received,
             ids.len(),
             stats.shown,

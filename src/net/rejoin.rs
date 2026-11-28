@@ -24,6 +24,8 @@
 //! соединения (и со службой) и молчит столько секунд, потом возвращается само;
 //! `SPACE_GUARD_NET_QUIT_AT=секунда` — на этой секунде забега окно закрывается.
 
+use std::collections::HashMap;
+
 use bevy::prelude::*;
 
 use super::checkpoint;
@@ -45,6 +47,9 @@ use crate::run::{GameState, RunWorld};
 
 /// Хоста не слышно дольше — «связь потеряна», с.
 pub const LOST_AFTER: f32 = 1.5;
+/// В начале забега, пока от собеседника ещё ничего не пришло, — дольше: и хост, и клиент строят
+/// мир под занавесом, кадр при этом стоит секунды (на телефоне дольше), с.
+const START_GRACE: f32 = 15.0;
 /// Место игрока без связи держится, с.
 pub const SEAT_HOLD: f32 = 30.0;
 /// Прямое подключение: без хоста дольше — «хост вышел», с.
@@ -106,6 +111,8 @@ pub struct Presence {
     reveal: Option<f32>,
     /// Проверка обрыва: начало забега, своё молчание до.
     run_since: Option<f32>,
+    /// Клиент: в этом забеге от хоста уже что-то пришло; до того — [`START_GRACE`] вместо [`LOST_AFTER`].
+    heard_in_run: bool,
     cut_until: Option<f32>,
     cut_done: bool,
 }
@@ -174,6 +181,8 @@ fn watch_host(
     let running = in_run(state.get());
     if presence.run_since.is_none() && *state.get() == GameState::Playing {
         presence.run_since = Some(now);
+        presence.heard = now;
+        presence.heard_in_run = false;
     }
     if *role != NetRole::Client || !running {
         packets.read().count();
@@ -189,6 +198,7 @@ fn watch_host(
     for NetPacket(packet) in packets.read() {
         if session.host == Some(packet.peer) {
             presence.heard = now;
+            presence.heard_in_run = true;
             if packet.channel == Channel::Datagram && presence.switching && session.status == NetStatus::Joined {
                 // Первый снимок нового хоста: мир снова идёт.
                 info!("Сеть: первый снимок хоста после возврата");
@@ -238,7 +248,8 @@ fn watch_host(
         world.open_menu();
         return;
     }
-    presence.lost = session.host.is_none() || now - presence.heard > LOST_AFTER;
+    let quiet = if presence.heard_in_run { LOST_AFTER } else { START_GRACE };
+    presence.lost = session.host.is_none() || now - presence.heard > quiet;
     hold.set_if_neq(NetHold(presence.lost || presence.switching));
     let in_room = matches!(*room, Room::InRoom { .. });
     if presence.lost && in_room && !presence.reported && rooms.welcomed() {
@@ -332,14 +343,21 @@ fn mark_absent(
     session: Res<Session>,
     remotes: Res<Remotes>,
     rovers: Query<(Entity, &Player, Has<Absent>), (With<Rover>, With<NetDriven>)>,
+    mut since: Local<HashMap<Entity, f32>>,
 ) {
     if *role != NetRole::Host {
         return;
     }
     let now = time.elapsed_secs();
+    since.retain(|entity, _| rovers.contains(*entity));
     for (entity, player, absent) in &rovers {
         let connected = session.players.values().any(|p| p.player == player.0);
-        let fresh = remotes.0.get(&player.0).is_some_and(|remote| now - remote.received < LOST_AFTER);
+        // С появления лунохода в забеге: пока его владелец строит мир, `RoverState` не идёт.
+        let born = *since.entry(entity).or_insert(now);
+        let fresh = match remotes.0.get(&player.0).filter(|remote| remote.received >= born) {
+            Some(remote) => now - remote.received < LOST_AFTER,
+            None => now - born < START_GRACE,
+        };
         let away = !(connected && fresh);
         if away && !absent {
             info!("Сеть: игрок {} без связи — луноход стоит", player.0);
