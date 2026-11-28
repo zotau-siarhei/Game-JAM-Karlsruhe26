@@ -1103,6 +1103,8 @@ mod net_check {
     /// Сетка высот для сверки рельефа: от −120 до 120 м с шагом 2 м.
     const GRID_HALF: i32 = 60;
     const GRID_STEP: f32 = 2.0;
+    /// Расхождение высоты, которое колеями не объяснить, м.
+    const CRATER_DIFF: f32 = 0.4;
 
     /// Сводка одного устройства.
     #[derive(Serialize, Deserialize, Default)]
@@ -1111,7 +1113,8 @@ mod net_check {
         health: Vec<(u8, f32)>,
         enemies: usize,
         houses: Vec<(i32, i32, usize)>,
-        props: Vec<(i32, i32, Vec<(usize, char)>)>,
+        /// Участок и разрушенные в нём объекты: номер, `F`/`D`, x, z.
+        props: Vec<(i32, i32, Vec<(usize, char, f32, f32)>)>,
         heights: Vec<f32>,
         /// Положения луноходов раз в 50 мс: время компьютера, мс, игрок, x, z.
         history: Vec<(u64, u8, f32, f32)>,
@@ -1307,7 +1310,10 @@ mod net_check {
             health: rovers.iter().map(|(_, p, _, h)| (p.0, h.current)).collect(),
             enemies: enemies.iter().filter(|h| !h.is_dead()).count(),
             houses: settlements.destroyed().map(|id| (id.region.x, id.region.y, id.index)).collect(),
-            props: props.broken().map(|(c, list)| (c.x, c.y, list)).collect(),
+            props: props
+                .broken()
+                .map(|(c, list)| (c.x, c.y, list.into_iter().map(|(i, k, at)| (i, k, at.x, at.y)).collect()))
+                .collect(),
             heights: (-GRID_HALF..=GRID_HALF)
                 .flat_map(|z| (-GRID_HALF..=GRID_HALF).map(move |x| (x, z)))
                 .map(|(x, z)| terrain.height_at(x as f32 * GRID_STEP, z as f32 * GRID_STEP))
@@ -1367,7 +1373,11 @@ mod net_check {
         }
         // Объекты — только в участках, построенных у обоих, у места боя: дальние участки клиент мог
         // построить ключом от хоста раньше, чем их меш (а с ним лужи и тропинки) появился в сцене.
-        let c_props: HashMap<(i32, i32), &Vec<(usize, char)>> = client.props.iter().map(|(x, z, l)| ((*x, *z), l)).collect();
+        // Объекты у свежих взрывов не считаются: клиент пишет сводку позже хоста.
+        let fresh: Vec<_> = host.recent.iter().chain(&client.recent).collect();
+        let near_fresh = |x: f32, z: f32| fresh.iter().any(|(fx, fz, r)| Vec2::new(x, z).distance(Vec2::new(*fx, *fz)) < r * 2.0 + 2.0);
+        type Broken<'a> = &'a Vec<(usize, char, f32, f32)>;
+        let c_props: HashMap<(i32, i32), Broken> = client.props.iter().map(|(x, z, l)| ((*x, *z), l)).collect();
         let (mut both, mut missing, mut extra, mut total) = (0, 0, 0, 0);
         for (x, z, list) in &host.props {
             let middle = crate::terrain::chunk_origin(IVec2::new(*x, *z)) + Vec2::splat(crate::terrain::CHUNK_SIZE as f32 * 0.5);
@@ -1376,21 +1386,21 @@ mod net_check {
             }
             let Some(other) = c_props.get(&(*x, *z)) else { continue };
             both += 1;
-            let a: HashSet<_> = list.iter().collect();
-            let b: HashSet<_> = other.iter().collect();
+            let key = |l: Broken| -> HashMap<(usize, char), (f32, f32)> { l.iter().map(|(i, k, x, z)| ((*i, *k), (*x, *z))).collect() };
+            let (a, b) = (key(list), key(other));
             total += a.len();
-            missing += a.difference(&b).count();
-            extra += b.difference(&a).count();
+            missing += a.iter().filter(|(k, (x, z))| !b.contains_key(k) && !near_fresh(*x, *z)).count();
+            extra += b.iter().filter(|(k, (x, z))| !a.contains_key(k) && !near_fresh(*x, *z)).count();
         }
-        info!("Проверка net: объекты в {both} общих участках — разрушенных у хоста {total}, нет у клиента {missing}, лишних у клиента {extra}");
-        if missing > 0 || extra > 3 {
+        info!("Проверка net: объекты в {both} общих участках — разрушенных у хоста {total}, нет у клиента {missing}, лишних у клиента {extra} (у свежих взрывов не считаются)");
+        if missing > 0 || extra > 1 {
             problems.push(format!("объекты: нет у клиента {missing}, лишних {extra}"));
         }
-        let mut differ = 0;
+        // Колеи у каждого устройства свои (`tracks.rs`): за несколько проходов — до 30 см. Кратер глубже,
+        // поэтому расхождением считается больше [`CRATER_DIFF`]; больше 5 см — для сведения.
+        let (mut ruts, mut craters, mut skipped) = (0, 0, 0);
         let mut worst = 0.0_f32;
-        let mut skipped = 0;
         let mut worst_at = Vec2::ZERO;
-        let fresh: Vec<_> = host.recent.iter().chain(&client.recent).collect();
         let side = 2 * GRID_HALF as usize + 1;
         for (i, (h, c)) in host.heights.iter().zip(&client.heights).enumerate() {
             let p = Vec2::new((i % side) as f32, (i / side) as f32) * GRID_STEP - Vec2::splat(GRID_HALF as f32 * GRID_STEP);
@@ -1403,16 +1413,16 @@ mod net_check {
                 worst = d;
                 worst_at = p;
             }
-            differ += usize::from(d > 0.05);
+            ruts += usize::from(d > 0.05 && d <= CRATER_DIFF);
+            craters += usize::from(d > CRATER_DIFF);
         }
-        let share = differ as f32 / host.heights.len().max(1) as f32;
         info!(
-            "Проверка net: рельеф — точек сетки {}, у свежих взрывов не сверяется {skipped}, расходятся больше 5 см {differ} ({:.2} %), наибольшее {worst:.2} м в {worst_at}",
+            "Проверка net: рельеф — точек сетки {}, у свежих взрывов не сверяется {skipped}, расходятся на 5–{:.0} см (колеи) {ruts}, больше — {craters}, наибольшее {worst:.2} м в {worst_at}",
             host.heights.len(),
-            share * 100.0
+            CRATER_DIFF * 100.0
         );
-        if share > 0.01 {
-            problems.push(format!("рельеф: расходятся {differ} точек"));
+        if craters > 0 {
+            problems.push(format!("рельеф: расходятся больше {CRATER_DIFF} м {craters} точек"));
         }
         // Задержки: наблюдение чужого лунохода против истории его владельца (у хоста — игрок 0).
         let (client_lag, host_lag) = (lag(&host.history, &client.history, 1), lag(&client.history, &host.history, 0));

@@ -241,17 +241,20 @@ impl Props {
             .map(|(i, _)| i)
     }
 
-    /// Построенные участки и разрушенные в них объекты: номер и `F` — упавшее дерево, `D` — нет
-    /// объекта. Для сверки хоста и клиента (`debug_checks`, сцена `net`).
-    pub fn broken(&self) -> impl Iterator<Item = (IVec2, Vec<(usize, char)>)> + '_ {
+    /// Построенные участки и разрушенные в них объекты: номер, `F` — упавшее дерево, `D` — нет
+    /// объекта, и основание. Для сверки хоста и клиента (`debug_checks`, сцена `net`).
+    pub fn broken(&self) -> impl Iterator<Item = (IVec2, Vec<(usize, char, Vec2)>)> + '_ {
         self.chunks.iter().map(|(coord, states)| {
             let list = states
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| match s.status {
-                    PropStatus::Intact => None,
-                    PropStatus::Fallen(_) => Some((i, 'F')),
-                    PropStatus::Destroyed => Some((i, 'D')),
+                .filter_map(|(i, s)| {
+                    let at = s.transform.translation.xz();
+                    match s.status {
+                        PropStatus::Intact => None,
+                        PropStatus::Fallen(_) => Some((i, 'F', at)),
+                        PropStatus::Destroyed => Some((i, 'D', at)),
+                    }
                 })
                 .collect();
             (*coord, list)
