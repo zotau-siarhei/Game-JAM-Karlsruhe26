@@ -133,6 +133,7 @@ pub fn spawn_player_rover(commands: &mut Commands, terrain: &Terrain, player: Pl
         let rover = commands.spawn((
             Rover,
             player,
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Rover, u64::from(player.0)),
             PlayerInput::default(),
             (
                 crate::weapons::CurrentWeapon::default(),

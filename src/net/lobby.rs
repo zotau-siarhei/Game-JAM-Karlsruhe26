@@ -39,9 +39,9 @@ struct LobbyScreen;
 #[derive(Resource, Debug, Default, PartialEq)]
 struct Drawn(Option<(LobbyView, NetStatus, NetRole)>);
 
-/// Начать может только хост и только вдвоём и больше.
+/// Начать может только хост, вдвоём и больше и когда все загрузились.
 pub fn can_start(role: NetRole, lobby: &Lobby) -> bool {
-    role == NetRole::Host && lobby.players.len() >= 2
+    role == NetRole::Host && lobby.players.len() >= 2 && lobby.players.iter().all(|p| p.ready)
 }
 
 /// Плагин лобби.
@@ -56,7 +56,7 @@ impl Plugin for LobbyPlugin {
                 Update,
                 (
                     // Список хоста и пакеты лобби — в любом состоянии: старт приходит и под занавесом.
-                    (host_lobby, client_lobby).after(NetPoll),
+                    (host_lobby, client_lobby, send_ready).after(NetPoll),
                     (lobby_input, draw_lobby).chain().after(host_lobby).run_if(in_state(GameState::Lobby)),
                 )
                     .in_set(GameSet::Screens)
@@ -80,6 +80,7 @@ fn host_lobby(
         return;
     }
     let mut players = vec![LobbyPlayer {
+        ready: true,
         player: 0,
         name: records.table(settings.difficulty).last_name.clone(),
         device_class: super::device_class(&crate::profile::get().name),
@@ -87,7 +88,7 @@ fn host_lobby(
     let mut remote: Vec<LobbyPlayer> = session
         .players
         .values()
-        .map(|p| LobbyPlayer { player: p.player, name: p.name.clone(), device_class: p.device_class })
+        .map(|p| LobbyPlayer { player: p.player, name: p.name.clone(), device_class: p.device_class, ready: p.ready })
         .collect();
     remote.sort_by_key(|p| p.player);
     players.extend(remote);
@@ -101,6 +102,24 @@ fn host_lobby(
     }
 }
 
+/// Клиент: загрузка кончилась и экран лобби открыт — хост узнаёт, что можно начинать.
+fn send_ready(
+    role: Res<NetRole>,
+    session: Res<Session>,
+    link: Res<NetLink>,
+    state: Res<State<GameState>>,
+    mut sent: Local<Option<super::link::PeerId>>,
+) {
+    if *role != NetRole::Client || *state.get() != GameState::Lobby || session.status != NetStatus::Joined {
+        return;
+    }
+    let Some(host) = session.host else { return };
+    if *sent != Some(host) {
+        *sent = Some(host);
+        link.send(host, &Control::Ready);
+    }
+}
+
 /// Клиент: список лобби и начало забега от хоста.
 #[allow(clippy::too_many_arguments)]
 fn client_lobby(
@@ -109,14 +128,22 @@ fn client_lobby(
     mut controls: MessageReader<NetControl>,
     mut view: ResMut<LobbyView>,
     mut start: StartParams,
+    state: Res<State<GameState>>,
+    mut pending: Local<Vec<Control>>,
 ) {
     if *role != NetRole::Client {
         controls.read().count();
         return;
     }
     view.me = session.me;
-    for message in controls.read() {
-        match &message.control {
+    // Пока своя загрузка не кончилась, старт от хоста ждёт: забег начнётся из лобби.
+    pending.extend(controls.read().map(|message| message.control.clone()));
+    if *state.get() == GameState::Loading || start.world.busy() {
+        pending.retain(|control| matches!(control, Control::StartRun { .. } | Control::Lobby(_)));
+        return;
+    }
+    for control in std::mem::take(&mut *pending) {
+        match &control {
             Control::Lobby(lobby) => {
                 if view.lobby != *lobby {
                     info!("Сеть: лобби — {} игрока, сложность {}", lobby.players.len(), lobby.difficulty);
@@ -283,6 +310,9 @@ fn draw_lobby(
                 if view.me == Some(player.player) {
                     label.push_str("  (ВЫ)");
                 }
+                if !player.ready {
+                    label.push_str("  ЗАГРУЗКА…");
+                }
                 screen
                     .spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), ..default() })
                     .with_children(|row| {
@@ -321,7 +351,7 @@ mod tests {
     use super::*;
 
     fn player(number: u8) -> LobbyPlayer {
-        LobbyPlayer { player: number, name: format!("P{number}"), device_class: DeviceClass::Computer }
+        LobbyPlayer { player: number, name: format!("P{number}"), device_class: DeviceClass::Computer, ready: true }
     }
 
     #[test]
@@ -331,5 +361,8 @@ mod tests {
         assert!(!can_start(NetRole::Host, &alone));
         assert!(can_start(NetRole::Host, &two));
         assert!(!can_start(NetRole::Client, &two));
+        let mut loading = two.clone();
+        loading.players[1].ready = false;
+        assert!(!can_start(NetRole::Host, &loading));
     }
 }

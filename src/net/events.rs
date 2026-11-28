@@ -40,6 +40,7 @@ impl EventTypes {
         self.types.iter().position(|(id, ..)| *id == TypeId::of::<T>()).map(|i| i as u16)
     }
 
+    #[allow(dead_code)]
     pub fn name(&self, index: u16) -> &'static str {
         self.types.get(index as usize).map_or("?", |(_, name, _)| name)
     }
@@ -48,6 +49,43 @@ impl EventTypes {
 /// Хост: события кадра по порядку, до отправки.
 #[derive(Resource, Default)]
 pub struct Outbox(pub Vec<(u16, Vec<u8>)>);
+
+impl Outbox {
+    /// Событие своей формы ([`RawEvent`]) — в очередь кадра.
+    pub fn push<F: RawEvent>(&mut self, types: &EventTypes, form: &F) {
+        let Some(index) = types.index_of::<F>() else {
+            warn!("Сеть: событие {} не зарегистрировано", std::any::type_name::<F>());
+            return;
+        };
+        match postcard::to_stdvec(form) {
+            Ok(body) => self.0.push((index, body)),
+            Err(error) => warn!("Сеть: событие {} не собрано: {error}", std::any::type_name::<F>()),
+        }
+    }
+}
+
+/// Событие, которое не сообщение Bevy: появление и исчезновение реплицируемых. Хост кладёт его в
+/// [`Outbox`] сам ([`Outbox::push`]), клиент применяет [`RawEvent::apply`] сразу при разборе: следующие
+/// события того же кадра уже видят поставленную сущность.
+pub trait RawEvent: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static {
+    fn apply(self, world: &mut World);
+}
+
+/// Регистрация [`RawEvent`]: номер типа в общем реестре, разбор у клиента.
+pub fn register_raw<F: RawEvent>(app: &mut App) {
+    app.init_resource::<EventTypes>();
+    let mut types = app.world_mut().resource_mut::<EventTypes>();
+    if types.index_of::<F>().is_none() {
+        types.types.push((TypeId::of::<F>(), std::any::type_name::<F>(), decode_raw::<F>));
+    }
+}
+
+fn decode_raw<F: RawEvent>(world: &mut World, body: &[u8]) {
+    match postcard::from_bytes::<F>(body) {
+        Ok(form) => form.apply(world),
+        Err(_) => warn!("Сеть: событие {} не разобрано", std::any::type_name::<F>()),
+    }
+}
 
 /// Номер следующего события хоста и счётчик для лога.
 #[derive(Resource, Default, Debug)]
@@ -124,7 +162,7 @@ fn decode<T: Wire>(world: &mut World, body: &[u8]) {
 }
 
 /// Хост: события кадра — всем клиентам по порядку, с растущим `event_id`.
-fn flush_events(role: Res<NetRole>, link: Res<NetLink>, session: Res<Session>, mut out: ResMut<Outbox>, mut log: ResMut<EventLog>) {
+pub fn flush_events(role: Res<NetRole>, link: Res<NetLink>, session: Res<Session>, mut out: ResMut<Outbox>, mut log: ResMut<EventLog>) {
     if *role != NetRole::Host {
         out.0.clear();
         return;
@@ -151,12 +189,20 @@ fn collect_events(role: Res<NetRole>, mut packets: MessageReader<NetPacket>, mut
     }
 }
 
-/// Клиент: пришедшие события пишутся сообщениями своих типов в порядке `event_id`.
+/// Клиент: пришедшие события пишутся сообщениями своих типов в порядке `event_id`. Пока свой мир
+/// забега не построен (старт от хоста ещё идёт через затемнение), события ждут: иначе перестройка мира
+/// стёрла бы поставленное по ним.
 fn apply_events(world: &mut World) {
-    let events = std::mem::take(&mut world.resource_mut::<Inbox>().0);
-    if events.is_empty() {
+    if world.resource::<Inbox>().0.is_empty() {
         return;
     }
+    let in_run = world.get_resource::<State<crate::run::GameState>>().is_none_or(|state| {
+        matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver)
+    });
+    if !in_run || world.get_resource::<crate::run::Transition>().is_some_and(|t| t.busy()) {
+        return;
+    }
+    let events = std::mem::take(&mut world.resource_mut::<Inbox>().0);
     for event in events {
         let decoder = world.resource::<EventTypes>().types.get(event.message as usize).map(|(_, _, decode)| *decode);
         match decoder {

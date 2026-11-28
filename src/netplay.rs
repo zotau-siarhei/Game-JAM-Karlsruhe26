@@ -5,6 +5,9 @@
 //! Модуль собирается и в браузере: там сети нет, роль всегда `Offline`, пересылка ничего не делает.
 //! Сам транспорт, лобби, снимки и события — в `src/net/` (только нативная сборка).
 
+// В браузере сети нет: номера, формы и регистрация остаются без вызовов.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+
 use bevy::prelude::*;
 
 /// Роль устройства в сетевой игре.
@@ -42,6 +45,7 @@ pub fn client(role: Option<Res<NetRole>>) -> bool {
 }
 
 /// Условие запуска: идёт сетевая игра (хост или клиент).
+#[allow(dead_code)]
 pub fn online(role: Option<Res<NetRole>>) -> bool {
     role.is_some_and(|role| role.online())
 }
@@ -56,6 +60,7 @@ impl NetId {
         Self((u32::from(epoch) << 24) | (counter & 0x00FF_FFFF))
     }
 
+    #[allow(dead_code)]
     pub fn epoch(self) -> u8 {
         (self.0 >> 24) as u8
     }
@@ -102,10 +107,35 @@ impl ReplicaKind {
     }
 }
 
-/// Сущность реплицируется: хост шлёт её в снимках, у клиента она стоит по снимкам.
+/// Сущность реплицируется: хост шлёт её в снимках, у клиента она стоит по снимкам. Ставит его
+/// сама функция спавна сущности (и в одиночной игре: там он ничего не делает). `aux` — уточнение
+/// облика для спавна у клиента ([`SpawnReplica::aux`]).
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replicated {
     pub kind: ReplicaKind,
+    pub aux: u64,
+}
+
+impl Replicated {
+    pub fn new(kind: ReplicaKind) -> Self {
+        Self { kind, aux: 0 }
+    }
+
+    pub fn with(kind: ReplicaKind, aux: u64) -> Self {
+        Self { kind, aux }
+    }
+}
+
+/// Дом жителя в `aux` и обратно.
+pub fn house_aux(id: crate::settlements::HouseId) -> u64 {
+    (u64::from(id.region.x as i16 as u16) << 48) | (u64::from(id.region.y as i16 as u16) << 32) | (id.index as u64 & 0xFFFF_FFFF)
+}
+
+pub fn house_from_aux(aux: u64) -> crate::settlements::HouseId {
+    crate::settlements::HouseId {
+        region: IVec2::new((aux >> 48) as u16 as i16 as i32, (aux >> 32) as u16 as i16 as i32),
+        index: (aux & 0xFFFF_FFFF) as usize,
+    }
 }
 
 /// Сущность ведёт сеть, а не это устройство: луноход другого игрока, у клиента — и враги, жители,
@@ -129,15 +159,6 @@ pub trait Wire: Message + Sized {
     fn from_wire(form: Self::Form, ids: &dyn EntityIds) -> Option<Self>;
 }
 
-/// `Vec3` в форму пакета и обратно.
-pub fn v3(v: Vec3) -> [f32; 3] {
-    v.to_array()
-}
-
-pub fn vec3(a: [f32; 3]) -> Vec3 {
-    Vec3::from_array(a)
-}
-
 /// Команда в форму пакета и обратно.
 pub fn team_u8(team: crate::combat::Team) -> u8 {
     use crate::combat::Team::*;
@@ -159,18 +180,61 @@ pub fn team_from(value: u8) -> crate::combat::Team {
     }
 }
 
+/// Появление реплицируемой сущности у клиента: что, где и с каким номером хоста. `aux` — уточнение
+/// облика: оружие ящика, вид вагона или машины Службы, дом жителя (`region << 16 | index`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SpawnReplica {
+    pub id: u32,
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub aux: u64,
+}
+
+impl SpawnReplica {
+    pub fn position(&self) -> Vec3 {
+        Vec3::from_array(self.pos)
+    }
+}
+
+/// Функция, которая ставит у клиента сущность вида по [`SpawnReplica`] теми же функциями спавна,
+/// что у хоста, и возвращает её. Модуль сущности регистрирует её [`ReplicateMessage::replica_spawner`].
+pub type Spawner = fn(&mut World, &SpawnReplica) -> Option<Entity>;
+
+/// Спавн реплицируемых по виду.
+#[derive(Resource, Default)]
+pub struct ReplicaSpawners(pub Vec<(ReplicaKind, Spawner)>);
+
+impl ReplicaSpawners {
+    pub fn get(&self, kind: ReplicaKind) -> Option<Spawner> {
+        self.0.iter().find(|(k, _)| *k == kind).map(|(_, f)| *f)
+    }
+}
+
 /// Регистрация сообщения для пересылки от хоста клиентам (поток «События»).
 pub trait ReplicateMessage {
     /// Сообщение `T` хоста пишется и у клиентов: у хоста система в конце кадра читает `T` и шлёт,
     /// у клиента сеть пишет `T` в начале кадра. Регистрировать рядом с `add_run_message`.
     /// В браузере и в одиночной игре ничего не делает.
     fn replicate_message<T: Wire>(&mut self) -> &mut Self;
+
+    /// Как клиент ставит сущности видов `kinds` по событию появления от хоста.
+    fn replica_spawner(&mut self, kinds: &[ReplicaKind], spawner: Spawner) -> &mut Self;
 }
 
 impl ReplicateMessage for App {
     fn replicate_message<T: Wire>(&mut self) -> &mut Self {
         #[cfg(not(target_arch = "wasm32"))]
         crate::net::events::register::<T>(self);
+        self
+    }
+
+    fn replica_spawner(&mut self, kinds: &[ReplicaKind], spawner: Spawner) -> &mut Self {
+        self.init_resource::<ReplicaSpawners>();
+        let mut spawners = self.world_mut().resource_mut::<ReplicaSpawners>();
+        for kind in kinds {
+            spawners.0.push((*kind, spawner));
+        }
         self
     }
 }
@@ -188,5 +252,7 @@ mod tests {
         for kind in ReplicaKind::ALL {
             assert_eq!(ReplicaKind::from_u8(kind as u8), Some(kind));
         }
+        let house = crate::settlements::HouseId { region: IVec2::new(-3, 7), index: 12 };
+        assert_eq!(house_from_aux(house_aux(house)), house);
     }
 }

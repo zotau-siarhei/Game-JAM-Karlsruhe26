@@ -134,6 +134,11 @@ pub struct ServicePlugin;
 
 impl Plugin for ServicePlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Service], spawn_replica);
+        }
         app.add_run_message::<SpawnService>()
             .add_run_message::<ServiceArrived>()
             .init_resource::<ServiceCall>()
@@ -451,6 +456,20 @@ fn spawn_service(
     }
 }
 
+/// Клиент сетевой игры: машина Службы по событию появления от хоста.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let kind = *ServiceKind::ALL.get(spawn.aux as usize)?;
+    let at = spawn.position();
+    let mut ground = at;
+    ground.y = world.resource::<Terrain>().height_at(at.x, at.z);
+    let target = at + Quat::from_rotation_y(spawn.heading) * Vec3::NEG_Z;
+    crate::net::snapshot::with_params::<(Commands, Models, Res<ServiceAssets>), _>(world, |(mut commands, mut models, assets)| {
+        spawn_vehicle(&mut commands, &mut models, &assets, ground, target, kind, 1.0);
+    });
+    crate::net::snapshot::fresh_replica(world)
+}
+
 /// Создаёт машину вида `kind` на рельефе в точке `ground` носом к `target`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_vehicle(
@@ -488,6 +507,7 @@ fn spawn_vehicle(
                 .with_rotation(Quat::from_rotation_y(heading))
                 .with_scale(Vec3::splat(scale)),
             Visibility::default(),
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Service, kind.index() as u64),
         ))
         .with_children(|parent| {
             // Модель машины стоит колёсами на земле. Без неё — корпус из примитивов: округлая

@@ -98,6 +98,7 @@ impl Plugin for RailsPlugin {
                     forget_links.in_set(GameSet::Reset),
                     // После кратеров этого кадра: пути рвутся и туннели вскрываются по новому рельефу.
                     (open_tunnels, break_links).chain().after(craters::dig_craters).run_if(crate::netplay::authority).in_set(GameSet::Damage),
+                    open_from_host.after(craters::dig_craters).run_if(crate::netplay::client).in_set(GameSet::Damage),
                     stream_links.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     settle_dust.in_set(GameSet::Presentation),
                 ),
@@ -527,71 +528,119 @@ fn open_tunnels(
                 if terrain.height_at(axis.x, axis.y) >= level + OPEN_DEPTH {
                     continue;
                 }
-                damage.opened.insert((line, seg));
                 opened.write(TunnelOpened { line, segment: seg });
-                // Полоса над путями опускается до уровня путей с насыпью, дальше откос к
-                // нетронутому склону.
-                let s0 = seg as f32 * TUNNEL_SEGMENT;
-                let samples = 8;
-                for k in 0..=samples * 2 {
-                    let s = s0 + k as f32 * TUNNEL_SEGMENT / (samples * 2) as f32;
-                    let p = terrain.lines().point(line, s);
-                    let t = terrain.lines().tangent(line, s);
-                    let side = Vec2::new(-t.y, t.x);
-                    let ground = terrain.track_level(line, s) - EMBANKMENT_HEIGHT;
-                    let reach = TRACK_BAND;
-                    let mut d = -reach;
-                    while d <= reach {
-                        let q = p + side * d;
-                        let (vx, vz) = (q.x.round() as i32, q.y.round() as i32);
-                        let dist = d.abs();
-                        let edge = ((dist - TRACK_FLAT) / (reach - TRACK_FLAT)).clamp(0.0, 1.0);
-                        let limit = ground + embankment(dist) + edge * edge * (reach - TRACK_FLAT) * 1.4;
-                        for c in terrain.edit_vertex(vx, vz, |h, color| {
-                            if *h > limit {
-                                *h = limit;
-                                color[0] = 0.32;
-                                color[1] = 0.29;
-                                color[2] = 0.26;
-                            }
-                        }) {
-                            dirty.insert(c);
-                        }
-                        d += 0.7;
-                    }
-                }
-                let mid = terrain.lines().point(line, s_mid);
-                commands.write_message(TerrainChanged {
-                    center: Vec3::new(mid.x, level, mid.y),
-                    radius: TUNNEL_SEGMENT * 0.5 + TRACK_BAND,
-                });
-                // Каменные обломки свода летят от краёв полосы наружу, на пути не ложатся; пыль — над окном.
-                let base = Vec3::new(mid.x, level + 1.0, mid.y);
-                let t = terrain.lines().tangent(line, s_mid);
-                let side = Vec2::new(-t.y, t.x);
-                for k in 0..10u32 {
-                    let out = if k % 2 == 0 { side } else { -side };
-                    let along = t * ((k / 2) as f32 - 2.0) * 1.6;
-                    let edge = mid + along + out * (TRACK_FLAT + 1.0);
-                    let speed = 2.0 + (k % 3) as f32;
-                    debris.write(SpawnDebris {
-                        position: Vec3::new(edge.x, level + 2.0 + (k % 4) as f32, edge.y),
-                        velocity: Vec3::new(out.x * speed, 3.0 + (k % 5) as f32, out.y * speed),
-                        size: Vec3::splat(0.5 + (k % 4) as f32 * 0.25),
-                        color: Color::srgb(0.46, 0.44, 0.41),
-                        burning: false,
-                        shape: crate::debris::DebrisShape::Form(crate::debris_forms::FormKind::Chunk),
-                        rotation: None,
-                    });
-                }
-                commands.spawn((
-                    RunScoped,
-                    CaveInDust { left: CAVE_IN_DUST_TIME },
-                    ParticleEffect::new(assets.dust.clone()),
-                    Transform::from_translation(base),
-                ));
+                open_segment(&mut commands, &mut terrain, &mut damage, &mut dirty, &mut debris, &assets, line, seg);
             }
         }
+    }
+    for coord in dirty {
+        for o in [IVec2::ZERO, IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
+            if let Some(e) = visible.entity(coord + o) {
+                commands.entity(e).try_insert(ChunkDirty);
+            }
+        }
+        spawned.refresh.insert(coord);
+    }
+}
+
+/// Вскрывает отрезок туннеля `seg` линии `line`: полоса над путями опускается до их уровня, свод
+/// разлетается камнями, над окном пыль. Хост вскрывает по порогу толщины (`open_tunnels`), клиент
+/// сетевой игры — по `TunnelOpened` хоста, без сравнения с порогом (`open_from_host`).
+#[allow(clippy::too_many_arguments)]
+fn open_segment(
+    commands: &mut Commands,
+    terrain: &mut Terrain,
+    damage: &mut TrackDamage,
+    dirty: &mut HashSet<IVec2>,
+    debris: &mut MessageWriter<SpawnDebris>,
+    assets: &RailAssets,
+    line: LineId,
+    seg: i32,
+) {
+    damage.opened.insert((line, seg));
+    let s_mid = (seg as f32 + 0.5) * TUNNEL_SEGMENT;
+    let level = terrain.track_level(line, s_mid);
+    // Полоса над путями опускается до уровня путей с насыпью, дальше откос к
+    // нетронутому склону.
+    let s0 = seg as f32 * TUNNEL_SEGMENT;
+    let samples = 8;
+    for k in 0..=samples * 2 {
+        let s = s0 + k as f32 * TUNNEL_SEGMENT / (samples * 2) as f32;
+        let p = terrain.lines().point(line, s);
+        let t = terrain.lines().tangent(line, s);
+        let side = Vec2::new(-t.y, t.x);
+        let ground = terrain.track_level(line, s) - EMBANKMENT_HEIGHT;
+        let reach = TRACK_BAND;
+        let mut d = -reach;
+        while d <= reach {
+            let q = p + side * d;
+            let (vx, vz) = (q.x.round() as i32, q.y.round() as i32);
+            let dist = d.abs();
+            let edge = ((dist - TRACK_FLAT) / (reach - TRACK_FLAT)).clamp(0.0, 1.0);
+            let limit = ground + embankment(dist) + edge * edge * (reach - TRACK_FLAT) * 1.4;
+            for c in terrain.edit_vertex(vx, vz, |h, color| {
+                if *h > limit {
+                    *h = limit;
+                    color[0] = 0.32;
+                    color[1] = 0.29;
+                    color[2] = 0.26;
+                }
+            }) {
+                dirty.insert(c);
+            }
+            d += 0.7;
+        }
+    }
+    let mid = terrain.lines().point(line, s_mid);
+    commands.write_message(TerrainChanged {
+        center: Vec3::new(mid.x, level, mid.y),
+        radius: TUNNEL_SEGMENT * 0.5 + TRACK_BAND,
+    });
+    // Каменные обломки свода летят от краёв полосы наружу, на пути не ложатся; пыль — над окном.
+    let base = Vec3::new(mid.x, level + 1.0, mid.y);
+    let t = terrain.lines().tangent(line, s_mid);
+    let side = Vec2::new(-t.y, t.x);
+    for k in 0..10u32 {
+        let out = if k % 2 == 0 { side } else { -side };
+        let along = t * ((k / 2) as f32 - 2.0) * 1.6;
+        let edge = mid + along + out * (TRACK_FLAT + 1.0);
+        let speed = 2.0 + (k % 3) as f32;
+        debris.write(SpawnDebris {
+            position: Vec3::new(edge.x, level + 2.0 + (k % 4) as f32, edge.y),
+            velocity: Vec3::new(out.x * speed, 3.0 + (k % 5) as f32, out.y * speed),
+            size: Vec3::splat(0.5 + (k % 4) as f32 * 0.25),
+            color: Color::srgb(0.46, 0.44, 0.41),
+            burning: false,
+            shape: crate::debris::DebrisShape::Form(crate::debris_forms::FormKind::Chunk),
+            rotation: None,
+        });
+    }
+    commands.spawn((
+        RunScoped,
+        CaveInDust { left: CAVE_IN_DUST_TIME },
+        ParticleEffect::new(assets.dust.clone()),
+        Transform::from_translation(base),
+    ));
+}
+
+/// Клиент сетевой игры: туннель, вскрытый у хоста.
+#[allow(clippy::too_many_arguments)]
+fn open_from_host(
+    mut commands: Commands,
+    mut opened: MessageReader<TunnelOpened>,
+    mut terrain: ResMut<Terrain>,
+    mut damage: ResMut<TrackDamage>,
+    mut spawned: ResMut<SpawnedLinks>,
+    visible: Res<VisibleChunks>,
+    assets: Res<RailAssets>,
+    mut debris: MessageWriter<SpawnDebris>,
+) {
+    let mut dirty: HashSet<IVec2> = HashSet::new();
+    for o in opened.read() {
+        if damage.opened.contains(&(o.line, o.segment)) {
+            continue;
+        }
+        open_segment(&mut commands, &mut terrain, &mut damage, &mut dirty, &mut debris, &assets, o.line, o.segment);
     }
     for coord in dirty {
         for o in [IVec2::ZERO, IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {

@@ -84,6 +84,11 @@ pub struct PickupsPlugin;
 
 impl Plugin for PickupsPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Crate], spawn_replica);
+        }
         app.init_resource::<CrateDirector>()
             .add_run_message::<SpawnLoot>()
             .add_run_message::<SpawnCrate>()
@@ -167,6 +172,8 @@ pub struct WeaponPicked {
     pub new: bool,
     /// Кто подобрал.
     pub rover: Entity,
+    /// Сколько зарядов добавилось: клиент сетевой игры добавляет их своему луноходу.
+    pub amount: u16,
 }
 
 /// Всплывающая надпись подбора.
@@ -457,7 +464,7 @@ fn drop_crates(
     let ground = terrain.height_at(place.x, place.z);
     if golden_due(survival.0, director.since_golden, dice.range(0.0, 1.0)) {
         director.since_golden = 0.0;
-        spawn_golden(&mut commands, &mut models, &assets, Vec3::new(place.x, ground + DROP_HEIGHT, place.z), true);
+        let _ = spawn_golden(&mut commands, &mut models, &assets, Vec3::new(place.x, ground + DROP_HEIGHT, place.z), true);
         return;
     }
 
@@ -527,6 +534,7 @@ fn spawn_crate(
                 RunScoped,
                 Transform::from_translation(at).with_scale(Vec3::splat(CRATE_SIZE)),
                 Visibility::default(),
+                crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, weapon_index(weapon) as u64),
             ))
             .with_children(|c| {
                 c.spawn((Mesh3d(parts.body.clone()), MeshMaterial3d(parts.material.clone()), place));
@@ -545,6 +553,7 @@ fn spawn_crate(
             RunScoped,
             Transform::from_translation(at).with_scale(Vec3::splat(CRATE_SIZE)),
             Visibility::default(),
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, weapon_index(weapon) as u64),
         ))
         .with_children(|c| {
             // Ящик — единичный куб в масштабе ящика; модель стоит на его дне.
@@ -656,6 +665,7 @@ fn collect(
             weapon: pickup.weapon,
             new,
             rover: rover_entity,
+            amount: added,
         });
         let label = if new {
             format!("NEW: {}", pickup.weapon.name())
@@ -719,12 +729,12 @@ fn drop_loot(
         };
         if tank && dice.range(0.0, 1.0) < GOLDEN_FROM_TANK {
             // Рядом с трофеем, чтобы не слиплись.
-            spawn_golden(&mut commands, &mut models, &assets, transform.translation() + Vec3::new(2.5, 0.0, 0.0), false);
+            let _ = spawn_golden(&mut commands, &mut models, &assets, transform.translation() + Vec3::new(2.5, 0.0, 0.0), false);
         }
         if carried.weapon == CurrentWeapon::MachineGun {
             continue;
         }
-        spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon);
+        let _ = spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon);
     }
 }
 
@@ -742,7 +752,7 @@ fn spawn_loot(
     assets: Res<PickupAssets>,
 ) {
     for r in requests.read() {
-        spawn_loot_item(&mut commands, &mut models, &assets, r.position, r.weapon);
+        let _ = spawn_loot_item(&mut commands, &mut models, &assets, r.position, r.weapon);
     }
 }
 
@@ -758,25 +768,43 @@ fn loot_model(weapon: CurrentWeapon) -> Option<&'static str> {
 
 /// Трофей — боекомплект погибшего врага: модель своего оружия, без модели — светящийся куб
 /// цвета оружия. Лежит [`LOOT_SECONDS`], перед исчезновением мигает.
-fn spawn_loot_item(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, at: Vec3, weapon: CurrentWeapon) {
+fn spawn_loot_item(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, at: Vec3, weapon: CurrentWeapon) -> Entity {
     let pickup = Pickup {
         weapon,
         amount: spec(weapon).per_crate,
         expires: Some(LOOT_SECONDS),
     };
     let cube = (Mesh3d(assets.cube.clone()), MeshMaterial3d(glow_of(assets, weapon)), NotShadowCaster);
+    let replicated = crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, (1 << 8) | weapon_index(weapon) as u64);
     let Some(id) = loot_model(weapon) else {
-        commands.spawn((pickup, RunScoped, cube, Transform::from_translation(at).with_scale(Vec3::splat(LOOT_SIZE)), Visibility::default()));
-        return;
+        return commands
+            .spawn((pickup, RunScoped, cube, Transform::from_translation(at).with_scale(Vec3::splat(LOOT_SIZE)), Visibility::default(), replicated))
+            .id();
     };
     // Единичный объём: предмет стоит центром на полметра над землёй, модель — на его дне.
     commands
-        .spawn((pickup, RunScoped, Transform::from_translation(at), Visibility::default()))
+        .spawn((pickup, RunScoped, Transform::from_translation(at), Visibility::default(), replicated))
         .with_children(|c| {
             models.spawn_visual(c, id, Transform::from_xyz(0.0, -0.5, 0.0), |spare| {
                 spare.spawn((cube.0, cube.1, cube.2, Transform::from_scale(Vec3::splat(LOOT_SIZE))));
             });
-        });
+        })
+        .id()
+}
+
+/// Клиент сетевой игры: ящик, трофей или золотой ящик по событию появления от хоста.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let weapon = *CurrentWeapon::ALL.get((spawn.aux & 0xFF) as usize)?;
+    let at = spawn.position();
+    Some(crate::net::snapshot::with_params::<(Commands, Models, Res<PickupAssets>, Res<CrateLook>), _>(
+        world,
+        |(mut commands, mut models, assets, look)| match spawn.aux >> 8 {
+            2 => spawn_golden(&mut commands, &mut models, &assets, at, false),
+            1 => spawn_loot_item(&mut commands, &mut models, &assets, at, weapon),
+            _ => spawn_crate(&mut commands, &mut models, &assets, &look, at, weapon),
+        },
+    ))
 }
 
 /// Просьба положить золотой ящик улучшения: так босс оставляет его после гибели.
@@ -792,7 +820,7 @@ fn spawn_upgrades(
     assets: Res<PickupAssets>,
 ) {
     for r in requests.read() {
-        spawn_golden(&mut commands, &mut models, &assets, r.position, false);
+        let _ = spawn_golden(&mut commands, &mut models, &assets, r.position, false);
     }
 }
 
@@ -803,7 +831,7 @@ fn golden_due(survival: f32, since_golden: f32, roll: f32) -> bool {
 }
 
 /// Золотой ящик с кружащими искрами. С парашютом — падает с неба, без — лежит на месте.
-fn spawn_golden(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, position: Vec3, parachute: bool) {
+fn spawn_golden(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, position: Vec3, parachute: bool) -> Entity {
     let id = commands
         .spawn((
             Pickup {
@@ -816,6 +844,7 @@ fn spawn_golden(commands: &mut Commands, models: &mut Models, assets: &PickupAss
             RunScoped,
             Transform::from_translation(position).with_scale(Vec3::splat(GOLDEN_SIZE)),
             Visibility::default(),
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, 2 << 8),
         ))
         .with_children(|c| {
             models.spawn_visual(c, "pickup_golden", Transform::from_xyz(0.0, -0.5, 0.0), |spare| {
@@ -845,6 +874,7 @@ fn spawn_golden(commands: &mut Commands, models: &mut Models, assets: &PickupAss
             .id();
         commands.entity(id).add_child(canopy).insert(Parachuting { canopy, sway: 0.0 });
     }
+    id
 }
 
 /// Искры кружат вокруг золотого ящика на разной высоте и мерцают размером.

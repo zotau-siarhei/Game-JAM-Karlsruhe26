@@ -208,6 +208,9 @@ impl Plugin for AudioEventsPlugin {
                     (forget_run, announce_run_start).chain().in_set(GameSet::Reset),
                     // Читает компоненты погибшего врага: пока он ещё существует.
                     (voice_enemies, sound_train_cars).in_set(GameSet::Death),
+                    // У клиента сетевой игры `Death` не идёт; погибший, пришедший от хоста, убирается
+                    // только в конце кадра (`net::snapshot`).
+                    (voice_enemies, sound_train_cars).run_if(crate::netplay::client).in_set(GameSet::Presentation),
                 ),
             )
             .add_systems(

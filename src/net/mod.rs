@@ -11,6 +11,8 @@ pub mod link;
 pub mod lobby;
 pub mod replica;
 pub mod rover_sync;
+pub mod snapshot;
+pub mod wire;
 // Часть протокола (коды из случайных чисел, предел игроков) нужна только серверу.
 #[allow(dead_code)]
 pub mod protocol;
@@ -21,11 +23,18 @@ pub struct NetPlugin;
 
 impl bevy::app::Plugin for NetPlugin {
     fn build(&self, app: &mut bevy::app::App) {
-        app.init_resource::<replica::Ids>().add_plugins((
+        app.init_resource::<replica::Ids>()
+            .add_systems(
+                bevy::app::Update,
+                bevy::ecs::schedule::IntoScheduleConfigs::in_set((wire::add_picked_ammo, snapshot::wreck_on_client), crate::frame::GameSet::SimulationShared),
+            );
+        wire::register(app);
+        app.add_plugins((
             direct::DirectPlugin,
             lobby::LobbyPlugin,
             rover_sync::RoverSyncPlugin,
             events::EventsPlugin,
+            snapshot::SnapshotPlugin,
         ));
     }
 }

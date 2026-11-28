@@ -195,15 +195,16 @@ pub fn leash_point(p: Vec2, center: Vec2, radius: f32) -> Option<Vec2> {
 /// Шаг наружу срезается, вдоль окружности и к центру ехать можно. При одном луноходе ничего не делает.
 pub fn leash(
     terrain: Res<Terrain>,
-    mut rovers: Query<(&mut Transform, &Health), (With<Rover>, Without<Downed>)>,
+    mut rovers: Query<(&mut Transform, &Health, Has<crate::netplay::NetDriven>), (With<Rover>, Without<Downed>)>,
 ) {
-    let alive: Vec<Vec2> = rovers.iter().filter(|(_, h)| !h.is_dead()).map(|(t, _)| t.translation.xz()).collect();
+    let alive: Vec<Vec2> = rovers.iter().filter(|(_, h, _)| !h.is_dead()).map(|(t, ..)| t.translation.xz()).collect();
     if alive.len() < 2 {
         return;
     }
     let center = alive.iter().sum::<Vec2>() / alive.len() as f32;
-    for (mut transform, health) in &mut rovers {
-        if health.is_dead() {
+    for (mut transform, health, driven) in &mut rovers {
+        // Луноход другого устройства держит на поводке его владелец.
+        if health.is_dead() || driven {
             continue;
         }
         if let Some(back) = leash_point(transform.translation.xz(), center, LEASH_RADIUS) {

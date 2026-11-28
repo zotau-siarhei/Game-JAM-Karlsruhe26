@@ -320,6 +320,8 @@ pub mod play {
         Checkpoint(Checkpoint),
         /// Переподключение после обрыва (задача 7.3).
         Rejoin { player: u8, session_token: u64, last_event_id: u32 },
+        /// Клиент загрузился и стоит в лобби: только теперь хост может начать забег.
+        Ready,
     }
 
     impl Packet for Control {
@@ -352,6 +354,8 @@ pub mod play {
         pub player: u8,
         pub name: String,
         pub device_class: DeviceClass,
+        /// Загрузка у игрока кончилась.
+        pub ready: bool,
     }
 
     /// Контрольная точка мира. Сейчас — только тик и время забега; угрозу, таймеры волн, тревогу,
@@ -443,11 +447,22 @@ pub mod play {
         /// Доля здоровья: 255 — полное.
         pub health: u8,
         pub flags: u8,
-        /// У лунохода — оружие и курс башни (оборот на 256 долей).
-        pub extra: [u8; 2],
+        /// Только у лунохода: оружие, прицел и одиночные выстрелы.
+        pub rover: Option<RoverExtra>,
+    }
+
+    /// Луноход в снимке: по нему клиент стреляет за чужой луноход сам (облик без урона).
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct RoverExtra {
+        pub weapon: u8,
+        /// Точка прицела от центра квантования, шаг [`POS_STEP`].
+        pub aim: [i16; 3],
+        /// `PlayerInput::shot_seq`.
+        pub shot_seq: u16,
     }
 
     /// Часть снимка хоста, самодостаточная датаграмма: тик и центр квантования в каждой части.
+    /// Тик — время хоста в миллисекундах (`Time<Real>`): клиент кладёт снимки в буфер по нему.
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
     pub struct Snapshot {
         pub tick: u32,
@@ -565,7 +580,7 @@ mod tests {
             assert_eq!(header, Header { kind: T::KIND as u8, epoch: 3, seq: 77 });
             assert_eq!(decode_body::<T>(&header, body).unwrap(), packet);
         }
-        let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh };
+        let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh, ready: true };
         for control in [
             Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer },
             Control::Welcome { player: 2, session_token: u64::MAX },
@@ -612,7 +627,7 @@ mod tests {
                 vel: quantize_vel([9.0, 0.0, -3.0]),
                 health: 200,
                 flags: flags::FIRING,
-                extra: [0, 0],
+                rover: (i < 4).then_some(RoverExtra { weapon: 2, aim: [10, 0, -10], shot_seq: 7 }),
             })
             .collect();
         let parts = split_snapshot(77, center, &entities);

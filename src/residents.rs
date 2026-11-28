@@ -96,6 +96,11 @@ pub struct ResidentsPlugin;
 
 impl Plugin for ResidentsPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::ReplicateMessage;
+            app.replica_spawner(&[crate::netplay::ReplicaKind::Resident], spawn_replica);
+        }
         app.add_run_message::<ResidentDied>()
             .add_run_message::<ResidentScared>()
             .init_resource::<Danger>()
@@ -346,6 +351,17 @@ fn missing_outside(alive: usize, hiding: usize, present: usize) -> usize {
     alive.saturating_sub(hiding).saturating_sub(present)
 }
 
+/// Клиент сетевой игры: житель по событию появления от хоста; ходит по снимкам.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let home = crate::netplay::house_from_aux(spawn.aux);
+    let at = spawn.position().xz();
+    Some(crate::net::snapshot::with_params::<(Commands, Res<ResidentAssets>, Models, Res<Terrain>, ResMut<GameRng>), _>(
+        world,
+        |(mut commands, assets, mut models, terrain, mut dice)| spawn_resident(&mut commands, &assets, &mut models, &terrain, &mut dice, home, at),
+    ))
+}
+
 fn spawn_resident(
     commands: &mut Commands,
     assets: &ResidentAssets,
@@ -386,6 +402,7 @@ fn spawn_resident(
             Transform::from_xyz(p.x, y, p.y),
             Visibility::default(),
             ResidentModel(model, look),
+            crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Resident, crate::netplay::house_aux(home)),
         ))
         .with_children(|r| {
             // Модель человека или фигура из примитивов; значок испуга общий для обоих.

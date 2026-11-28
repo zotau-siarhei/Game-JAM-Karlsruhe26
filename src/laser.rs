@@ -79,13 +79,16 @@ impl Plugin for LaserPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HotEdges>()
             .add_run_message::<FireLaser>()
+            .add_run_message::<LaserCut>()
             .add_systems(Startup, create_laser_assets)
             .add_systems(
                 Update,
                 (
                     reset_hot_edges.in_set(GameSet::Reset),
                     fire_laser.after(rover::drive_rover).after(crate::player::InputWrite).in_set(GameSet::Input),
-                    apply_laser_shots.in_set(GameSet::Simulation),
+                    // Луч виден и у клиента сетевой игры; урон и траншея — только у хоста, клиент
+                    // режет траншею по пришедшему `LaserCut`.
+                    (apply_laser_shots, cut_from_host.run_if(crate::netplay::client)).chain().in_set(GameSet::SimulationShared),
                     cool_edges.in_set(GameSet::SimulationShared),
                     (fade_beams, animate_fx).in_set(GameSet::Presentation),
                 ),
@@ -265,6 +268,39 @@ fn mark_dirty(commands: &mut Commands, visible: &VisibleChunks, chunks: impl Int
     }
 }
 
+/// Траншея лазера прорезана: отрезок в плане, высота луча и полуширина. Хост пишет его после
+/// `cut_trench`, клиент сетевой игры режет ту же траншею той же функцией (`net::wire`).
+#[derive(Message, Debug, Clone, Copy)]
+pub struct LaserCut {
+    pub from: Vec2,
+    pub to: Vec2,
+    pub beam_y: f32,
+    pub half_width: f32,
+}
+
+/// Клиент сетевой игры: траншея по `LaserCut` хоста.
+fn cut_from_host(
+    mut commands: Commands,
+    mut cuts: MessageReader<LaserCut>,
+    mut terrain: ResMut<Terrain>,
+    visible: Res<VisibleChunks>,
+    mut hot: ResMut<HotEdges>,
+    mut changed: MessageWriter<TerrainChanged>,
+) {
+    for cut in cuts.read() {
+        let trench = cut_trench(&mut terrain, cut.from, cut.to, cut.beam_y, cut.half_width);
+        if !trench.cut.is_empty() {
+            let mid = (cut.from + cut.to) * 0.5;
+            changed.write(TerrainChanged {
+                center: Vec3::new(mid.x, cut.beam_y, mid.y),
+                radius: cut.from.distance(cut.to) * 0.5 + cut.half_width,
+            });
+        }
+        mark_dirty(&mut commands, &visible, trench.chunks);
+        hot.vertices.extend(trench.cut.into_iter().chain(trench.scorched).map(|v| (v, 0.0)));
+    }
+}
+
 /// Просьба выстрелить импульсом лазера: так стреляет и игрок, и тяжёлый танк врагов.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct FireLaser {
@@ -344,7 +380,11 @@ fn apply_laser_shots(
     mut damage: MessageWriter<Damage>,
     mut changed: MessageWriter<TerrainChanged>,
     mut explosions: MessageWriter<Explosion>,
+    mut cuts: MessageWriter<LaserCut>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    // У клиента сетевой игры — только луч: урон, траншея и взрыв приходят от хоста.
+    let authority = role.is_none_or(|role| role.authority());
     let mut fx_count = fx.iter().count();
     for shot in shots.read() {
         let start = shot.origin;
@@ -352,97 +392,100 @@ fn apply_laser_shots(
         let length = shot.length;
         let end = start + dir * length;
         let (a, b) = (Vec2::new(start.x, start.z), Vec2::new(end.x, end.z));
+        if authority {
 
-        // Урон всем на отрезке, кроме своих.
-        for (entity, transform, collider, team, target_health, tank) in &targets {
-            if !shot.team.hostile_to(*team) || target_health.is_dead() {
-                continue;
+            // Урон всем на отрезке, кроме своих.
+            for (entity, transform, collider, team, target_health, tank) in &targets {
+                if !shot.team.hostile_to(*team) || target_health.is_dead() {
+                    continue;
+                }
+                let p = transform.translation();
+                // Луч танка начинается у дула, на краю корпуса: самого танка он не задевает.
+                if spared_ally(shot.team, *team, start.with_y(p.y), p, collider.radius + 1.0) {
+                    continue;
+                }
+                if flat_distance(Vec2::new(p.x, p.z), a, b) <= collider.radius + (shot.half_width - TRENCH_HALF_WIDTH) {
+                    // Лазер лунохода прожигает танк насквозь: одного импульса хватает.
+                    let amount = if tank && shot.team == Team::Player {
+                        shot.damage.max(target_health.current)
+                    } else {
+                        shot.damage
+                    };
+                    damage.write(Damage {
+                        target: entity,
+                        amount,
+                        source_team: shot.team,
+                    });
+                }
             }
-            let p = transform.translation();
-            // Луч танка начинается у дула, на краю корпуса: самого танка он не задевает.
-            if spared_ally(shot.team, *team, start.with_y(p.y), p, collider.radius + 1.0) {
-                continue;
+            let steps = (length / 0.5) as usize;
+            for (entity, obstacle) in &obstacles {
+                let hit = (0..=steps).any(|s| {
+                    let p = start.lerp(end, s as f32 / steps as f32);
+                    p.y <= obstacle.top && obstacle.shape.contains(Vec2::new(p.x, p.z))
+                });
+                if hit {
+                    damage.write(Damage {
+                        target: entity,
+                        amount: shot.damage,
+                        source_team: shot.team,
+                    });
+                }
             }
-            if flat_distance(Vec2::new(p.x, p.z), a, b) <= collider.radius + (shot.half_width - TRENCH_HALF_WIDTH) {
-                // Лазер лунохода прожигает танк насквозь: одного импульса хватает.
-                let amount = if tank && shot.team == Team::Player {
-                    shot.damage.max(target_health.current)
+
+            // Траншея и выжженная полоса.
+            let trench = cut_trench(&mut terrain, a, b, start.y, shot.half_width);
+            cuts.write(LaserCut { from: a, to: b, beam_y: start.y, half_width: shot.half_width });
+            if !trench.cut.is_empty() {
+                let mid = (start + end) * 0.5;
+                changed.write(TerrainChanged {
+                    center: mid,
+                    radius: length * 0.5 + shot.half_width,
+                });
+            }
+            // Лазер третьего уровня взрывается на конце луча, у поверхности.
+            if let Some((radius, power)) = shot.end_blast {
+                explosions.write(Explosion {
+                    position: end.with_y(terrain.height_at(end.x, end.z).min(end.y)),
+                    radius,
+                    power,
+                    source_team: shot.team,
+                });
+            }
+            mark_dirty(&mut commands, &visible, trench.chunks);
+            let burnt: Vec<IVec2> = trench.cut.into_iter().chain(trench.scorched).collect();
+            // Искры и дым поровну вдоль прореза.
+            for (i, v) in spread(&burnt, EMBERS_PER_SHOT + SMOKE_PER_SHOT).into_iter().enumerate() {
+                if fx_count >= MAX_FX {
+                    break;
+                }
+                fx_count += 1;
+                let ground = Vec3::new(v.x as f32, terrain.vertex_height(v.x, v.y) + 0.1, v.y as f32);
+                let smoke = i % ((EMBERS_PER_SHOT + SMOKE_PER_SHOT) / SMOKE_PER_SHOT) == 0;
+                // Направления разлёта искр — по золотому углу: без случайности, но вразнобой.
+                let angle = i as f32 * 2.399_963;
+                let side = Vec3::new(angle.cos(), 0.0, angle.sin());
+                let (mesh, material, velocity, remaining) = if smoke {
+                    (assets.smoke.clone(), assets.smoke_material.clone(), Vec3::Y * 0.8 + side * 0.2, SMOKE_SECONDS)
                 } else {
-                    shot.damage
+                    let lift = 3.0 + (i % 3) as f32 * 1.2;
+                    (assets.ember.clone(), assets.ember_material.clone(), Vec3::Y * lift + side * 2.0, EMBER_SECONDS)
                 };
-                damage.write(Damage {
-                    target: entity,
-                    amount,
-                    source_team: shot.team,
-                });
+                commands.spawn((
+                    LaserFx {
+                        velocity,
+                        remaining,
+                        smoke,
+                    },
+                    RunScoped,
+                    NotShadowCaster,
+                    Mesh3d(mesh),
+                    MeshMaterial3d(material),
+                    Transform::from_translation(ground),
+                ));
             }
+            hot.vertices.extend(burnt.into_iter().map(|v| (v, 0.0)));
         }
-        let steps = (length / 0.5) as usize;
-        for (entity, obstacle) in &obstacles {
-            let hit = (0..=steps).any(|s| {
-                let p = start.lerp(end, s as f32 / steps as f32);
-                p.y <= obstacle.top && obstacle.shape.contains(Vec2::new(p.x, p.z))
-            });
-            if hit {
-                damage.write(Damage {
-                    target: entity,
-                    amount: shot.damage,
-                    source_team: shot.team,
-                });
-            }
-        }
-
-        // Траншея и выжженная полоса.
-        let trench = cut_trench(&mut terrain, a, b, start.y, shot.half_width);
-        if !trench.cut.is_empty() {
-            let mid = (start + end) * 0.5;
-            changed.write(TerrainChanged {
-                center: mid,
-                radius: length * 0.5 + shot.half_width,
-            });
-        }
-        // Лазер третьего уровня взрывается на конце луча, у поверхности.
-        if let Some((radius, power)) = shot.end_blast {
-            explosions.write(Explosion {
-                position: end.with_y(terrain.height_at(end.x, end.z).min(end.y)),
-                radius,
-                power,
-                source_team: shot.team,
-            });
-        }
-        mark_dirty(&mut commands, &visible, trench.chunks);
-        let burnt: Vec<IVec2> = trench.cut.into_iter().chain(trench.scorched).collect();
-        // Искры и дым поровну вдоль прореза.
-        for (i, v) in spread(&burnt, EMBERS_PER_SHOT + SMOKE_PER_SHOT).into_iter().enumerate() {
-            if fx_count >= MAX_FX {
-                break;
-            }
-            fx_count += 1;
-            let ground = Vec3::new(v.x as f32, terrain.vertex_height(v.x, v.y) + 0.1, v.y as f32);
-            let smoke = i % ((EMBERS_PER_SHOT + SMOKE_PER_SHOT) / SMOKE_PER_SHOT) == 0;
-            // Направления разлёта искр — по золотому углу: без случайности, но вразнобой.
-            let angle = i as f32 * 2.399_963;
-            let side = Vec3::new(angle.cos(), 0.0, angle.sin());
-            let (mesh, material, velocity, remaining) = if smoke {
-                (assets.smoke.clone(), assets.smoke_material.clone(), Vec3::Y * 0.8 + side * 0.2, SMOKE_SECONDS)
-            } else {
-                let lift = 3.0 + (i % 3) as f32 * 1.2;
-                (assets.ember.clone(), assets.ember_material.clone(), Vec3::Y * lift + side * 2.0, EMBER_SECONDS)
-            };
-            commands.spawn((
-                LaserFx {
-                    velocity,
-                    remaining,
-                    smoke,
-                },
-                RunScoped,
-                NotShadowCaster,
-                Mesh3d(mesh),
-                MeshMaterial3d(material),
-                Transform::from_translation(ground),
-            ));
-        }
-        hot.vertices.extend(burnt.into_iter().map(|v| (v, 0.0)));
 
         // Луч: у врагов красный.
         let material = if shot.team == Team::Player {

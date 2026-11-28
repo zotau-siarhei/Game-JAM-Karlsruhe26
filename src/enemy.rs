@@ -180,6 +180,11 @@ pub struct EnemyPlugin;
 
 impl Plugin for EnemyPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::netplay::{ReplicaKind as R, ReplicateMessage};
+            app.replica_spawner(&[R::RamShooter, R::Mortar, R::HeavyTank, R::LaserTank, R::Interceptor, R::Gadfly], spawn_replica);
+        }
         app.add_run_message::<SpawnEnemy>()
             .add_systems(Startup, create_enemy_assets)
             .add_systems(
@@ -474,7 +479,7 @@ fn spawn_enemy(
     target: Vec3,
     kind: EnemyKind,
     health_scale: f32,
-) {
+) -> Entity {
     position.y = terrain.height_at(position.x, position.z) + RIDE_HEIGHT;
     let heading = vehicle::heading_towards(target - position);
 
@@ -502,7 +507,9 @@ fn spawn_enemy(
             .with_rotation(Quat::from_rotation_y(heading))
             .with_scale(Vec3::splat(scale)),
         Visibility::default(),
+        crate::netplay::Replicated::new(replica_kind(kind)),
     ));
+    let id = enemy.id();
     // Враг носит своё оружие и роняет его при гибели (`pickups::drop_loot`).
     if let Some(weapon) = carried_weapon(kind) {
         enemy.insert(CarriedWeapon { weapon });
@@ -532,7 +539,7 @@ fn spawn_enemy(
         EnemyKind::Interceptor => enemy.insert(Interceptor::default()),
     };
     let Some(model) = enemy_model(kind) else {
-        return;
+        return id;
     };
     // Модель врага стоит низом на земле; пока она грузится или без неё — корпус из примитивов.
     // Колёса машин — отдельные сущности, они крутятся и поворачивают.
@@ -579,6 +586,49 @@ fn spawn_enemy(
             enemy_look::spawn_wheels(parent, models, layout, -RIDE_HEIGHT, fallback);
         }
     });
+    id
+}
+
+/// Вид врага в сети.
+fn replica_kind(kind: EnemyKind) -> crate::netplay::ReplicaKind {
+    use crate::netplay::ReplicaKind as R;
+    match kind {
+        EnemyKind::RamShooter => R::RamShooter,
+        EnemyKind::Mortar => R::Mortar,
+        EnemyKind::HeavyTank => R::HeavyTank,
+        EnemyKind::LaserTank => R::LaserTank,
+        EnemyKind::Interceptor => R::Interceptor,
+    }
+}
+
+/// Клиент сетевой игры: враг по событию появления от хоста, той же функцией, что у хоста.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    use crate::netplay::ReplicaKind as R;
+    let kind = match crate::netplay::ReplicaKind::from_u8(spawn.kind)? {
+        R::RamShooter => EnemyKind::RamShooter,
+        R::Mortar => EnemyKind::Mortar,
+        R::HeavyTank => EnemyKind::HeavyTank,
+        R::LaserTank => EnemyKind::LaserTank,
+        R::Interceptor | R::Gadfly => EnemyKind::Interceptor,
+        _ => return None,
+    };
+    let gadfly = spawn.kind == R::Gadfly as u8;
+    let players = world.resource::<crate::player::PlayerCount>().0;
+    let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players);
+    let at = spawn.position();
+    let target = at + Quat::from_rotation_y(spawn.heading) * Vec3::NEG_Z;
+    let entity = crate::net::snapshot::with_params::<(Commands, ResMut<GameRng>, Res<EnemyAssets>, Models, Res<Terrain>), _>(
+        world,
+        |(mut commands, mut dice, assets, mut models, terrain)| {
+            let entity = spawn_enemy(&mut commands, &mut dice, &assets, &mut models, &terrain, at, target, kind, scale);
+            if gadfly {
+                commands.entity(entity).insert(interceptor::Gadfly::Circle(0.0));
+            }
+            entity
+        },
+    );
+    Some(entity)
 }
 
 /// Запасной облик перехватчика: длинный низкий корпус с жёлтыми полосами, клин на носу,

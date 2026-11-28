@@ -89,6 +89,8 @@ pub struct RemotePlayer {
     pub name: String,
     pub device_class: DeviceClass,
     pub session_token: u64,
+    /// Клиент загрузился и стоит в лобби (`Control::Ready`).
+    pub ready: bool,
 }
 
 /// Сетевой сеанс: игроки у хоста, свой номер у клиента.
@@ -270,7 +272,7 @@ fn handshake(
                     session.host = None;
                     if session.status == NetStatus::Joined {
                         warn!("Сеть: связь с хостом потеряна ({reason})");
-                        session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
+                        session.status = NetStatus::Failed("СВЯЗЬ С ХОСТОМ ПОТЕРЯНА".into());
                     }
                 }
             }
@@ -291,7 +293,12 @@ fn handshake(
 fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Control, in_lobby: bool) -> Option<Control> {
     if session.pending.remove(&peer).is_none() {
         // Принятый игрок: остальные пакеты «Управления» — лобби и забег.
-        return session.players.contains_key(&peer).then_some(control);
+        let player = session.players.get_mut(&peer)?;
+        if control == Control::Ready {
+            player.ready = true;
+            return None;
+        }
+        return Some(control);
     }
     let Control::Hello { protocol: theirs, name, device_class } = control else {
         refuse(link, peer, Refusal::BadRequest);
@@ -315,7 +322,7 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
     let session_token = session_token(peer);
     info!("Сеть: подключён игрок {player} «{name}» ({device_class:?})");
     link.send(peer, &Control::Welcome { player, session_token });
-    session.players.insert(peer, RemotePlayer { player, name, device_class, session_token });
+    session.players.insert(peer, RemotePlayer { player, name, device_class, session_token, ready: false });
     None
 }
 
