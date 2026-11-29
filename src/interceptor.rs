@@ -17,7 +17,8 @@ use crate::enemy::{Enemy, EnemyKind, INTERCEPTOR_SPEED, SpawnEnemy, SpawnPlace};
 use crate::frame::{GameSet, RunMessages};
 use crate::rng::GameRng;
 use crate::coop::{Downed, TargetRovers, nearest_target};
-use crate::player::Player;
+use crate::netplay::NetRole;
+use crate::player::{LocalPlayer, Player};
 use crate::rover::{Impact, Rover, RoverMotion};
 use crate::run::WorldRebuilt;
 use crate::steering::Steering;
@@ -49,6 +50,9 @@ const ZAP_JITTER: f32 = 0.35;
 const ZAP_REACH: f32 = 3.5;
 /// Запас к касанию, при котором удар засчитывается, м.
 const RAM_MARGIN: f32 = 0.2;
+/// Запас к радиусу лунохода, в котором клиент узнаёт таран своего: хост ставит его луноход по
+/// пакетам с задержкой, м.
+const CLIENT_RAM_SLACK: f32 = 2.5;
 
 /// Подключает слежение за бегством, звено перехвата и его удаление.
 ///
@@ -72,6 +76,7 @@ impl Plugin for InterceptorPlugin {
                         .chain()
                         .in_set(GameSet::Simulation),
                     remove_departed.in_set(GameSet::Cleanup),
+                    ram_own_on_client.before(crate::rover::drive_rover).in_set(GameSet::Input),
                     (spin_rotors, spawn_zaps, draw_zaps, glow_cores).in_set(GameSet::Presentation),
                 ),
             );
@@ -575,6 +580,44 @@ fn segment_contact(center: Vec2, forward: Vec2, rover: Vec2, rover_radius: f32) 
     Some((normal, reach - distance))
 }
 
+/// Пришёлся ли таран в точке `hit` в луноход `own` радиуса `radius`: он ближе других луноходов
+/// к точке и не дальше радиуса с запасом [`CLIENT_RAM_SLACK`].
+pub fn ram_hits(hit: Vec2, own: Vec2, radius: f32, others: impl IntoIterator<Item = Vec2>) -> bool {
+    let distance = hit.distance(own);
+    distance <= radius + CLIENT_RAM_SLACK && others.into_iter().all(|other| other.distance(hit) >= distance)
+}
+
+/// Клиент: таран перехватчика по своему луноходу приходит событием [`InterceptorHit`]. Луноход
+/// теряет скорость и упирается в потолок, как у хоста в [`ram_by_interceptors`]. Остальной урон
+/// приходит снимком здоровья и скорость не режет, как в одиночной игре.
+#[allow(clippy::type_complexity)]
+fn ram_own_on_client(
+    role: Option<Res<NetRole>>,
+    mut hits: MessageReader<InterceptorHit>,
+    mut own: Query<
+        (Entity, &Transform, &Collider, &mut RoverMotion, &mut Impact),
+        (With<Rover>, With<LocalPlayer>, Without<Downed>),
+    >,
+    rovers: Query<(Entity, &Transform), With<Rover>>,
+) {
+    if role.is_none_or(|role| *role != NetRole::Client) {
+        hits.clear();
+        return;
+    }
+    let Ok((me, transform, collider, mut motion, mut impact)) = own.single_mut() else {
+        hits.clear();
+        return;
+    };
+    let at = transform.translation.xz();
+    for hit in hits.read() {
+        let others = rovers.iter().filter(|(entity, _)| *entity != me).map(|(_, other)| other.translation.xz());
+        if ram_hits(hit.position.xz(), at, collider.radius, others) {
+            motion.speed *= balance::HIT_SPEED_KEEP;
+            impact.hit();
+        }
+    }
+}
+
 /// Удар перехватчика: носом или бортом, лёгшим поперёк пути. Луноход теряет скорость и
 /// на время упирается в потолок, перехватчик выталкивается и уходит на новый заход.
 #[allow(clippy::type_complexity)]
@@ -845,6 +888,20 @@ mod tests {
     use crate::{enemy, rover};
 
     const DT: f32 = 0.05;
+
+    #[test]
+    fn таран_засчитывается_ближайшему_луноходу_рядом() {
+        let hit = Vec2::new(2.0, 0.0);
+        // Свой рядом, другого нет — таран его.
+        assert!(ram_hits(hit, Vec2::ZERO, 2.0, []));
+        // Свой с задержкой положения отъехал на пару метров — всё ещё его.
+        assert!(ram_hits(hit, Vec2::new(-2.0, 0.0), 2.0, []));
+        // Свой далеко: таран был по другому луноходу.
+        assert!(!ram_hits(hit, Vec2::new(-10.0, 0.0), 2.0, []));
+        // Напарник ближе к точке удара — таран его, а не свой.
+        assert!(!ram_hits(hit, Vec2::ZERO, 2.0, [Vec2::new(3.5, 0.0)]));
+        assert!(ram_hits(hit, Vec2::ZERO, 2.0, [Vec2::new(8.0, 0.0)]));
+    }
 
     /// Гонит слежение `seconds` секунд по пути `path(t)`; возвращает, шёл ли перехват в конце
     /// и начинался ли хоть раз.

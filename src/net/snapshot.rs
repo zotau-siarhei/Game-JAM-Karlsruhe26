@@ -691,7 +691,6 @@ fn follow_snapshots(
         Option<&mut CurrentWeapon>,
         Option<&mut RoverMotion>,
         Option<&mut crate::vehicle::GroundVehicle>,
-        Option<&mut crate::rover::Impact>,
     )>,
 ) {
     if *role != NetRole::Client {
@@ -699,17 +698,13 @@ fn follow_snapshots(
     }
     let Some(t) = clock.render_time(time.elapsed_secs_f64()) else { return };
     let dt = time.delta_secs();
-    for (entity, id, replicated, mut transform, health, driven, downed, input, weapon, motion, vehicle, impact) in &mut entities {
+    for (entity, id, replicated, mut transform, health, driven, downed, input, weapon, motion, vehicle) in &mut entities {
         let Some(track) = tracks.0.get_mut(id) else { continue };
         if let Some(mut health) = health {
             let current = f32::from(track.health) / 255.0 * health.max;
+            // Потеря здоровья скорость не режет: у хоста потолок падает только от тарана
+            // перехватчика, клиент узнаёт его событием (`interceptor::ram_own_on_client`).
             if (health.current - current).abs() > 1e-3 {
-                // Удар по своему луноходу: потолок скорости падает, как у хоста (`rover::Impact`).
-                if current < health.current - 0.5
-                    && let Some(mut impact) = impact
-                {
-                    impact.hit();
-                }
                 health.current = current;
             }
         }
