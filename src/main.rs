@@ -112,6 +112,7 @@ mod trail;
 mod version_label;
 mod weapon_sfx;
 mod weapons;
+mod weapon_wheel;
 mod voice;
 mod waves;
 mod web_audio;
@@ -339,6 +340,7 @@ fn game_plugins(app: &mut App) {
         .add_plugins(fragments::FragmentsPlugin)
         // Облёт разрушений за экраном рекордов.
         .add_plugins(showcase::ShowcasePlugin)
+        .add_plugins(weapon_wheel::WeaponWheelPlugin)
         .add_plugins((
             settlements::SettlementsPlugin,
             buildings::BuildingsPlugin,

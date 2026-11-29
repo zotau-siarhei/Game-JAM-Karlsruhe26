@@ -210,6 +210,7 @@ fn aim_with_stick(
     input: Res<PadInput>,
     difficulty: Option<Res<RunDifficulty>>,
     terrain: Res<Terrain>,
+    wheel: Option<Res<crate::weapon_wheel::Wheel>>,
     mut stick: ResMut<StickAim>,
     mut rumble: ResMut<Rumble>,
     local: Single<
@@ -219,7 +220,8 @@ fn aim_with_stick(
     enemies: Query<(Entity, &Transform, &Health), With<Enemy>>,
     obstacles: crate::obstacles::NearObstacles,
 ) {
-    if !device.stick() {
+    // Открытое колесо оружия забирает правый стик себе.
+    if !device.stick() || wheel.is_some_and(|w| w.open) {
         return;
     }
     let (rover, mut aim, weapon, targeting) = local.into_inner();

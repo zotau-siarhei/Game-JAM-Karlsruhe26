@@ -12,7 +12,6 @@ use crate::frame::GameSet;
 use crate::regen::Regen;
 use crate::rover::Rover;
 use crate::run::GameState;
-use crate::weapons::CurrentWeapon;
 
 /// Отступ интерфейса от краёв окна.
 pub const MARGIN: f32 = 16.0;
@@ -31,7 +30,7 @@ impl Plugin for HudPlugin {
         app.add_systems(Startup, spawn_hud)
             .add_systems(
                 Update,
-                (update_health_bar, update_time, update_weapon, place_hud, place_safe_anchors, hide_run_ui_in_menu)
+                (update_health_bar, update_time, place_hud, place_safe_anchors, hide_run_ui_in_menu)
                     .in_set(GameSet::Presentation),
             );
     }
@@ -52,10 +51,6 @@ struct HealthText;
 /// Текст времени выживания.
 #[derive(Component)]
 struct TimeText;
-
-/// Название выбранного оружия.
-#[derive(Component)]
-struct WeaponText;
 
 /// Корень полосы здоровья.
 #[derive(Component)]
@@ -188,26 +183,6 @@ fn spawn_hud(mut commands: Commands) {
                 BackgroundColor(PANEL_COLOR),
             ));
         });
-
-    // Выбранное оружие.
-    commands.spawn((
-        WeaponText,
-        RunUi,
-        Text::new(""),
-        TextFont {
-            font_size: FontSize::Px(18.0),
-            ..default()
-        },
-        TextColor(Color::WHITE),
-        Node {
-            position_type: PositionType::Absolute,
-            top: Val::Px(MARGIN),
-            right: Val::Px(MARGIN),
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
-            ..default()
-        },
-        BackgroundColor(PANEL_COLOR),
-    ));
 }
 
 /// В меню интерфейса забега нет: прячет всё с [`RunUi`].
@@ -224,16 +199,12 @@ fn hide_run_ui_in_menu(state: Res<State<GameState>>, mut parts: Query<&mut Visib
     }
 }
 
-/// Места частей интерфейса забега: обходят вырез камеры и закруглённые углы (`safe_area_ui`),
-/// а при касаниях в правом верхнем углу пауза и мини-карта — название оружия под мини-картой.
+/// Места частей интерфейса забега: обходят вырез камеры и закруглённые углы (`safe_area_ui`).
 /// Вырез переходит на другой бок при повороте телефона, поэтому места пересчитываются каждый кадр.
 fn place_hud(
-    device: Res<crate::gamepad::InputDevice>,
     ui_scale: Res<UiScale>,
-    settings: Res<crate::settings::Settings>,
-    mut health: Query<&mut Node, (With<HealthBarRoot>, Without<TimeRow>, Without<WeaponText>)>,
-    mut time: Query<&mut Node, (With<TimeRow>, Without<HealthBarRoot>, Without<WeaponText>)>,
-    mut label: Query<&mut Node, (With<WeaponText>, Without<HealthBarRoot>, Without<TimeRow>)>,
+    mut health: Query<&mut Node, (With<HealthBarRoot>, Without<TimeRow>)>,
+    mut time: Query<&mut Node, (With<TimeRow>, Without<HealthBarRoot>)>,
 ) {
     let safe = safe_area_ui(&ui_scale);
     let px = |value: f32| Some(Val::Px(value));
@@ -242,30 +213,6 @@ fn place_hud(
     }
     for mut node in &mut time {
         set_edges(&mut node, [None, px(MARGIN + safe.y), None, None]);
-    }
-    let touch = *device == crate::gamepad::InputDevice::Touch;
-    for mut node in &mut label {
-        let (top, right) = if touch {
-            let pause = crate::touch::pause_footprint_ui(&settings, &ui_scale);
-            (MARGIN + safe.y + crate::minimap::DIAMETER + 8.0, MARGIN + safe.z + pause)
-        } else {
-            (MARGIN + safe.y, MARGIN + safe.z)
-        };
-        set_edges(&mut node, [None, px(top), px(right), None]);
-    }
-}
-
-fn update_weapon(
-    weapon: Query<&CurrentWeapon, With<crate::player::LocalPlayer>>,
-    mut text: Query<&mut Text, With<WeaponText>>,
-) {
-    let Ok(weapon) = weapon.single() else {
-        return;
-    };
-    for mut text in &mut text {
-        if text.0 != weapon.name() {
-            text.0 = weapon.name().to_string();
-        }
     }
 }
 

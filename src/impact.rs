@@ -142,9 +142,10 @@ fn run_slowmo(
     mut slowmo: ResMut<SlowMotion>,
     state: Res<State<GameState>>,
     targeting: Single<&crate::airstrike::Targeting, With<LocalPlayer>>,
+    wheel: Option<Res<crate::weapon_wheel::Wheel>>,
 ) {
-    // В наведении авиаудара скоростью времени владеет он.
-    if *state.get() == GameState::Paused || targeting.active() {
+    // В наведении авиаудара и при открытом колесе оружия скоростью времени владеют они.
+    if *state.get() == GameState::Paused || targeting.active() || wheel.is_some_and(|w| w.owns_time()) {
         return;
     }
     let dt = real.delta_secs();

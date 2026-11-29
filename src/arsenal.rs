@@ -1,37 +1,25 @@
-//! Арсенал: что есть у лунохода, сколько осталось и какое оружие выбрано, плюс панель
-//! оружия внизу экрана.
+//! Арсенал: что есть у лунохода, сколько осталось и какое оружие выбрано. Карточка оружия и
+//! колесо выбора — `weapon_wheel`.
 //!
 //! Вид оружия — [`CurrentWeapon`]: он же выбран сейчас. Боезапас — [`Inventory`]. Оба —
-//! компоненты лунохода: у каждого игрока свои. Панель показывает их у `LocalPlayer`.
+//! компоненты лунохода: у каждого игрока свои. Карточка показывает их у `LocalPlayer`.
 //! Оружие перед выстрелом проверяет `inventory.usable(вид)`, после выстрела зовёт
 //! `inventory.spend(вид)`. Ящики и трофеи пополняют запас через `inventory.add`.
 
 use bevy::prelude::*;
 
 use crate::frame::{GameSet, RunMessages};
-use crate::player::{InputWrite, LocalPlayer, PlayerInput};
+use crate::player::{InputWrite, PlayerInput};
 use crate::rover::Rover;
-use crate::run::{GameState, WorldRebuilt};
-use crate::upgrades::{MAX_LEVEL, WeaponLevels, WeaponUpgraded};
+use crate::run::WorldRebuilt;
 use crate::weapons::CurrentWeapon;
 
 /// Пауза после переключения колесом, с: одна прокрутка растянута на несколько кадров.
 const SCROLL_COOLDOWN: f32 = 0.25;
 
-/// Сколько мигает ячейка, когда выбрали пустое оружие, с.
-const DENIED_SECONDS: f32 = 0.4;
-
-/// Сколько вспыхивает новая ячейка, с.
-const NEW_CELL_SECONDS: f32 = 0.6;
-
-/// Сколько вспыхивает ячейка улучшенного оружия, с.
-const UPGRADE_FLASH_SECONDS: f32 = 1.2;
-
 /// Параметры вида оружия.
 pub struct WeaponSpec {
     pub key: KeyCode,
-    /// Буква на значке.
-    pub icon: &'static str,
     pub color: Color,
     /// Предел боезапаса. У пулемёта запас бесконечный.
     pub limit: u16,
@@ -46,7 +34,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
     match weapon {
         CurrentWeapon::MachineGun => WeaponSpec {
             key: KeyCode::Digit1,
-            icon: "MG",
             color: Color::srgb(0.85, 0.85, 0.85),
             limit: u16::MAX,
             per_crate: 0,
@@ -54,7 +41,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         },
         CurrentWeapon::Mortar => WeaponSpec {
             key: KeyCode::Digit2,
-            icon: "M",
             color: Color::srgb(0.95, 0.65, 0.2),
             limit: 150,
             per_crate: 6,
@@ -62,7 +48,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         },
         CurrentWeapon::Rockets => WeaponSpec {
             key: KeyCode::Digit3,
-            icon: "R",
             color: Color::srgb(0.95, 0.85, 0.25),
             limit: 150,
             per_crate: 10,
@@ -70,7 +55,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         },
         CurrentWeapon::HomingRockets => WeaponSpec {
             key: KeyCode::Digit4,
-            icon: "H",
             color: Color::srgb(0.55, 0.9, 0.35),
             limit: 30,
             per_crate: 2,
@@ -78,7 +62,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         },
         CurrentWeapon::Laser => WeaponSpec {
             key: KeyCode::Digit5,
-            icon: "L",
             color: Color::srgb(0.35, 0.85, 1.0),
             limit: 60,
             per_crate: 4,
@@ -86,7 +69,6 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         },
         CurrentWeapon::Airstrike => WeaponSpec {
             key: KeyCode::Digit6,
-            icon: "A",
             color: Color::srgb(0.75, 0.5, 1.0),
             limit: 15,
             per_crate: 1,
@@ -102,7 +84,6 @@ impl Plugin for ArsenalPlugin {
     fn build(&self, app: &mut App) {
         app.add_run_message::<WeaponDenied>()
             .add_run_message::<AmmoRanOut>()
-            .add_systems(Startup, spawn_panel)
             .add_systems(
                 Update,
                 (
@@ -110,7 +91,6 @@ impl Plugin for ArsenalPlugin {
                     (select_weapon, fall_back_to_machine_gun).chain().after(InputWrite).in_set(GameSet::Input),
                     // После всех выстрелов кадра: оружие тратит заряды в `GameSet::Input`.
                     report_empty.in_set(GameSet::SimulationShared),
-                    update_panel.in_set(GameSet::Presentation),
                 ),
             );
     }
@@ -295,259 +275,6 @@ fn fall_back_to_machine_gun(mut rovers: Query<(&Inventory, &mut CurrentWeapon)>)
     for (inventory, mut weapon) in &mut rovers {
         if !inventory.usable(*weapon) {
             *weapon = CurrentWeapon::MachineGun;
-        }
-    }
-}
-
-/// Ячейка панели.
-#[derive(Component)]
-struct Cell {
-    weapon: CurrentWeapon,
-    /// Вид уже был у лунохода в прошлом кадре: новая ячейка вспыхивает.
-    shown: bool,
-    flash: f32,
-    denied: f32,
-}
-
-/// Число патронов в ячейке.
-#[derive(Component)]
-struct AmmoText(CurrentWeapon);
-
-/// Отметка уровня в ячейке: `index` от 0, горит, если уровень оружия больше него.
-#[derive(Component)]
-struct LevelPip {
-    weapon: CurrentWeapon,
-    index: u8,
-}
-
-/// Цвет горящей и пустой отметки уровня.
-const PIP_ON: Color = Color::srgb(1.0, 0.78, 0.2);
-const PIP_OFF: Color = Color::srgba(1.0, 1.0, 1.0, 0.18);
-
-/// Корень панели.
-#[derive(Component)]
-struct Panel;
-
-/// Сторона ячейки панели, точки интерфейса.
-const CELL_SIZE: f32 = 64.0;
-/// Сторона ячейки при касаниях не меньше, dp.
-const TOUCH_CELL_DP: f32 = 48.0;
-
-fn spawn_panel(mut commands: Commands) {
-    commands
-        .spawn((
-            Panel,
-            crate::hud::SafeAnchor { bottom: Some(14.0), ..default() },
-            Node {
-                position_type: PositionType::Absolute,
-                bottom: Val::Px(14.0),
-                left: Val::Px(0.0),
-                right: Val::Px(0.0),
-                justify_content: JustifyContent::Center,
-                column_gap: Val::Px(8.0),
-                ..default()
-            },
-        ))
-        .with_children(|row| {
-            for weapon in CurrentWeapon::ALL {
-                let s = spec(weapon);
-                let key = slot(weapon) + 1;
-                row.spawn((
-                    // Касание ячейки — как клавиша оружия.
-                    crate::touch::TapAction::Key(s.key),
-                    Cell {
-                        weapon,
-                        shown: false,
-                        flash: 0.0,
-                        denied: 0.0,
-                    },
-                    Node {
-                        width: Val::Px(CELL_SIZE),
-                        height: Val::Px(CELL_SIZE),
-                        flex_direction: FlexDirection::Column,
-                        align_items: AlignItems::Center,
-                        justify_content: JustifyContent::SpaceBetween,
-                        padding: UiRect::all(Val::Px(4.0)),
-                        border: UiRect::all(Val::Px(3.0)),
-                        display: Display::None,
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.65)),
-                    BorderColor::all(Color::NONE),
-                ))
-                .with_children(|cell| {
-                    // Клавиша и отметки уровня в одной строке.
-                    cell.spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(3.0),
-                        ..default()
-                    })
-                    .with_children(|top| {
-                        top.spawn((
-                            Text::new(key.to_string()),
-                            TextFont {
-                                font_size: FontSize::Px(11.0),
-                                ..default()
-                            },
-                            TextColor(Color::srgb(0.7, 0.7, 0.7)),
-                        ));
-                        for index in 0..MAX_LEVEL {
-                            top.spawn((
-                                LevelPip { weapon, index },
-                                Node {
-                                    width: Val::Px(6.0),
-                                    height: Val::Px(6.0),
-                                    ..default()
-                                },
-                                BackgroundColor(PIP_OFF),
-                            ));
-                        }
-                    });
-                    cell.spawn((
-                        Text::new(s.icon),
-                        TextFont {
-                            font_size: FontSize::Px(20.0),
-                            ..default()
-                        },
-                        TextColor(s.color),
-                    ));
-                    // Знак «∞» пулемёта в 12 px сливается в пятно: он крупнее, а высота строки
-                    // та же, что у цифр, чтобы ячейки не разъезжались.
-                    let infinite = weapon == CurrentWeapon::MachineGun;
-                    cell.spawn((
-                        AmmoText(weapon),
-                        Text::new(""),
-                        TextFont {
-                            font_size: FontSize::Px(if infinite { 22.0 } else { 12.0 }),
-                            ..default()
-                        },
-                        bevy::text::LineHeight::Px(14.4),
-                        TextColor(Color::WHITE),
-                    ));
-                });
-            }
-        });
-}
-
-/// Панель повторяет инвентарь: имеющиеся виды, патроны, текущее оружие, пустое приглушено.
-#[allow(clippy::too_many_arguments)]
-fn update_panel(
-    time: Res<Time>,
-    state: Res<State<GameState>>,
-    local: Query<(Entity, &Inventory, &WeaponLevels, &CurrentWeapon), With<LocalPlayer>>,
-    device: Res<crate::gamepad::InputDevice>,
-    ui_scale: Res<UiScale>,
-    mut denied: MessageReader<WeaponDenied>,
-    mut upgraded: MessageReader<WeaponUpgraded>,
-    mut panel: Query<&mut Visibility, With<Panel>>,
-    mut cells: Query<(&mut Cell, &mut Node, &mut BorderColor, &mut BackgroundColor), Without<LevelPip>>,
-    mut texts: Query<(&AmmoText, &mut Text)>,
-    mut pips: Query<(&LevelPip, &mut BackgroundColor), Without<Cell>>,
-) {
-    // На экране конца забега низ занят экранной клавиатурой и кнопками: панель просвечивала бы
-    // сквозь клавиши.
-    let touch_keyboard = *state.get() == GameState::GameOver && *device == crate::gamepad::InputDevice::Touch;
-    let wanted = if state.get().in_menu() || touch_keyboard {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
-    for mut visibility in &mut panel {
-        if *visibility != wanted {
-            *visibility = wanted;
-        }
-    }
-    let Ok((me, inventory, levels, weapon)) = local.single() else {
-        return;
-    };
-    let denied: Vec<CurrentWeapon> = denied.read().filter(|d| d.rover == me).map(|d| d.weapon).collect();
-    let upgraded: Vec<CurrentWeapon> = upgraded
-        .read()
-        .filter_map(|u| match u {
-            WeaponUpgraded::Level { weapon, rover, .. } if *rover == me => Some(*weapon),
-            _ => None,
-        })
-        .collect();
-    let dt = time.delta_secs();
-    for (mut cell, mut node, mut border, mut background) in &mut cells {
-        let owned = inventory.owns(cell.weapon);
-        let display = if owned { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
-        // Под палец ячейка не меньше 48 dp.
-        let side = if *device == crate::gamepad::InputDevice::Touch {
-            Val::Px(CELL_SIZE.max(crate::touch::dp_to_ui(TOUCH_CELL_DP, &ui_scale)))
-        } else {
-            Val::Px(CELL_SIZE)
-        };
-        if node.width != side {
-            node.width = side;
-            node.height = side;
-        }
-        if owned && !cell.shown {
-            cell.flash = NEW_CELL_SECONDS;
-        }
-        cell.shown = owned;
-        if denied.contains(&cell.weapon) {
-            cell.denied = DENIED_SECONDS;
-        }
-        if upgraded.contains(&cell.weapon) {
-            cell.flash = UPGRADE_FLASH_SECONDS;
-        }
-        cell.flash = (cell.flash - dt).max(0.0);
-        cell.denied = (cell.denied - dt).max(0.0);
-
-        let current = *weapon == cell.weapon;
-        let usable = inventory.usable(cell.weapon);
-        let blink = cell.denied > 0.0 && (cell.denied * 20.0).sin() > 0.0;
-        let color = if blink {
-            Color::srgb(1.0, 0.2, 0.2)
-        } else if cell.flash > 0.0 {
-            Color::WHITE
-        } else if current {
-            spec(cell.weapon).color
-        } else {
-            Color::NONE
-        };
-        // Пишется только изменившееся: запись в `Node` пересчитывает вёрстку интерфейса.
-        let frame = BorderColor::all(color);
-        if *border != frame {
-            *border = frame;
-        }
-        // Текущая ячейка приподнята, пустая — прозрачнее.
-        let lift = Val::Px(if current { 8.0 } else { 0.0 });
-        if node.margin.bottom != lift {
-            node.margin.bottom = lift;
-        }
-        let alpha = if usable { 0.65 } else { 0.26 };
-        let fill = Color::srgba(0.0, 0.0, 0.0, alpha);
-        if background.0 != fill {
-            background.0 = fill;
-        }
-    }
-    // Отметки уровня: горят до уровня оружия, при улучшении вспыхивают вместе с рамкой.
-    let flashing: Vec<CurrentWeapon> = cells.iter().filter(|c| c.0.flash > 0.0).map(|c| c.0.weapon).collect();
-    for (pip, mut background) in &mut pips {
-        let lit = pip.index < levels.level(pip.weapon);
-        let color = match (lit, flashing.contains(&pip.weapon)) {
-            (true, true) => Color::WHITE,
-            (true, false) => PIP_ON,
-            (false, _) => PIP_OFF,
-        };
-        if background.0 != color {
-            background.0 = color;
-        }
-    }
-    for (ammo, mut text) in &mut texts {
-        let label = match inventory.ammo(ammo.0) {
-            _ if ammo.0 == CurrentWeapon::MachineGun => "∞".to_string(),
-            Some(a) => a.to_string(),
-            None => String::new(),
-        };
-        if text.0 != label {
-            text.0 = label;
         }
     }
 }

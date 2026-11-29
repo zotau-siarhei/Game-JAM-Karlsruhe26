@@ -808,9 +808,9 @@ fn draw_menu(
                     HINT_COLOR,
                 ));
                 screen.spawn(run::hint_line_touch(
-                    "1-6, WHEEL - WEAPON     HOLD SPACE - REPAIR     ESC - PAUSE",
-                    "{BUMPERS} - WEAPON     HOLD {A} - REPAIR     {START} - PAUSE",
-                    "TAP A WEAPON ICON - SWITCH     II - PAUSE",
+                    "1-6, HOLD Q - WEAPONS     HOLD SPACE - REPAIR     ESC - PAUSE",
+                    "HOLD {WHEEL} - WEAPONS     HOLD {A} - REPAIR     {START} - PAUSE",
+                    "TAP WEAPON CARD - WEAPONS     II - PAUSE",
                     18.0,
                     HINT_COLOR,
                 ));

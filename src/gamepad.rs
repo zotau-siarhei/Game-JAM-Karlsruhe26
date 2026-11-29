@@ -341,8 +341,9 @@ fn read_pad(
     let drive = deadzone(pad.left_stick(), STICK_DEADZONE);
     let aim = deadzone(pad.right_stick(), STICK_DEADZONE);
     let pressed = |b: GamepadButton| pad.just_pressed(b);
+    // L1 — колесо оружия (`weapon_wheel`): короткое нажатие там же даёт шаг назад.
     let weapon_step = i32::from(pressed(GamepadButton::RightTrigger) || pressed(GamepadButton::DPadRight))
-        - i32::from(pressed(GamepadButton::LeftTrigger) || pressed(GamepadButton::DPadLeft));
+        - i32::from(pressed(GamepadButton::DPadLeft));
     *input = PadInput {
         pad: Some(entity),
         drive_world: to_world(drive, axes),
@@ -376,7 +377,7 @@ fn show_cursor(device: Res<InputDevice>, mut cursor: Single<&mut CursorOptions, 
 
 /// Подсказка на экране для клавиатуры и для геймпада. В тексте для геймпада метки кнопок
 /// подставляются по [`PadStyle`]: `{A}` — «да», `{B}` — «назад», `{FIRE}`, `{BUMPERS}`,
-/// `{START}`, `{SELECT}`, `{CURSOR}`.
+/// `{START}`, `{SELECT}`, `{CURSOR}`, `{WHEEL}` — кнопка колеса оружия.
 #[derive(Component, Debug, Clone)]
 pub struct DeviceHint {
     pub keys: String,
@@ -420,6 +421,7 @@ pub fn hint_text(device: InputDevice, style: PadStyle, keys: &str, pad: &str) ->
             ("{START}", "II"),
             ("{SELECT}", ""),
             ("{CURSOR}", ""),
+            ("{WHEEL}", ""),
         ];
         return labels
             .iter()
@@ -428,7 +430,7 @@ pub fn hint_text(device: InputDevice, style: PadStyle, keys: &str, pad: &str) ->
     if !device.gamepad() {
         return keys.to_string();
     }
-    let labels: [(&str, &str); 7] = match style {
+    let labels: [(&str, &str); 8] = match style {
         PadStyle::PlayStation => [
             ("{A}", "CROSS"),
             ("{B}", "CIRCLE"),
@@ -437,6 +439,7 @@ pub fn hint_text(device: InputDevice, style: PadStyle, keys: &str, pad: &str) ->
             ("{START}", "OPTIONS"),
             ("{SELECT}", "SHARE"),
             ("{CURSOR}", "L2"),
+            ("{WHEEL}", "L1"),
         ],
         PadStyle::Xbox => [
             ("{A}", "A"),
@@ -446,6 +449,7 @@ pub fn hint_text(device: InputDevice, style: PadStyle, keys: &str, pad: &str) ->
             ("{START}", "MENU"),
             ("{SELECT}", "VIEW"),
             ("{CURSOR}", "LT"),
+            ("{WHEEL}", "LB"),
         ],
     };
     labels

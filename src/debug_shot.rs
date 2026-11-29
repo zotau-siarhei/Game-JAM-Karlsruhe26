@@ -20,6 +20,9 @@
 //! - `SPACE_GUARD_SCENE=weapons` — оружие `SPACE_GUARD_WEAPON` (mg, mortar, rockets, homing, laser,
 //!   airstrike) уровня `SPACE_GUARD_LEVEL` (1–3) стреляет вперёд на 18 м каждые 0,7 с с 3-й секунды:
 //!   посмотреть оружие по уровням (`upgrades`). Авиаудар подтверждается следующим нажатием.
+//! - `SPACE_GUARD_SCENE=wheel` — на 2-й секунде забега у лунохода ракеты (последняя порция), залп
+//!   и пустой лазер, выбраны ракеты, открыто колесо оружия с сектором залпа под курсором
+//!   (`weapon_wheel`).
 //! - `SPACE_GUARD_SCENE=gadflies` — на 2-й секунде забега у лунохода появляются два дрона-овода:
 //!   кружат, по очереди разгоняют ядро и бросаются (`interceptor::Gadfly`).
 //! - `SPACE_GUARD_SCENE=lava` — через 2 с забега в 14 м перед луноходом раз в 1,5 с бьёт
@@ -110,7 +113,7 @@ impl Plugin for DebugShotPlugin {
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
-        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed), keep_shocked, drive, pause_at, press_over_keys, take_shot).before(GameSet::Screens));
+        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed, stage_wheel), keep_shocked, drive, pause_at, press_over_keys, take_shot).before(GameSet::Screens));
     }
 }
 
@@ -393,6 +396,38 @@ fn stage_weapons(
         *last_shot = now;
         mouse.press(MouseButton::Left);
     }
+}
+
+/// Сцена `wheel`: несколько видов оружия и открытое колесо.
+fn stage_wheel(
+    time: Res<Time<Real>>,
+    debug: Res<DebugShot>,
+    state: Res<State<GameState>>,
+    mut wheel: ResMut<crate::weapon_wheel::Wheel>,
+    mut local: Query<
+        (&mut crate::arsenal::Inventory, &mut crate::weapons::CurrentWeapon),
+        With<crate::player::LocalPlayer>,
+    >,
+    mut since: Local<Option<f32>>,
+    mut done: Local<bool>,
+) {
+    use crate::weapons::CurrentWeapon as W;
+    if *done || debug.scene.as_deref() != Some("wheel") || *state.get() != GameState::Playing {
+        return;
+    }
+    let now = time.elapsed_secs();
+    if now - *since.get_or_insert(now) < 2.0 {
+        return;
+    }
+    let Ok((mut inventory, mut weapon)) = local.single_mut() else {
+        return;
+    };
+    *done = true;
+    inventory.add(W::Rockets, 7);
+    inventory.add(W::HomingRockets, 6);
+    inventory.add(W::Laser, 0);
+    *weapon = W::Rockets;
+    wheel.show(W::HomingRockets);
 }
 
 /// Сцена `airstrike`: авиаудар в руки и открытое наведение.
