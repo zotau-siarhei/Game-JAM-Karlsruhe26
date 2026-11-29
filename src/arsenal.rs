@@ -70,7 +70,8 @@ pub fn spec(weapon: CurrentWeapon) -> WeaponSpec {
         CurrentWeapon::Airstrike => WeaponSpec {
             key: KeyCode::Digit6,
             color: Color::srgb(0.75, 0.5, 1.0),
-            limit: 15,
+            // Больше десяти вызовов авиаудара не скопить.
+            limit: 10,
             per_crate: 1,
             start: None,
         },

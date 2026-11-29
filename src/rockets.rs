@@ -26,13 +26,19 @@ use crate::weapons::CurrentWeapon;
 const ROCKET_RELOAD: f32 = 0.25;
 
 /// Скорость обычной ракеты, м/с.
-const ROCKET_SPEED: f32 = 45.0;
+const ROCKET_SPEED: f32 = 55.0;
 
-/// Высота полёта над рельефом, м.
-const CRUISE_HEIGHT: f32 = 1.2;
+/// Запас высоты над рельефом на пути к цели, м: у самой цели он сходит на нет.
+const CRUISE_HEIGHT: f32 = 1.0;
 
-/// Как быстро ракета догоняет высоту полёта, 1/с.
-const CRUISE_FOLLOW: f32 = 8.0;
+/// За сколько метров до цели ракета перестаёт держать запас над рельефом, м.
+const APPROACH: f32 = 6.0;
+
+/// Самый крутой подъём и спуск ракеты: тангенс угла, 1,5 — около 56°.
+const MAX_CLIMB: f32 = 1.5;
+
+/// Термобарическая ракета крупнее обычной во столько раз.
+const THERMO_SCALE: f32 = 1.4;
 
 /// Взрыв обычной ракеты первого уровня: мощность от мортиры и радиус. Воронка около 8 м в поперечнике,
 /// лёгкий враг в ней гибнет (зона полного урона — `combat::core_blast_damage`).
@@ -134,13 +140,13 @@ pub struct FireRocket {
 
 fn launch_requested(mut commands: Commands, mut requests: MessageReader<FireRocket>, assets: Res<RocketAssets>) {
     for r in requests.read() {
-        let flat = (r.target - r.origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
+        let dir = (r.target - r.origin).normalize_or(Vec3::NEG_Z);
         spawn_rocket(
             &mut commands,
             &assets,
             r.origin,
             Rocket {
-                velocity: flat * ROCKET_SPEED,
+                velocity: dir * ROCKET_SPEED,
                 team: r.team,
                 target: r.target,
                 travelled: 0.0,
@@ -190,11 +196,18 @@ impl Warhead {
         power: HOMING_POWER,
         burn: false,
     };
-    /// Термобарическая ракета третьего уровня: больше взрыв и огонь на месте.
+    /// Термобарическая ракета третьего уровня: урон чуть больше обычной, взрыв намного шире, на
+    /// месте горит огонь.
     pub const THERMOBARIC: Warhead = Warhead {
-        radius: 5.5,
-        power: 1.0,
+        radius: 6.5,
+        power: 0.95,
         burn: true,
+    };
+    /// Тяжёлая боеголовка самонаводящейся ракеты третьего уровня: урон в полтора с лишним раза больше.
+    pub const HEAVY_HOMING: Warhead = Warhead {
+        radius: 5.0,
+        power: 1.3,
+        burn: false,
     };
 }
 
@@ -267,6 +280,7 @@ fn create_rocket_assets(
 
 fn spawn_rocket(commands: &mut Commands, assets: &RocketAssets, origin: Vec3, rocket: Rocket) {
     let dir = rocket.velocity.normalize_or(Vec3::NEG_Z);
+    let scale = if rocket.warhead.burn { THERMO_SCALE } else { 1.0 };
     commands
         .spawn((
             rocket,
@@ -275,7 +289,9 @@ fn spawn_rocket(commands: &mut Commands, assets: &RocketAssets, origin: Vec3, ro
             NotShadowCaster,
             Mesh3d(assets.body.clone()),
             MeshMaterial3d(assets.body_material.clone()),
-            Transform::from_translation(origin).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)),
+            Transform::from_translation(origin)
+                .with_rotation(Quat::from_rotation_arc(Vec3::Y, dir))
+                .with_scale(Vec3::splat(scale)),
         ))
         .with_children(|r| {
             r.spawn((
@@ -291,8 +307,9 @@ fn muzzle(rover: &Transform) -> Vec3 {
     rover.translation + Vec3::Y * 0.9
 }
 
-/// Обычные ракеты очередью, пока зажат спуск лунохода. Число ракет за выстрел и боеголовка —
-/// по уровню (`upgrades::rockets`): спаренные летят рядом, каждая в свою точку сбоку от прицела.
+/// Обычные ракеты очередью, пока зажат спуск лунохода. Ракета вылетает из дула башни и летит
+/// прямо в точку прицела, как пуля, лишь огибая рельеф. Число ракет за выстрел и боеголовка — по
+/// уровню (`upgrades::rockets`): спаренные летят рядом, каждая в свою точку сбоку от прицела.
 fn fire_rockets(
     mut commands: Commands,
     time: Res<Time>,
@@ -315,18 +332,19 @@ fn fire_rockets(
         *cooldown = ROCKET_RELOAD;
         inventory.spend(CurrentWeapon::Rockets);
         let level = upgrades::rockets(levels.level(CurrentWeapon::Rockets));
-        let aim = input.aim;
-        let origin = muzzle(rover);
+        let aim = input.aim + Vec3::Y * crate::weapons::AIM_HEIGHT;
+        let origin = crate::weapons::turret_muzzle(rover, input.aim);
         let flat = (aim - origin).with_y(0.0).normalize_or(Vec3::NEG_Z);
         let side = Vec3::Y.cross(flat).normalize_or_zero();
         for i in 0..level.per_shot {
             let offset = side * pair_offset(level.per_shot, i);
+            let start = origin + offset * 0.4;
             spawn_rocket(
                 &mut commands,
                 &assets,
-                origin + offset * 0.4,
+                start,
                 Rocket {
-                    velocity: flat * ROCKET_SPEED,
+                    velocity: (aim + offset - start).normalize_or(flat) * ROCKET_SPEED,
                     team: Team::Player,
                     target: aim + offset,
                     travelled: 0.0,
@@ -340,15 +358,30 @@ fn fire_rockets(
     }
 }
 
-/// Вертикальная скорость ракеты, идущей низко над рельефом со скоростью `flat` по горизонтали:
-/// подъём рельефа под ней за шаг (склоны до 45°) плюс доводка до высоты полёта. Одной доводки
-/// не хватало: на склоне вверх круче ~12° ракета отставала от рельефа и врезалась в гору у лунохода.
-fn cruise_climb(height: impl Fn(f32, f32) -> f32, from: Vec3, flat: Vec3, dt: f32) -> f32 {
-    let ahead = from + flat * dt;
-    let here = height(from.x, from.z);
-    let rise = (height(ahead.x, ahead.z) - here) / dt;
-    let limit = flat.length();
-    rise.clamp(-limit, limit) + (here + CRUISE_HEIGHT - from.y) * CRUISE_FOLLOW
+/// Скорость обычной ракеты на шаг `dt`: прямо к цели `target`, как пуля, но не ниже
+/// [`CRUISE_HEIGHT`] над рельефом под собой и чуть впереди — холм между луноходом и целью она
+/// перелетает, а за гребнем снова идёт на цель. За [`APPROACH`] до цели запас сходит на нет, чтобы
+/// ракета попала в точку прицела у земли. Подъём и спуск не круче [`MAX_CLIMB`]: стену круче ракета
+/// не облетает, а бьёт.
+fn guide(height: impl Fn(f32, f32) -> f32, from: Vec3, target: Vec3, speed: f32, dt: f32) -> Vec3 {
+    let to_target = target - from;
+    let left = to_target.with_y(0.0).length();
+    let step = speed * dt;
+    if left <= step {
+        return to_target / dt;
+    }
+    let dir = to_target.with_y(0.0) / left;
+    let line = from.y + to_target.y * step / left;
+    let ground = [0.5, 1.0, 3.0]
+        .into_iter()
+        .map(|k| {
+            let p = from + dir * step * k;
+            height(p.x, p.z)
+        })
+        .fold(f32::MIN, f32::max);
+    let clearance = CRUISE_HEIGHT * (left / APPROACH).min(1.0);
+    let rise = (line.max(ground + clearance) - from.y).clamp(-step * MAX_CLIMB, step * MAX_CLIMB);
+    (dir * step + Vec3::Y * rise) / dt
 }
 
 /// Сдвиг ракеты `index` вбок от оси выстрела при `count` ракетах за выстрел, м.
@@ -525,7 +558,7 @@ fn fly_rockets(
         let mut new_target = last_target;
         match rocket.homing.as_mut() {
             None => {
-                velocity.y = cruise_climb(|x, z| terrain.height_at(x, z), from, velocity.with_y(0.0), dt);
+                velocity = guide(|x, z| terrain.height_at(x, z), from, last_target, ROCKET_SPEED, dt);
                 let flat_to_target = (last_target - from).with_y(0.0).length();
                 explode_at_target = flat_to_target <= ROCKET_SPEED * dt;
             }
@@ -748,22 +781,76 @@ fn fade_puffs(mut commands: Commands, time: Res<Time>, mut puffs: Query<(Entity,
 mod tests {
     use super::*;
 
-    #[test]
-    fn ракета_вверх_по_склону_30_градусов_не_врезается_в_гору() {
-        let slope = 30f32.to_radians().tan();
-        let ground = |_: f32, z: f32| -z * slope;
+    /// Полёт обычной ракеты по рельефу `ground` из `from` в `target`: где кончился и как низко
+    /// над рельефом шла (меньше нуля — врезалась).
+    fn fly(ground: impl Fn(f32, f32) -> f32 + Copy, from: Vec3, target: Vec3) -> (Vec3, f32) {
         let dt = 1.0 / 60.0;
-        // Дуло — 0,9 м над луноходом, ракета летит в гору по -Z.
-        let mut at = Vec3::new(0.0, 0.9, 0.0);
-        let flat = Vec3::NEG_Z * ROCKET_SPEED;
-        for step in 0..60 {
-            let climb = cruise_climb(ground, at, flat, dt);
-            at += (flat + Vec3::Y * climb) * dt;
-            let above = at.y - ground(at.x, at.z);
-            assert!(above > 0.3, "шаг {step}: ракета {above:.2} м над склоном");
+        let mut at = from;
+        let mut lowest = f32::MAX;
+        for _ in 0..240 {
+            let left = (target - at).with_y(0.0).length();
+            at += guide(ground, at, target, ROCKET_SPEED, dt) * dt;
+            if left > APPROACH {
+                lowest = lowest.min(at.y - ground(at.x, at.z));
+            }
+            if left <= ROCKET_SPEED * dt {
+                break;
+            }
         }
-        // За секунду вышла на высоту полёта.
-        assert!((at.y - ground(at.x, at.z) - CRUISE_HEIGHT).abs() < 0.1);
+        (at, lowest)
+    }
+
+    #[test]
+    fn ракета_попадает_в_прицел_на_склонах_вверх_и_вниз() {
+        for degrees in [10.0f32, 20.0, 30.0, 40.0] {
+            for uphill in [true, false] {
+                let slope = degrees.to_radians().tan() * if uphill { 1.0 } else { -1.0 };
+                // Луноход в начале координат, стреляет по -Z: в гору или под гору.
+                let ground = move |_: f32, z: f32| -z * slope;
+                let from = Vec3::new(0.0, 0.9, 0.0);
+                let aim = Vec3::new(0.0, ground(0.0, -25.0) + 0.6, -25.0);
+                let (end, lowest) = fly(ground, from, aim);
+                let case = format!("{degrees}° {}", if uphill { "вверх" } else { "вниз" });
+                assert!(end.distance(aim) < 0.05, "{case}: ракета кончилась в {end}, прицел {aim}");
+                assert!(lowest > 0.3, "{case}: ракета шла в {lowest:.2} м над склоном");
+            }
+        }
+    }
+
+    #[test]
+    fn ракета_перелетает_холм_и_идёт_низко() {
+        // Холм высотой 4 м посреди пути к цели в 30 м.
+        let hill = |_: f32, z: f32| 4.0 * (-((z + 14.0) / 4.0).powi(2)).exp();
+        let aim = Vec3::new(0.0, 0.6, -30.0);
+        let (end, lowest) = fly(hill, Vec3::new(0.0, 0.9, 0.0), aim);
+        assert!(end.distance(aim) < 0.05, "{end}");
+        assert!(lowest > 0.3, "{lowest}");
+        // По ровному — низко, как пуля, а не горкой.
+        let flat = |_: f32, _: f32| 0.0;
+        let dt = 1.0 / 60.0;
+        let mut at = Vec3::new(0.0, 0.9, 0.0);
+        for _ in 0..20 {
+            at += guide(flat, at, aim, ROCKET_SPEED, dt) * dt;
+            assert!(at.y < 1.3, "{at}");
+        }
+    }
+
+    #[test]
+    fn улучшения_ракет_прибавляют_урон() {
+        let hit = |level: u8| {
+            let l = upgrades::rockets(level);
+            l.per_shot as f32 * rocket_hit(l.warhead, 0.0)
+        };
+        // Две ракеты рядом — вдвое больше урона одной.
+        assert!((hit(2) - 2.0 * hit(1)).abs() < 1e-3);
+        // Термобарика: столько же ракет, урон не меньше, взрыв шире, плюс огонь.
+        let (two, three) = (upgrades::rockets(2), upgrades::rockets(3));
+        assert!(hit(3) >= hit(2));
+        assert!(three.warhead.radius > two.warhead.radius * 1.4 && three.warhead.burn);
+        // Самонаводящиеся: второй — больше ракет, третий — урон каждой в полтора раза больше.
+        let (h1, h2, h3) = (upgrades::homing(1), upgrades::homing(2), upgrades::homing(3));
+        assert!(h2.salvo > h1.salvo && h2.warhead == h1.warhead);
+        assert!(h3.salvo == h2.salvo && rocket_hit(h3.warhead, 0.0) >= 1.5 * rocket_hit(h2.warhead, 0.0));
     }
 
     #[test]

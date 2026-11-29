@@ -42,7 +42,7 @@ const MUZZLE_HEIGHT: f32 = 0.5;
 const MUZZLE_FORWARD: f32 = 1.0;
 
 /// На какой высоте над точкой прицела проходит пуля, м: примерно середина корпуса врага.
-const AIM_HEIGHT: f32 = 0.6;
+pub(crate) const AIM_HEIGHT: f32 = 0.6;
 
 /// Цвет башни: белый, как отделка корпуса.
 const TURRET_COLOR: Color = Color::srgb(0.88, 0.9, 0.92);
@@ -296,6 +296,13 @@ fn machine_gun_shot(rover: Vec3, tilt: Quat, aim: Vec3) -> (Vec3, Vec3) {
         forward
     };
     (origin, direction)
+}
+
+/// Дуло башни лунохода `rover` при прицеле `aim`: из него вылетают и ракеты. Ось башни позади
+/// центра, дуло вынесено по наклонённому корпусу, как у пулемёта.
+pub(crate) fn turret_muzzle(rover: &Transform, aim: Vec3) -> Vec3 {
+    let pivot = rover.translation + rover.rotation * TURRET_OFFSET;
+    machine_gun_shot(pivot, rover.rotation, aim).0
 }
 
 /// Сдвиг ствола `index` вбок от оси башни при `barrels` стволах, м в мерах модели.

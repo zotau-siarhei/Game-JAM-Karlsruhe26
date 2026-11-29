@@ -71,6 +71,30 @@ const GRAVITY: f32 = 20.0;
 /// Сегментов отметки на длинной стороне.
 const MARK_SEGMENTS: usize = 8;
 
+/// Расстояние между параллельными полосами решётки «#», м: полосы по обе стороны от отметки.
+const GRID_GAP: f32 = 12.0;
+
+/// Пролёты самолётов удара по рисунку уровня: центр полосы, направление и задержка, с. Крест — вторая
+/// полоса поперёк первой и чуть позже; решётка «#» — две пары параллельных полос поперёк друг друга,
+/// пара за парой.
+fn passes(pattern: crate::upgrades::StrikePattern, center: Vec3, dir: Vec3) -> Vec<(Vec3, Vec3, f32)> {
+    use crate::upgrades::StrikePattern;
+    let across = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2) * dir;
+    match pattern {
+        StrikePattern::Line => vec![(center, dir, 0.0)],
+        StrikePattern::Cross => vec![(center, dir, 0.0), (center, across, SECOND_PLANE_DELAY)],
+        StrikePattern::Grid => {
+            let half = GRID_GAP * 0.5;
+            vec![
+                (center + across * half, dir, 0.0),
+                (center - across * half, dir, SECOND_PLANE_DELAY * 0.5),
+                (center + dir * half, across, SECOND_PLANE_DELAY * 2.0),
+                (center - dir * half, across, SECOND_PLANE_DELAY * 2.5),
+            ]
+        }
+    }
+}
+
 /// Время падения бомбы с высоты пролёта, с.
 fn fall_time() -> f32 {
     (2.0 * PLANE_HEIGHT / GRAVITY).sqrt()
@@ -344,13 +368,10 @@ fn aim_strike(
         inventory.spend(CurrentWeapon::Airstrike);
         let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
         let dir = strike_dir(rover.translation, input.aim, targeting.turns);
-        for plane in 0..level.planes {
-            // Второй самолёт — поперёк первого и чуть позже.
-            let dir = Quat::from_rotation_y(plane as f32 * std::f32::consts::FRAC_PI_2) * dir;
-            let delay = plane as f32 * SECOND_PLANE_DELAY;
+        for (center, dir, delay) in passes(level.pattern, input.aim, dir) {
             // Удар решает хост: у клиента он придёт событием.
             if role.as_ref().is_none_or(|role| role.authority()) {
-                called.write(AirstrikeCalled { center: input.aim, dir, bombs: level.bombs as u32, delay, by: player.copied() });
+                called.write(AirstrikeCalled { center, dir, bombs: level.bombs as u32, delay, by: player.copied() });
             }
         }
         targeting.close();
@@ -424,11 +445,10 @@ fn preview_strike(
     let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
     let dir = strike_dir(rover.translation, aim.position, targeting.turns);
     let me = Vec2::new(rover.translation.x, rover.translation.z);
-    for plane in 0..level.planes {
-        let dir = Quat::from_rotation_y(plane as f32 * std::f32::consts::FRAC_PI_2) * dir;
-        let inside = footprint(aim.position, dir, level.bombs).distance(me) < 1.5;
+    for (center, dir, _) in passes(level.pattern, aim.position, dir) {
+        let inside = footprint(center, dir, level.bombs).distance(me) < 1.5;
         let material = if inside { &assets.danger } else { &assets.safe };
-        for transform in outline(&terrain, aim.position, dir, level.bombs) {
+        for transform in outline(&terrain, center, dir, level.bombs) {
             commands.spawn((
                 Preview,
                 RunScoped,
@@ -811,6 +831,23 @@ mod tests {
     }
 
     /// Самолёт появляется раньше точки сброса первой бомбы, и в первом кадре не падает ни одна.
+    #[test]
+    fn второй_уровень_крест_третий_решётка() {
+        use crate::upgrades::{StrikePattern, airstrike};
+        let dir = Vec3::NEG_Z;
+        assert_eq!(airstrike(2).pattern, StrikePattern::Cross);
+        assert_eq!(airstrike(3).pattern, StrikePattern::Grid);
+        let cross = passes(StrikePattern::Cross, Vec3::ZERO, dir);
+        assert_eq!(cross.len(), 2);
+        assert!(cross[0].1.dot(cross[1].1).abs() < 1e-5 && cross.iter().all(|p| p.0 == Vec3::ZERO));
+        // Решётка: две полосы вдоль и две поперёк, параллельные разнесены на GRID_GAP.
+        let grid = passes(StrikePattern::Grid, Vec3::ZERO, dir);
+        assert_eq!(grid.len(), 4);
+        assert!(grid[0].1 == grid[1].1 && grid[2].1 == grid[3].1 && grid[0].1.dot(grid[2].1).abs() < 1e-5);
+        assert!((grid[0].0.distance(grid[1].0) - GRID_GAP).abs() < 1e-4);
+        assert!((grid[2].0.distance(grid[3].0) - GRID_GAP).abs() < 1e-4);
+    }
+
     #[test]
     fn plane_appears_before_the_first_drop_point() {
         let lead = PLANE_SPEED * fall_time();

@@ -191,7 +191,7 @@ pub fn title(weapon: CurrentWeapon, level: u8) -> &'static str {
         (HomingRockets, 2) => "BIG SALVO!",
         (HomingRockets, _) => "HEAVY WARHEADS!",
         (Laser, 2) => "LONG BEAM!",
-        (Laser, _) => "BLAST BEAM!",
+        (Laser, _) => "WIDE BEAM!",
         (Airstrike, 2) => "CARPET BOMBING!",
         (Airstrike, _) => "TWIN BOMBERS!",
     }
@@ -256,15 +256,16 @@ pub struct RocketsLevel {
 }
 
 /// Огонь термобарической ракеты: сколько горит, урон в секунду и доля радиуса взрыва.
-pub const FIRE_SECONDS: f32 = 3.0;
-pub const FIRE_DAMAGE: f32 = 15.0;
-pub const FIRE_REACH: f32 = 0.6;
+pub const FIRE_SECONDS: f32 = 5.0;
+pub const FIRE_DAMAGE: f32 = 20.0;
+pub const FIRE_REACH: f32 = 0.7;
 
 pub fn rockets(level: u8) -> RocketsLevel {
     match level {
         1 => RocketsLevel { per_shot: 1, warhead: Warhead::ROCKET },
         2 => RocketsLevel { per_shot: 2, warhead: Warhead::ROCKET },
-        _ => RocketsLevel { per_shot: 1, warhead: Warhead::THERMOBARIC },
+        // Третий — те же две ракеты, но термобарические: шире взрыв и огонь на месте.
+        _ => RocketsLevel { per_shot: 2, warhead: Warhead::THERMOBARIC },
     }
 }
 
@@ -282,7 +283,8 @@ pub fn homing(level: u8) -> HomingLevel {
     match level {
         1 => HomingLevel { salvo: SALVO, warhead: Warhead::HOMING },
         2 => HomingLevel { salvo: BIG_SALVO, warhead: Warhead::HOMING },
-        _ => HomingLevel { salvo: BIG_SALVO, warhead: Warhead { burn: false, ..Warhead::THERMOBARIC } },
+        // Третий — тот же большой залп с тяжёлыми боеголовками.
+        _ => HomingLevel { salvo: BIG_SALVO, warhead: Warhead::HEAVY_HOMING },
     }
 }
 
@@ -301,8 +303,20 @@ pub fn laser(level: u8) -> LaserLevel {
     match level {
         1 => LaserLevel { length: BEAM_LENGTH, trench_half_width: TRENCH_HALF_WIDTH, end_blast: None },
         2 => LaserLevel { length: 60.0, trench_half_width: 2.0, end_blast: None },
-        _ => LaserLevel { length: 60.0, trench_half_width: 2.0, end_blast: Some((5.0, 1.0)) },
+        // Третий — тот же длинный луч втрое шире первого: широкая полоса урона и траншея.
+        _ => LaserLevel { length: 60.0, trench_half_width: 3.6, end_blast: None },
     }
+}
+
+/// Как ложатся полосы бомб авиаудара.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrikePattern {
+    /// Один самолёт, одна полоса.
+    Line,
+    /// Два самолёта крест-накрест.
+    Cross,
+    /// Четыре самолёта решёткой «#»: две пары параллельных полос поперёк друг друга.
+    Grid,
 }
 
 /// Авиаудар уровня.
@@ -310,15 +324,14 @@ pub fn laser(level: u8) -> LaserLevel {
 pub struct AirstrikeLevel {
     /// Бомб у каждого самолёта.
     pub bombs: usize,
-    /// Самолётов: второй летит крест-накрест.
-    pub planes: u8,
+    pub pattern: StrikePattern,
 }
 
 pub fn airstrike(level: u8) -> AirstrikeLevel {
     match level {
-        1 => AirstrikeLevel { bombs: crate::airstrike::BOMBS, planes: 1 },
-        2 => AirstrikeLevel { bombs: 10, planes: 1 },
-        _ => AirstrikeLevel { bombs: 8, planes: 2 },
+        1 => AirstrikeLevel { bombs: crate::airstrike::BOMBS, pattern: StrikePattern::Line },
+        2 => AirstrikeLevel { bombs: 8, pattern: StrikePattern::Cross },
+        _ => AirstrikeLevel { bombs: 8, pattern: StrikePattern::Grid },
     }
 }
 
@@ -401,7 +414,11 @@ mod tests {
                     || b.warhead.radius > a.warhead.radius
             );
             let (a, b) = (homing(l), homing(l + 1));
-            assert!(b.salvo > a.salvo || b.warhead.radius > a.warhead.radius);
+            assert!(
+                b.salvo as f32 * b.warhead.power > a.salvo as f32 * a.warhead.power,
+                "самонаводящиеся {l} → {}",
+                l + 1
+            );
             let (a, b) = (machine_gun(l), machine_gun(l + 1));
             assert!(b.rate * b.damage > a.rate * a.damage);
         }
