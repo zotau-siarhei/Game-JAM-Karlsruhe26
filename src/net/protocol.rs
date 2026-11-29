@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола: при несовпадении служба отвечает [`ServiceError::WrongVersion`].
-pub const PROTOCOL: u16 = 2;
+pub const PROTOCOL: u16 = 3;
 
 /// ALPN службы комнат.
 pub const ROOMS_ALPN: &[u8] = b"space-guard/rooms/1";
@@ -81,6 +81,9 @@ pub enum ToService {
     HostLost,
     /// Игрок вышел из комнаты.
     Leave,
+    /// Хост снова в лобби после забега (или стал хостом в лобби): комната снова открыта для быстрой
+    /// игры, срок лобби считается заново.
+    RunEnded,
 }
 
 /// Ответ службы (надёжный поток).

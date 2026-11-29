@@ -67,6 +67,8 @@ struct Room {
     difficulty: u8,
     quick: bool,
     created: Instant,
+    /// С каких пор комната в лобби: создана или хост вернулся после забега ([`LOBBY_LIFETIME`]).
+    lobby_since: Instant,
     running: bool,
     epoch: u16,
     /// Номер хоста; `None` — хост ушёл, а замены пока нет.
@@ -264,6 +266,18 @@ impl Rooms {
                 }
                 None => error(RoomError::NotAllowed),
             },
+            ToService::RunEnded => match self.hosted_room(session) {
+                Some(code) => {
+                    if let Some(room) = self.rooms.get_mut(&code)
+                        && room.running
+                    {
+                        room.running = false;
+                        room.lobby_since = now;
+                    }
+                    Vec::new()
+                }
+                None => error(RoomError::NotAllowed),
+            },
             ToService::YieldHost { checkpoint } => match self.hosted_room(session) {
                 Some(code) => self.migrate(&code, now, Some(checkpoint)),
                 None => error(RoomError::NotAllowed),
@@ -311,6 +325,7 @@ impl Rooms {
                 difficulty,
                 quick,
                 created: now,
+                lobby_since: now,
                 running: false,
                 epoch: 1,
                 host: Some(0),
@@ -471,7 +486,7 @@ impl Rooms {
                 self.rooms.remove(&code);
                 continue;
             }
-            if !room.running && now.duration_since(room.created) >= LOBBY_LIFETIME {
+            if !room.running && now.duration_since(room.lobby_since) >= LOBBY_LIFETIME {
                 let room = self.rooms.remove(&code).expect("комната есть");
                 for (_, session) in room.connected() {
                     if let Some(s) = self.sessions.get_mut(&session) {
@@ -630,6 +645,28 @@ mod tests {
         let (code3, ..) = joined_code(&world.send(other, ToService::QuickMatch { difficulty: 2 }, 0.2));
         assert_eq!((code1.as_str(), player1, player2), (code2.as_str(), 0, 1));
         assert_ne!(code3, code1, "другая сложность — другая комната");
+    }
+
+    #[test]
+    fn после_забега_комната_снова_открыта_для_быстрой_игры() {
+        let mut world = World::new();
+        let host = world.player(1, DeviceClass::Computer);
+        let mate = world.player(2, DeviceClass::Computer);
+        let (code, ..) = joined_code(&world.send(host, ToService::QuickMatch { difficulty: 0 }, 0.0));
+        joined_code(&world.send(mate, ToService::QuickMatch { difficulty: 0 }, 0.1));
+        world.send(host, ToService::RunStarted, 1.0);
+        let late = world.player(3, DeviceClass::Computer);
+        let (other, ..) = joined_code(&world.send(late, ToService::QuickMatch { difficulty: 0 }, 2.0));
+        assert_ne!(other, code, "в идущий забег быстрая игра не ставит");
+        world.send(late, ToService::Leave, 2.5);
+        // Забег шёл 40 минут: лобби после него живёт заново, а не закрывается сразу.
+        let back = 40.0 * 60.0;
+        assert_eq!(world.send(mate, ToService::RunEnded, back), vec![Out::Send(mate, FromService::RoomError(RoomError::NotAllowed))]);
+        assert!(world.send(host, ToService::RunEnded, back).is_empty());
+        world.rooms.alive(host, 1, world.at(back + 0.5));
+        assert!(world.rooms.tick(world.at(back + 1.0)).is_empty(), "лобби не закрыто");
+        let (again, player, _) = joined_code(&world.send(late, ToService::QuickMatch { difficulty: 0 }, back + 1.5));
+        assert_eq!((again.as_str(), player), (code.as_str(), 2), "быстрая игра — в лобби после забега");
     }
 
     #[test]

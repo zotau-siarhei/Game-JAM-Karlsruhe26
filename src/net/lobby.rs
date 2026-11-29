@@ -10,7 +10,8 @@
 //! обмена. В комнате быстрой игры сложность не меняется (по ней собирались), пока игрок один —
 //! «ищем напарников» и «играть одному» (одиночный забег без сети), а хост начинает сам: через 30 с
 //! после второго игрока или сразу, когда собрались четверо. Начиная забег, хост сообщает службе
-//! `RunStarted`: комната больше никого не принимает.
+//! `RunStarted`: комната больше никого не принимает. Вернувшись в лобби (или став хостом в лобби),
+//! хост шлёт `RunEnded` ([`reopen_room`]): быстрая игра снова ставит в эту комнату.
 //!
 //! После забега «ещё раз» (Enter на экране конца забега) возвращает устройство в лобби той же комнаты:
 //! сеть и сессия остаются. Начиная забег, хост снимает у всех отметку `ready`, поэтому следующий
@@ -108,7 +109,7 @@ impl Plugin for LobbyPlugin {
                 Update,
                 (
                     // Список хоста и пакеты лобби — в любом состоянии: старт приходит и под занавесом.
-                    (host_lobby, client_lobby, send_ready, client_run_over).after(NetPoll),
+                    (host_lobby, client_lobby, send_ready, client_run_over, reopen_room).after(NetPoll),
                     (lobby_input, draw_lobby).chain().after(host_lobby).run_if(in_state(GameState::Lobby)),
                 )
                     .in_set(GameSet::Screens)
@@ -204,6 +205,30 @@ fn host_lobby(
         for peer in session.players.keys() {
             link.send(*peer, &Control::Lobby(lobby.clone()));
         }
+    }
+}
+
+/// Хост комнаты службы в лобби: служба снова пускает в неё быструю игру (`RunEnded`). Раз на эпоху:
+/// ставший хостом в лобби тоже шлёт — прежний мог уйти с экрана конца забега, не вернувшись в лобби.
+fn reopen_room(
+    role: Res<NetRole>,
+    state: Res<State<GameState>>,
+    room: Res<Room>,
+    link: Res<NetLink>,
+    mut sent: Local<Option<(String, u16)>>,
+) {
+    if *state.get() != GameState::Lobby {
+        *sent = None;
+        return;
+    }
+    let Room::InRoom { code, player, host, epoch, .. } = &*room else { return };
+    if *role != NetRole::Host || player != host {
+        return;
+    }
+    let key = Some((code.clone(), *epoch));
+    if *sent != key {
+        *sent = key;
+        link.send_service(super::protocol::ToService::RunEnded);
     }
 }
 

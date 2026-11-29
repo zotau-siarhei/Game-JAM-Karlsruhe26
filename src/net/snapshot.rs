@@ -56,6 +56,8 @@ const SMOOTH: f32 = 0.05;
 const TELEPORT: f32 = 4.0;
 /// Разброс прихода забывается с такой постоянной времени, с: за 2 с — почти до нуля.
 const SPREAD_DECAY: f32 = 0.5;
+/// Часы хоста оцениваются по снимкам за столько последних секунд своего времени, с.
+const CLOCK_WINDOW: f64 = 2.0;
 
 /// Плагин снимков и реплицируемых.
 pub struct SnapshotPlugin;
@@ -472,20 +474,28 @@ fn log_traffic(
 /// Клиент: оценка часов хоста и задержки показа.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct HostClock {
-    /// Время хоста минус своё при самом быстром приходе, с.
+    /// Время хоста минус своё при самом быстром приходе за [`CLOCK_WINDOW`], с.
     offset: Option<f64>,
     /// Насколько снимки приходят позже самого быстрого, с: растёт сразу, забывается за ~2 с.
     spread: f32,
+    /// Недавние приходы: своё время и «время хоста минус своё».
+    recent: VecDeque<(f64, f64)>,
 }
 
 impl HostClock {
     /// Снимок с временем хоста `host` пришёл в своё время `local`.
+    ///
+    /// Своё время — начало кадра, поэтому снимки, пришедшие за долгий кадр (игра стояла секунды),
+    /// выглядят пришедшими раньше, чем на деле. Самый быстрый приход за всё время такой выброс
+    /// запомнил бы навсегда: показ ушёл бы в будущее хоста, и всё стояло бы без снимков до конца
+    /// забега. Окно в [`CLOCK_WINDOW`] его забывает.
     pub fn observe(&mut self, host: f64, local: f64) {
         let d = host - local;
-        let offset = match self.offset {
-            Some(offset) if d <= offset => offset,
-            _ => d,
-        };
+        self.recent.push_back((local, d));
+        while self.recent.front().is_some_and(|(at, _)| *at < local - CLOCK_WINDOW) {
+            self.recent.pop_front();
+        }
+        let offset = self.recent.iter().map(|(_, d)| *d).fold(d, f64::max);
         self.offset = Some(offset);
         self.spread = self.spread.max((offset - d) as f32);
     }
@@ -870,5 +880,32 @@ mod tests {
         // Показ — в прошлом хоста на задержку.
         let t = clock.render_time(2.0).unwrap();
         assert!((t - (2.0 - 0.06 - f64::from(clock.delay()))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn долгий_кадр_не_уводит_показ_в_будущее() {
+        let mut clock = HostClock::default();
+        // Хост впереди на 10 с, снимки идут 60 мс.
+        let mut local = 0.0;
+        while local < 3.0 {
+            clock.observe(local + 10.0 - 0.06, local);
+            local += 0.05;
+        }
+        // Кадр стоял 2,5 с: снимки за это время прочитаны со временем начала кадра.
+        for i in 0..50 {
+            clock.observe(local + 10.0 - 0.06 + f64::from(i) * 0.05, local);
+        }
+        local += 2.5;
+        // Дальше снимки снова идут ровно; через окно показ — снова на задержку позади хоста.
+        let end = local + CLOCK_WINDOW + 0.5;
+        while local < end {
+            clock.observe(local + 10.0 - 0.06, local);
+            clock.decay(0.05);
+            local += 0.05;
+        }
+        let t = clock.render_time(local).unwrap();
+        let latest_host = local - 0.05 + 10.0 - 0.06;
+        assert!(t < latest_host, "показ {t} впереди снимков {latest_host}");
+        assert!(latest_host - t < 0.3, "показ отстал: {}", latest_host - t);
     }
 }
