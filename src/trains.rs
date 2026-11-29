@@ -113,6 +113,9 @@ const MODEL_DROP: f32 = 0.3;
 const PASSENGER_ALARM: f32 = 6.0;
 /// Больше остовов забег не хранит: старые исчезают первыми.
 const MAX_WRECKS: usize = 40;
+
+/// Ящики из грузового вагона вдвое крупнее обычного трофея: видны рядом с обломками состава.
+const FREIGHT_LOOT_SCALE: f32 = 2.0;
 /// Угол кузова ушёл под рельеф глубже этого за кадр — это стена (склон горы у портала), а не
 /// земля: вагон в неё упирается, а не взлетает на вершину, м.
 const WALL_STEP: f32 = 1.5;
@@ -994,8 +997,9 @@ fn car_destroyed(
             for k in 0..1 + dice.below(2) {
                 let weapon = weapons[dice.below(weapons.len())];
                 loot.write(SpawnLoot {
-                    position: at + Vec3::new(2.0 + k as f32 * 1.5, 1.0, 1.5),
+                    position: at + Vec3::new(2.0 + k as f32 * 3.0, FREIGHT_LOOT_SCALE * 0.5, 1.5),
                     weapon,
+                    scale: FREIGHT_LOOT_SCALE,
                 });
             }
         }

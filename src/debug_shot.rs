@@ -887,12 +887,14 @@ fn stage_scene(
         loot.write(SpawnLoot {
             position: ground(5.0, 2.0),
             weapon: crate::weapons::CurrentWeapon::Rockets,
+            scale: 1.0,
         });
         // Трофеи остальных видов и выброшенные ящики с крышками в цвет оружия.
         for (i, weapon) in [crate::weapons::CurrentWeapon::Mortar, crate::weapons::CurrentWeapon::Laser].into_iter().enumerate() {
             loot.write(SpawnLoot {
                 position: ground(8.0 + i as f32 * 3.0, 2.0),
                 weapon,
+                scale: 1.0,
             });
         }
         for (i, weapon) in [

@@ -734,7 +734,7 @@ fn drop_loot(
         if carried.weapon == CurrentWeapon::MachineGun {
             continue;
         }
-        let _ = spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon);
+        let _ = spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon, 1.0);
     }
 }
 
@@ -743,6 +743,8 @@ fn drop_loot(
 pub struct SpawnLoot {
     pub position: Vec3,
     pub weapon: CurrentWeapon,
+    /// Во сколько раз крупнее обычного трофея: ящики из грузового вагона заметнее.
+    pub scale: f32,
 }
 
 fn spawn_loot(
@@ -752,7 +754,7 @@ fn spawn_loot(
     assets: Res<PickupAssets>,
 ) {
     for r in requests.read() {
-        let _ = spawn_loot_item(&mut commands, &mut models, &assets, r.position, r.weapon);
+        let _ = spawn_loot_item(&mut commands, &mut models, &assets, r.position, r.weapon, r.scale);
     }
 }
 
@@ -768,22 +770,24 @@ fn loot_model(weapon: CurrentWeapon) -> Option<&'static str> {
 
 /// Трофей — боекомплект погибшего врага: модель своего оружия, без модели — светящийся куб
 /// цвета оружия. Лежит [`LOOT_SECONDS`], перед исчезновением мигает.
-fn spawn_loot_item(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, at: Vec3, weapon: CurrentWeapon) -> Entity {
+fn spawn_loot_item(commands: &mut Commands, models: &mut Models, assets: &PickupAssets, at: Vec3, weapon: CurrentWeapon, scale: f32) -> Entity {
     let pickup = Pickup {
         weapon,
         amount: spec(weapon).per_crate,
         expires: Some(LOOT_SECONDS),
     };
     let cube = (Mesh3d(assets.cube.clone()), MeshMaterial3d(glow_of(assets, weapon)), NotShadowCaster);
-    let replicated = crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, (1 << 8) | weapon_index(weapon) as u64);
+    // Масштаб в десятых — с 16-го бита: клиент ставит трофей того же размера.
+    let tenths = (scale * 10.0).round().clamp(0.0, 255.0) as u64;
+    let replicated = crate::netplay::Replicated::with(crate::netplay::ReplicaKind::Crate, (tenths << 16) | (1 << 8) | weapon_index(weapon) as u64);
     let Some(id) = loot_model(weapon) else {
         return commands
-            .spawn((pickup, RunScoped, cube, Transform::from_translation(at).with_scale(Vec3::splat(LOOT_SIZE)), Visibility::default(), replicated))
+            .spawn((pickup, RunScoped, cube, Transform::from_translation(at).with_scale(Vec3::splat(LOOT_SIZE * scale)), Visibility::default(), replicated))
             .id();
     };
     // Единичный объём: предмет стоит центром на полметра над землёй, модель — на его дне.
     commands
-        .spawn((pickup, RunScoped, Transform::from_translation(at), Visibility::default(), replicated))
+        .spawn((pickup, RunScoped, Transform::from_translation(at).with_scale(Vec3::splat(scale)), Visibility::default(), replicated))
         .with_children(|c| {
             models.spawn_visual(c, id, Transform::from_xyz(0.0, -0.5, 0.0), |spare| {
                 spare.spawn((cube.0, cube.1, cube.2, Transform::from_scale(Vec3::splat(LOOT_SIZE))));
@@ -799,9 +803,13 @@ fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Opt
     let at = spawn.position();
     Some(crate::net::snapshot::with_params::<(Commands, Models, Res<PickupAssets>, Res<CrateLook>), _>(
         world,
-        |(mut commands, mut models, assets, look)| match spawn.aux >> 8 {
+        |(mut commands, mut models, assets, look)| match (spawn.aux >> 8) & 0xFF {
             2 => spawn_golden(&mut commands, &mut models, &assets, at, false),
-            1 => spawn_loot_item(&mut commands, &mut models, &assets, at, weapon),
+            1 => {
+                let tenths = (spawn.aux >> 16) & 0xFF;
+                let scale = if tenths == 0 { 1.0 } else { tenths as f32 / 10.0 };
+                spawn_loot_item(&mut commands, &mut models, &assets, at, weapon, scale)
+            }
             _ => spawn_crate(&mut commands, &mut models, &assets, &look, at, weapon),
         },
     ))
