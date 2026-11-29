@@ -662,6 +662,7 @@ pub fn ram_by_interceptors(
                 target: entity,
                 amount: enemy_damage::INTERCEPTOR_RAM,
                 source_team: Team::Enemy,
+                by: None,
             });
             let at = center + normal * collider.radius;
             hits.write(InterceptorHit {

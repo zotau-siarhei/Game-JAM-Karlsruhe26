@@ -237,6 +237,7 @@ fn drop_capsules(
                     radius: IMPACT_BLAST.0,
                     power: IMPACT_BLAST.1,
                     source_team: Team::Enemy,
+                    by: None,
                     });
                 }
             }

@@ -84,7 +84,8 @@ pub fn build(world: &mut World) -> Checkpoint {
             flags: if downed { flags::DOWNED } else { 0 } | if repairing { flags::REPAIRING } else { 0 },
         })
         .collect();
-    Checkpoint { tick, survival_time, threat, wave, lull, alarm, train, last_event_id, players, entities }
+    let stats = world.get_resource::<crate::player_stats::PlayerStats>().copied().unwrap_or_default().to_wire();
+    Checkpoint { tick, survival_time, threat, wave, lull, alarm, train, last_event_id, players, entities, stats }
 }
 
 /// Игроки забега: у хоста — он сам, подключённые и те, чьё место держится; у клиента — из точки.
@@ -170,6 +171,9 @@ pub fn apply(world: &mut World, point: Checkpoint) {
         alarm.set_net_state(point.alarm);
     }
     crate::trains::load_net(world, point.train);
+    if let Some(mut stats) = world.get_resource_mut::<crate::player_stats::PlayerStats>() {
+        *stats = crate::player_stats::PlayerStats::from_wire(&point.stats);
+    }
     world.resource_mut::<Roster>().0 = point.players.clone();
     world.resource_mut::<LastCheckpoint>().0 = Some(point);
 }

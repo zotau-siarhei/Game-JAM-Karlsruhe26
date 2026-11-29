@@ -44,7 +44,7 @@
 //! - `SPACE_GUARD_SCENE=boss` — босс выходит сразу, после посадки встаёт в 26 м от лунохода
 //!   и гибнет: куски корпуса и ноги.
 //! - `SPACE_GUARD_SCENE=gameover` — на 2-й секунде забега луноход гибнет: экран конца забега, ввод
-//!   имени рекорда (с `--touch` или на телефоне — экранная клавиатура). Секунда — `SPACE_GUARD_DIE_AT`;
+//!   имени рекорда (с `--touch` или на телефоне — экранная клавиатура). Секунда — `SPACE_GUARD_DIE_AT`, `SPACE_GUARD_DIE=all` — гибнут и боты (таблица сравнения игроков);
 //!   у хоста сетевой игры гибнут все луноходы: конец забега у всех.
 //! - `SPACE_GUARD_SCENE=downed` (с `--players=2`, без `--immortal`) — на 2-й секунде свой луноход
 //!   подбит, бот едет его поднимать; с `SPACE_GUARD_DOWN=bot` подбит бот в 70 м за краем экрана.
@@ -488,11 +488,13 @@ fn stage_gameover(
         return;
     }
     let host = role.is_some_and(|role| *role == crate::netplay::NetRole::Host);
+    // `SPACE_GUARD_DIE=all` — гибнут и боты: конец забега с таблицей сравнения игроков.
+    let all = std::env::var("SPACE_GUARD_DIE").is_ok_and(|v| v == "all");
     for (target, local) in &rover {
-        if local || host {
+        if local || host || all {
             *done = true;
             info!("Сцена gameover: луноход гибнет");
-            damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
+            damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy, by: None });
         }
     }
 }
@@ -533,7 +535,7 @@ fn stage_downed(
         me
     };
     info!("Сцена downed: луноход {target:?} подбит");
-    damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy });
+    damage.write(crate::combat::Damage { target, amount: 1.0e7, source_team: Team::Enemy, by: None });
 }
 
 /// Сцена `collapse`: луноход встаёт у ближайшего дома, потом дом рушится.
@@ -588,6 +590,7 @@ fn stage_collapse(
             target: house,
             amount: 1.0e4,
             source_team: Team::Player,
+            by: None,
         });
     }
 }
@@ -733,6 +736,7 @@ fn stage_wrecks(
             target,
             amount: 1.0e5,
             source_team: Team::Player,
+            by: None,
         });
     };
     if scene == Some("rocks") {
@@ -921,6 +925,7 @@ fn stage_scene(
         radius: 4.0,
         power: 1.0,
         source_team: Team::Player,
+        by: None,
     });
     for k in 0..4 {
         let p = ground(-10.0 + k as f32 * 2.0, 6.0) + Vec3::Y * 3.0;
@@ -1064,5 +1069,6 @@ fn stage_lava(
         radius: crate::mortar::EXPLOSION_RADIUS,
         power: crate::mortar::EXPLOSION_POWER,
         source_team: Team::Player,
+        by: None,
     });
 }

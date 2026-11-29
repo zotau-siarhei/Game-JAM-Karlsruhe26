@@ -50,7 +50,11 @@ impl Plugin for DebugChecksPlugin {
         };
         if net_check::active() {
             app.init_resource::<net_check::Blasts>()
-                .add_systems(Update, (net_check::record_blasts, net_check::check).chain().in_set(GameSet::Presentation))
+                .init_resource::<net_check::StatsSeen>()
+                .add_systems(
+                    Update,
+                    (net_check::record_blasts, net_check::record_stats, net_check::check).chain().in_set(GameSet::Presentation),
+                )
                 .add_systems(
                 Update,
                 net_check::drive.after(crate::coop::drive_bots).in_set(crate::player::InputWrite),
@@ -144,6 +148,7 @@ fn blast(
         radius,
         power,
         source_team: Team::Player,
+        by: None,
     });
 }
 
@@ -259,6 +264,7 @@ fn check_ruins(
                         target: e,
                         amount: 1.0e4,
                         source_team: Team::Player,
+                        by: None,
                     });
                 }
             }
@@ -296,6 +302,7 @@ fn check_ruins(
                 target: shelter,
                 amount: 1.0e4,
                 source_team: Team::Player,
+                by: None,
             });
         }
         report(&check, &ids, "испуг, укрытие рушится");
@@ -310,6 +317,7 @@ fn check_ruins(
                     target: e,
                     amount: 1.0e4,
                     source_team: Team::Player,
+                    by: None,
                 });
             }
         }
@@ -568,6 +576,7 @@ fn check_trees(
                 target: e,
                 amount,
                 source_team: Team::Player,
+                by: None,
             });
         }
     } else if check.at(16, 27.0) {
@@ -1032,6 +1041,7 @@ fn check_boss_dig(
                 origin: rover.translation + Vec3::Y,
                 target: at,
                 team: Team::Player,
+                by: None,
             });
         }
     }
@@ -1061,6 +1071,7 @@ fn check_boss_dig(
             target: entity,
             amount: 1.0e5,
             source_team: Team::Player,
+            by: None,
         });
     }
     if check.step >= 2
@@ -1122,6 +1133,26 @@ mod net_check {
         /// клиент пишут сводку в разные моменты.
         #[serde(default)]
         recent: Vec<(f32, f32, f32)>,
+        /// Счёт игроков в каждой контрольной точке: номер точки (`tick`) и счёт строкой.
+        #[serde(default)]
+        stats: Vec<(u32, String)>,
+    }
+
+    /// Счёт игроков по контрольным точкам, отправленным (хост) или применённым (клиент).
+    #[derive(Resource, Default)]
+    pub struct StatsSeen(Vec<(u32, String)>);
+
+    pub fn record_stats(
+        #[cfg(not(target_arch = "wasm32"))] last: Option<Res<crate::net::checkpoint::LastCheckpoint>>,
+        #[cfg(not(target_arch = "wasm32"))] mut seen: ResMut<StatsSeen>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(point) = last.as_ref().and_then(|last| last.0.as_ref())
+            && seen.0.last().is_none_or(|(tick, _)| *tick != point.tick)
+        {
+            let stats = crate::player_stats::PlayerStats::from_wire(&point.stats);
+            seen.0.push((point.tick, crate::net::lobby::stats_line(&stats)));
+        }
     }
 
     /// Взрывы и траншеи забега: секунда забега, x, z, радиус.
@@ -1224,7 +1255,7 @@ mod net_check {
             MessageWriter<Heal>,
         ),
         mut exit: MessageWriter<AppExit>,
-        blasts: Res<Blasts>,
+        (blasts, stats_seen): (Res<Blasts>, Res<StatsSeen>),
     ) {
         let st = &mut *local;
         if st.exit_at.is_some_and(|at| wall_ms() >= at) {
@@ -1274,7 +1305,7 @@ mod net_check {
                     .filter(|p| p.xz().distance(me.xz()) > 6.0)
                     .min_by(|a, b| a.xz().distance(me.xz()).total_cmp(&b.xz().distance(me.xz())));
                 if let Some(tree) = tree.filter(|p| p.xz().distance(me.xz()) < 45.0) {
-                    explosions.write(Explosion { position: ground(tree + Vec3::X), radius: 3.5, power: 1.2, source_team: Team::Player });
+                    explosions.write(Explosion { position: ground(tree + Vec3::X), radius: 3.5, power: 1.2, source_team: Team::Player, by: None });
                 }
             }
             // Раз в 15 с — ближайший к очередному луноходу дом рушится.
@@ -1286,7 +1317,7 @@ mod net_check {
                     .filter(|(_, _, h)| !h.is_dead())
                     .min_by(|a, b| a.1.translation.distance(me).total_cmp(&b.1.translation.distance(me)));
                 if let Some((house, _, health)) = house.filter(|(_, tr, _)| tr.translation.xz().distance(me.xz()) < 150.0) {
-                    damage.write(Damage { target: house, amount: health.max * 2.0, source_team: Team::Player });
+                    damage.write(Damage { target: house, amount: health.max * 2.0, source_team: Team::Player, by: None });
                 }
             }
             // Раз в 10 с (на 5-й, 15-й…) — луноходы здоровы: забег доживает до сверки, а лечение не
@@ -1320,6 +1351,7 @@ mod net_check {
                 .collect(),
             history: std::mem::take(&mut st.history),
             recent: blasts.0.iter().filter(|b| b.0 > t - 2.5).map(|b| (b.1, b.2, b.3)).collect(),
+            stats: stats_seen.0.clone(),
         };
         let name = if host { "net_host.json" } else { "net_client.json" };
         let path = format!("{dir}/{name}");
@@ -1431,6 +1463,15 @@ mod net_check {
             client_lag.map_or("—".into(), |ms| format!("{ms} мс")),
             host_lag.map_or("—".into(), |ms| format!("{ms} мс")),
         );
+        // Счёт игроков: клиент получает его в контрольной точке — сверяется последняя общая точка.
+        let common = client.stats.iter().rev().find_map(|(tick, line)| {
+            host.stats.iter().find(|(t, _)| t == tick).map(|(_, host_line)| (*tick, host_line, line))
+        });
+        match common {
+            Some((tick, h, c)) if h == c => info!("Проверка net: счёт в точке {tick} одинаковый — {h}"),
+            Some((tick, h, c)) => problems.push(format!("счёт в точке {tick}: хост «{h}», клиент «{c}»")),
+            None => problems.push("счёт: нет общей контрольной точки".into()),
+        }
         if problems.is_empty() {
             info!("Проверка net: совпадает");
         } else {

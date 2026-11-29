@@ -176,6 +176,8 @@ pub struct Damage {
     pub amount: f32,
     /// Чья атака.
     pub source_team: Team,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 /// Здоровье сущности кончилось. Отправляется один раз.
@@ -190,6 +192,8 @@ pub struct Died {
     pub position: Vec3,
     /// Чья атака добила.
     pub killer: Team,
+    /// Игрок, чьё попадание добило: ему убийство в счёте (`player_stats`).
+    pub by: Option<crate::player::Player>,
 }
 
 /// Лечение сущности со здоровьем: ремонт и аптечки. Здоровье напрямую не меняют, как и с [`Damage`].
@@ -203,13 +207,22 @@ pub struct Heal {
 
 /// Применяет лечение. Стоит в `GameSet::Damage`: после ремонта и подбора аптечек, до урона.
 /// Подбитый луноход (`coop::Downed`) лечение поднимает: так его поднимает ремонт напарника.
-pub fn apply_heal(mut heals: MessageReader<Heal>, mut targets: Query<(&mut Health, Has<crate::coop::Downed>)>) {
+/// Вернувшееся здоровье лунохода игрока идёт в его счёт (`player_stats`).
+pub fn apply_heal(
+    mut heals: MessageReader<Heal>,
+    mut stats: Option<ResMut<crate::player_stats::PlayerStats>>,
+    mut targets: Query<(&mut Health, Has<crate::coop::Downed>, Option<&crate::player::Player>)>,
+) {
     for heal in heals.read() {
-        if let Ok((mut health, downed)) = targets.get_mut(heal.target) {
+        if let Ok((mut health, downed, player)) = targets.get_mut(heal.target) {
+            let before = health.current;
             if downed && health.is_dead() {
                 health.revive(heal.amount);
             } else {
                 health.heal(heal.amount);
+            }
+            if let (Some(stats), Some(player)) = (stats.as_mut(), player) {
+                stats.healed(*player, (health.current - before).max(0.0));
             }
         }
     }
@@ -336,7 +349,7 @@ fn blast_distance(target: Vec3, blast: Vec3, on_legs: bool) -> f32 {
 
 /// Взрыв ранит всех со здоровьем в своём радиусе: свою команду слабо, союзников — никак
 /// ([`Team::damage_share`]). Взрывы лунохода бьют врагов полным уроном во всей воронке.
-fn explosion_damage(
+pub(crate) fn explosion_damage(
     mut explosions: MessageReader<Explosion>,
     targets: Query<(Entity, &GlobalTransform, &Team, &Health, Option<&BlastArmor>, Has<LegStance>)>,
     mut damage: MessageWriter<Damage>,
@@ -355,6 +368,7 @@ fn explosion_damage(
                     target,
                     amount,
                     source_team: explosion.source_team,
+                    by: explosion.by,
                 });
             }
         }
@@ -383,6 +397,7 @@ pub(crate) fn apply_damage(
     difficulty: Option<Res<crate::difficulty::RunDifficulty>>,
     mut damages: MessageReader<Damage>,
     mut died: MessageWriter<Died>,
+    mut stats: Option<ResMut<crate::player_stats::PlayerStats>>,
     mut targets: Query<(
         &mut Health,
         Option<&GlobalTransform>,
@@ -390,11 +405,13 @@ pub(crate) fn apply_damage(
         Option<&Team>,
         Has<AllyProof>,
         Has<NoHitFlash>,
+        (Has<crate::enemy::Enemy>, Option<&crate::player::Player>),
     )>,
 ) {
     let immortal = immortal.is_some_and(|i| i.0);
     for damage in damages.read() {
-        let Ok((mut health, transform, rover, team, ally_proof, no_flash)) = targets.get_mut(damage.target) else {
+        let Ok((mut health, transform, rover, team, ally_proof, no_flash, (enemy, player))) = targets.get_mut(damage.target)
+        else {
             continue;
         };
         if health.is_dead() || damage.amount <= 0.0 {
@@ -405,18 +422,31 @@ pub(crate) fn apply_damage(
         }
         // Бессмертный луноход вспыхивает от попаданий, но здоровья не теряет. Урон по луноходу
         // множится по сложности забега, по остальным целям — нет.
+        let scale = match (&difficulty, rover) {
+            (Some(difficulty), true) => difficulty.0.damage_to_rover(),
+            _ => 1.0,
+        };
+        let before = health.current;
         if !(rover && immortal) {
-            let scale = match (&difficulty, rover) {
-                (Some(difficulty), true) => difficulty.0.damage_to_rover(),
-                _ => 1.0,
-            };
             health.damage(damage.amount * scale);
+        }
+        // Счёт игроков: только то, что цель действительно потеряла. Бессмертному (проверка волн)
+        // — сколько он потерял бы.
+        if let Some(stats) = stats.as_mut() {
+            let lost = if rover && immortal { (damage.amount * scale).min(before) } else { before - health.current };
+            if let (true, Some(by)) = (enemy, damage.by) {
+                stats.dealt(by, lost);
+            }
+            if let (true, Some(player)) = (rover, player) {
+                stats.taken(*player, lost);
+            }
         }
         if health.is_dead() {
             died.write(Died {
                 entity: damage.target,
                 position: transform.map_or(Vec3::ZERO, GlobalTransform::translation),
                 killer: damage.source_team,
+                by: damage.by,
             });
         }
 
@@ -582,6 +612,7 @@ mod tests {
             radius: 5.0,
             power: 1.0,
             source_team: Team::Player,
+            by: None,
         });
         app.update();
         let health = |app: &App, entity| app.world().get::<Health>(entity).unwrap().current;
@@ -634,10 +665,10 @@ mod tests {
         let mut app = app_with_damage();
         let boss = app.world_mut().spawn((Team::Enemy, AllyProof, Health::new(100.0))).id();
         let current = |app: &App| app.world().get::<Health>(boss).unwrap().current;
-        app.world_mut().write_message(Damage { target: boss, amount: 40.0, source_team: Team::Enemy });
+        app.world_mut().write_message(Damage { target: boss, amount: 40.0, source_team: Team::Enemy, by: None });
         app.update();
         assert_eq!(current(&app), 100.0);
-        app.world_mut().write_message(Damage { target: boss, amount: 40.0, source_team: Team::Player });
+        app.world_mut().write_message(Damage { target: boss, amount: 40.0, source_team: Team::Player, by: None });
         app.update();
         assert_eq!(current(&app), 60.0);
     }
@@ -660,6 +691,7 @@ mod tests {
             radius: 5.0,
             power: 1.0,
             source_team: Team::Enemy,
+            by: None,
         });
         app.update();
         let health = |app: &App, entity| app.world().get::<Health>(entity).unwrap().current;
@@ -689,6 +721,7 @@ mod tests {
             target,
             amount,
             source_team: Team::Enemy,
+            by: None,
         });
         app.update();
     }

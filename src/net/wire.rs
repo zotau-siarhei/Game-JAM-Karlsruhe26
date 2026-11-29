@@ -152,7 +152,7 @@ impl Wire for Explosion {
         Some(ExplosionForm(self.position.to_array(), self.radius, self.power, team_u8(self.source_team)))
     }
     fn from_wire(f: ExplosionForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(Explosion { position: v(f.0), radius: f.1, power: f.2, source_team: team_from(f.3) })
+        Some(Explosion { position: v(f.0), radius: f.1, power: f.2, source_team: team_from(f.3), by: None })
     }
 }
 
@@ -165,7 +165,7 @@ impl Wire for Died {
         Some(DiedForm(ids.net_id(self.entity)?.0, self.position.to_array(), team_u8(self.killer)))
     }
     fn from_wire(f: DiedForm, ids: &dyn EntityIds) -> Option<Self> {
-        Some(Died { entity: ids.entity(NetId(f.0))?, position: v(f.1), killer: team_from(f.2) })
+        Some(Died { entity: ids.entity(NetId(f.0))?, position: v(f.1), killer: team_from(f.2), by: None })
     }
 }
 
@@ -180,7 +180,7 @@ impl Wire for FireShell {
         })
     }
     fn from_wire(f: ShellForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireShell { origin: v(f.0), target: v(f.1), team: team_from(f.2), power: f.3, radius: f.4, cluster: f.5 })
+        Some(FireShell { origin: v(f.0), target: v(f.1), team: team_from(f.2), power: f.3, radius: f.4, cluster: f.5, by: None })
     }
 }
 
@@ -193,7 +193,7 @@ impl Wire for FireRocket {
         (self.team != Team::Player).then(|| RocketForm(self.origin.to_array(), self.target.to_array(), team_u8(self.team)))
     }
     fn from_wire(f: RocketForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireRocket { origin: v(f.0), target: v(f.1), team: team_from(f.2) })
+        Some(FireRocket { origin: v(f.0), target: v(f.1), team: team_from(f.2), by: None })
     }
 }
 
@@ -224,6 +224,7 @@ impl Wire for FireLaser {
             length: f.4,
             half_width: f.5,
             end_blast: f.6,
+            by: None,
         })
     }
 }
@@ -238,7 +239,7 @@ impl Wire for FireBullet {
             .then(|| BulletForm(self.origin.to_array(), self.direction.to_array(), team_u8(self.team), self.damage, self.heavy))
     }
     fn from_wire(f: BulletForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireBullet { origin: v(f.0), direction: v(f.1), team: team_from(f.2), damage: f.3, heavy: f.4 })
+        Some(FireBullet { origin: v(f.0), direction: v(f.1), team: team_from(f.2), damage: f.3, heavy: f.4, by: None })
     }
 }
 
@@ -365,7 +366,7 @@ impl Wire for AirstrikeCalled {
         Some(StrikeForm(self.center.to_array(), self.dir.to_array(), self.bombs, self.delay))
     }
     fn from_wire(f: StrikeForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(AirstrikeCalled { center: v(f.0), dir: v(f.1), bombs: f.2, delay: f.3 })
+        Some(AirstrikeCalled { center: v(f.0), dir: v(f.1), bombs: f.2, delay: f.3, by: None })
     }
 }
 
@@ -566,6 +567,7 @@ mod tests {
                     radius: 3.0 + k as f32,
                     power: 0.8 + 0.2 * k as f32,
                     source_team: Team::Player,
+                    by: None,
                 };
                 host.world_mut().write_message(blast);
                 client.world_mut().write_message(through_wire(&blast));

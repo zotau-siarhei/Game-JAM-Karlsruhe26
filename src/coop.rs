@@ -389,7 +389,7 @@ mod tests {
     }
 
     fn kill(app: &mut App, target: Entity) {
-        app.world_mut().write_message(Damage { target, amount: ROVER_MAX_HEALTH * 2.0, source_team: Team::Enemy });
+        app.world_mut().write_message(Damage { target, amount: ROVER_MAX_HEALTH * 2.0, source_team: Team::Enemy, by: None });
     }
 
     fn state(app: &App) -> GameState {

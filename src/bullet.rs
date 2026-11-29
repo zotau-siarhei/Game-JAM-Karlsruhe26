@@ -63,6 +63,8 @@ pub struct FireBullet {
     pub damage: f32,
     /// Тяжёлая пуля пулемёта третьего уровня: попадание в землю выбивает щербину.
     pub heavy: bool,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 /// Летящая пуля.
@@ -74,6 +76,7 @@ struct Bullet {
     team: Team,
     damage: f32,
     heavy: bool,
+    by: Option<crate::player::Player>,
 }
 
 /// Насколько тяжёлая пуля опускает вершины вокруг попадания, м.
@@ -149,6 +152,7 @@ fn spawn_bullets(
                 team: shot.team,
                 damage: shot.damage,
                 heavy: shot.heavy,
+                by: shot.by,
             },
             ShotFrom(shot.origin),
             Mesh3d(assets.mesh.clone()),
@@ -242,6 +246,7 @@ fn move_bullets(
                 target,
                 amount: bullet.damage,
                 source_team: bullet.team,
+                by: bullet.by,
             });
             stop = true;
             into_ground = false;
@@ -251,6 +256,7 @@ fn move_bullets(
                 target: wall,
                 amount: bullet.damage,
                 source_team: bullet.team,
+                by: bullet.by,
             });
         }
 
@@ -439,6 +445,7 @@ mod tests {
             team: Team::Player,
             damage: 6.0,
             heavy: false,
+            by: None,
         };
         let entity = fly(&mut app, bullet, origin);
         assert_eq!(app.world().resource::<Taken>().0, vec![(target, 6.0)]);
@@ -456,6 +463,7 @@ mod tests {
             team: Team::Enemy,
             damage: 6.0,
             heavy: false,
+            by: None,
         };
         let entity = fly(&mut app, bullet, origin);
         assert_eq!(app.world().resource::<Taken>().0, vec![(target, 6.0)]);
@@ -474,6 +482,7 @@ mod tests {
             team: Team::Enemy,
             damage: 6.0,
             heavy: false,
+            by: None,
         };
         app.world_mut().spawn((Transform::from_translation(origin), bullet, ShotFrom(origin)));
         for _ in 0..10 {

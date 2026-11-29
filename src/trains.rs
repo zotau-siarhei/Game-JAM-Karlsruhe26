@@ -926,6 +926,7 @@ fn hit_vehicles(
                 target: entity,
                 amount: HIT_DAMAGE,
                 source_team: Team::Neutral,
+                by: None,
             });
         }
         for (entity, obstacle, health) in &obstacles {
@@ -939,6 +940,7 @@ fn hit_vehicles(
                     target: entity,
                     amount: health.current + 1.0,
                     source_team: Team::Neutral,
+                    by: None,
                 });
             }
         }
@@ -963,6 +965,7 @@ fn blast_cars(
                     target: entity,
                     amount,
                     source_team: e.source_team,
+                    by: None,
                 });
             }
         }
@@ -1076,6 +1079,7 @@ fn derail_trains(
                     radius: DERAIL_BLAST.0,
                     power: DERAIL_BLAST.1,
                     source_team: cause,
+                    by: None,
                 });
                 derailed.write(TrainDerailed {
                     position: transform.translation,
@@ -1211,6 +1215,7 @@ fn move_wrecks(
                 radius,
                 power,
                 source_team: wreck.cause,
+                by: None,
             });
             // Взрыв рвёт кузов: треть кусков модели в копоти летит в стороны, остов остаётся.
             breaker.burst(
@@ -1284,6 +1289,7 @@ fn run_over_residents(
                 target: entity,
                 amount: health.current + 1.0,
                 source_team: Team::Neutral,
+                by: None,
             });
         }
     }
@@ -1311,6 +1317,7 @@ fn tumble_damage(
                     target: entity,
                     amount: TUMBLE_DAMAGE,
                     source_team: Team::Neutral,
+                    by: None,
                 });
             }
         }

@@ -161,6 +161,7 @@ fn break_doors(
             target: request.house,
             amount: 0.5,
             source_team: Team::Enemy,
+            by: None,
         });
     }
 }
@@ -654,6 +655,7 @@ fn blast_houses(
                     target: entity,
                     amount,
                     source_team: explosion.source_team,
+                    by: None,
                 });
             }
         }

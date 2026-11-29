@@ -172,6 +172,8 @@ pub struct Strike {
     /// Сколько бомб уже взорвалось: отметка держится до последней.
     landed: usize,
     marks: Vec<Entity>,
+    /// Кто навёл удар: взрывы бомб идут ему в счёт.
+    by: Option<crate::player::Player>,
 }
 
 /// Удар вызван: отметка, самолёт и бомбы. Хост сетевой игры пересылает его клиентам.
@@ -181,6 +183,8 @@ pub struct AirstrikeCalled {
     pub dir: Vec3,
     pub bombs: u32,
     pub delay: f32,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 /// Сегмент отметки на земле.
@@ -298,11 +302,12 @@ fn aim_strike(
             &mut Inventory,
             &mut Targeting,
             Has<crate::coop::Downed>,
+            Option<&crate::player::Player>,
         ),
         With<Rover>,
     >,
 ) {
-    for (rover, health, input, weapon, levels, mut inventory, mut targeting, downed) in &mut rovers {
+    for (rover, health, input, weapon, levels, mut inventory, mut targeting, downed, player) in &mut rovers {
         if !targeting.open {
             continue;
         }
@@ -345,7 +350,7 @@ fn aim_strike(
             let delay = plane as f32 * SECOND_PLANE_DELAY;
             // Удар решает хост: у клиента он придёт событием.
             if role.as_ref().is_none_or(|role| role.authority()) {
-                called.write(AirstrikeCalled { center: input.aim, dir, bombs: level.bombs as u32, delay });
+                called.write(AirstrikeCalled { center: input.aim, dir, bombs: level.bombs as u32, delay, by: player.copied() });
             }
         }
         targeting.close();
@@ -549,10 +554,11 @@ fn outline(terrain: &Terrain, center: Vec3, dir: Vec3, bombs: usize) -> Vec<Tran
 /// Вызванные удары — в мир: отметка и самолёт.
 fn spawn_strikes(mut commands: Commands, mut called: MessageReader<AirstrikeCalled>, assets: Res<AirstrikeAssets>, terrain: Res<Terrain>) {
     for strike in called.read() {
-        spawn_strike(&mut commands, &assets, &terrain, strike.center, strike.dir, strike.bombs as usize, strike.delay);
+        spawn_strike(&mut commands, &assets, &terrain, strike.center, strike.dir, strike.bombs as usize, strike.delay, strike.by);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_strike(
     commands: &mut Commands,
     assets: &AirstrikeAssets,
@@ -561,6 +567,7 @@ fn spawn_strike(
     dir: Vec3,
     bombs: usize,
     delay: f32,
+    by: Option<crate::player::Player>,
 ) {
     let strike = commands.spawn(RunScoped).id();
     // Отметка: сегменты по контуру прямоугольника, каждый на рельефе.
@@ -609,6 +616,7 @@ fn spawn_strike(
         dropped: 0,
         landed: 0,
         marks,
+        by,
     });
 }
 
@@ -757,8 +765,10 @@ fn drop_bombs(
         let ground = terrain.height_at(p.x, p.z);
         if p.y <= ground {
             commands.entity(entity).despawn();
+            let mut by = None;
             if let Ok(mut strike) = strikes.get_mut(bomb.strike) {
                 strike.landed += 1;
+                by = strike.by;
             }
             if !authority {
                 continue;
@@ -768,6 +778,7 @@ fn drop_bombs(
                 radius: BOMB_RADIUS,
                 power: BOMB_POWER,
                 source_team: Team::Player,
+                by,
             });
         }
     }

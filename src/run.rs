@@ -728,6 +728,7 @@ pub(crate) fn watch_rover_death(
             radius: DEATH_BLAST.0,
             power: DEATH_BLAST.1,
             source_team: Team::Player,
+            by: None,
         });
     }
     if let Some(countdown) = death.countdown.as_mut() {
@@ -799,7 +800,21 @@ pub(crate) fn table_row(place: usize, record: &Record) -> String {
     format!("{:>2}. {:<5}  {:>7}{team}", place + 1, record.name, format_time(record.seconds as f32))
 }
 
+/// Счёт игроков для таблицы сравнения на экране конца забега.
+#[derive(SystemParam)]
+struct Comparison<'w, 's> {
+    stats: Res<'w, crate::player_stats::PlayerStats>,
+    names: Res<'w, crate::player_stats::PlayerNames>,
+    portraits: Res<'w, crate::portraits::Portraits>,
+    local: Query<'w, 's, &'static crate::player::Player, With<crate::player::LocalPlayer>>,
+}
+
 /// Перерисовывает экран конца забега, когда итог изменился: ввод имени или таблица.
+///
+/// Забег вдвоём и больше — таблица сравнения игроков (`stats_table`) вместо списка рекордов: место
+/// в рекордах остаётся строкой. Пока имя вводится касаниями, таблицы нет — на телефоне не влезла бы
+/// клавиатура; она появляется после сохранения имени.
+#[allow(clippy::too_many_arguments)]
 fn draw_game_over(
     mut commands: Commands,
     result: Res<RunResult>,
@@ -809,6 +824,7 @@ fn draw_game_over(
     ui_scale: Res<UiScale>,
     role: Option<Res<crate::netplay::NetRole>>,
     old: Query<Entity, With<GameOverScreen>>,
+    comparison: Comparison,
 ) {
     let online = role.is_some_and(|role| role.online());
     // Устройство сменилось — перерисовать: у касаний своя клавиатура и кнопки.
@@ -835,6 +851,11 @@ fn draw_game_over(
         screen.spawn(screen_line(rank_line(result.place), 26.0, TITLE_COLOR));
         if !compact {
             screen.spawn(screen_line(format!("DIFFICULTY: {}", difficulty.0.title()), 20.0, HINT_COLOR));
+        }
+        let team = comparison.stats.present().count() > 1;
+        if team && !compact {
+            let me = comparison.local.iter().next().map_or(0, |player| player.0);
+            crate::stats_table::spawn(screen, &comparison.stats, &comparison.names, me, &comparison.portraits);
         }
 
         if let Some(entry) = &result.entry {
@@ -864,10 +885,13 @@ fn draw_game_over(
             return;
         }
 
+        // Таблица сравнения игроков заняла место списка рекордов.
+        let records_shown = !team;
         screen
             .spawn(Node {
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(4.0),
+                display: if records_shown { Display::Flex } else { Display::None },
                 ..default()
             })
             .with_children(|table| {

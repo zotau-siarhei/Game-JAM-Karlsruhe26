@@ -159,6 +159,7 @@ mod tests {
                 radius: 4.0,
                 power: 1.0,
                 source_team: Team::Player,
+                by: None,
             });
         }
         app.update();

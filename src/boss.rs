@@ -482,6 +482,17 @@ fn spawn_boss(
         .id()
 }
 
+/// Облик босса для портрета на экране конца забега (`portraits`): корпус и четыре ноги, в системе босса.
+pub fn spawn_portrait(parent: &mut ChildSpawnerCommands, models: &mut Models) {
+    models.spawn_visual(parent, "boss_body", Transform::IDENTITY, |_| {});
+    for (x, z) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let hip = Vec3::new(x * MODEL_HIPS.x, MODEL_HIPS.y, z * MODEL_HIPS.z);
+        parent.spawn((Transform::from_translation(hip), Visibility::default())).with_children(|pivot| {
+            models.spawn_visual(pivot, "boss_leg", Transform::IDENTITY, |_| {});
+        });
+    }
+}
+
 /// Клиент сетевой игры: босс по событию появления, уже идущий (падение и бой считает хост).
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
@@ -573,6 +584,7 @@ fn fall(
             radius: LANDING_BLAST.0,
             power: LANDING_BLAST.1,
             source_team: Team::Enemy,
+            by: None,
         });
         let target = nearest_target(transform.translation, &rovers).map_or(Vec3::ZERO, |t| t.1.translation);
         let heading = vehicle::heading_towards(target - transform.translation);
@@ -648,6 +660,7 @@ fn fight(
                                 power: enemy_damage::BOSS_SALVO_POWER,
                                 radius: crate::mortar::EXPLOSION_RADIUS,
                                 cluster: 0,
+                                by: None,
                             });
                         }
                     }
@@ -661,6 +674,7 @@ fn fight(
                                 origin: muzzle + dir * (BODY.z * 0.5),
                                 target: me + dir * (distance + 6.0),
                                 team: Team::Enemy,
+                                by: None,
                             });
                         }
                     }
@@ -680,6 +694,7 @@ fn fight(
                         target: rover_entity,
                         amount: enemy_damage::BOSS_RAM,
                         source_team: Team::Enemy,
+                        by: None,
                     });
                 }
                 let left = left - dt;
@@ -727,6 +742,7 @@ fn crush_obstacles(
                 target: entity,
                 amount: health.current + 1.0,
                 source_team: Team::Enemy,
+                by: None,
             });
         }
     }
@@ -778,6 +794,7 @@ fn run_dying(
                 radius: 3.0,
                 power: 0.4,
                 source_team: Team::Enemy,
+                by: None,
             });
             done += 1;
         }
@@ -794,6 +811,7 @@ fn run_dying(
             radius: DEATH_BLAST.0,
             power: DEATH_BLAST.1,
             source_team: Team::Enemy,
+            by: None,
         });
         // Ящики всех видов оружия, кроме пулемёта, вываливаются из корпуса во все стороны.
         let weapons: Vec<CurrentWeapon> =
@@ -1076,6 +1094,7 @@ mod tests {
                 radius: crate::rockets::ROCKET_RADIUS,
                 power: crate::rockets::ROCKET_POWER,
                 source_team: Team::Player,
+                by: None,
             });
             step(&mut app);
         }
@@ -1090,6 +1109,7 @@ mod tests {
                 radius: crate::mortar::EXPLOSION_RADIUS,
                 power: crate::mortar::EXPLOSION_POWER,
                 source_team: Team::Player,
+                by: None,
             });
             step(&mut app);
         }

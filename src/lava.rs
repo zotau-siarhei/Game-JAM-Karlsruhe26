@@ -761,6 +761,7 @@ fn watch_crust(
             radius: 4.0,
             power: 1.8,
             source_team: team,
+            by: None,
         });
         breached.write(CrustBreached { position: bottom });
         if team == Team::Player {
@@ -1064,6 +1065,7 @@ fn burn_in_lava(
             target,
             amount: per_second * step,
             source_team: Team::Neutral,
+            by: None,
         });
     };
     for (entity, transform, mut motion, health) in &mut rover {
@@ -1117,6 +1119,7 @@ fn burn_in_lava(
                 target,
                 amount: EDGE_BURN * step,
                 source_team: Team::Neutral,
+                by: None,
             });
         }
         true
@@ -1156,6 +1159,7 @@ fn fly_drops(
                 target,
                 amount: DROP_DAMAGE,
                 source_team: Team::Neutral,
+                by: None,
             });
             let tree = prop.is_some_and(|p| p.kind == PropKind::Tree);
             if tree || house {
@@ -1397,6 +1401,7 @@ mod tests {
             radius: 5.0,
             power: 1.4,
             source_team: team,
+            by: None,
         };
         assert_eq!(breacher(&[blast(Team::Enemy, 10.0)], at), Team::Enemy);
         assert_eq!(breacher(&[blast(Team::Player, 40.0), blast(Team::Enemy, 11.0)], at), Team::Enemy);
@@ -1576,6 +1581,7 @@ mod tests {
             radius: 5.0,
             power: 1.4,
             source_team: Team::Player,
+            by: None,
         });
         let before = app.world().resource::<LavaPools>().pools[0].target_level;
         app.update();

@@ -128,6 +128,8 @@ pub struct FireRocket {
     pub origin: Vec3,
     pub target: Vec3,
     pub team: Team,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 fn launch_requested(mut commands: Commands, mut requests: MessageReader<FireRocket>, assets: Res<RocketAssets>) {
@@ -145,6 +147,7 @@ fn launch_requested(mut commands: Commands, mut requests: MessageReader<FireRock
                 puff: 0.0,
                 homing: None,
                 warhead: Warhead::ROCKET,
+                by: r.by,
             },
         );
     }
@@ -161,6 +164,8 @@ pub struct Rocket {
     puff: f32,
     homing: Option<Homing>,
     warhead: Warhead,
+    /// Чей луноход выпустил: взрыв и огонь термобарики несут его дальше.
+    by: Option<crate::player::Player>,
 }
 
 /// Боеголовка: каким взрывом ракета кончится.
@@ -293,11 +298,11 @@ fn fire_rockets(
     time: Res<Time>,
     assets: Res<RocketAssets>,
     mut rovers: Query<
-        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers),
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers, Option<&crate::player::Player>),
         (With<Rover>, Without<crate::coop::Downed>),
     >,
 ) {
-    for (rover, health, input, weapon, levels, mut inventory, mut launchers) in &mut rovers {
+    for (rover, health, input, weapon, levels, mut inventory, mut launchers, player) in &mut rovers {
         let cooldown = &mut launchers.rockets;
         *cooldown = (*cooldown - time.delta_secs()).max(0.0);
         let trigger = input.trigger()
@@ -328,6 +333,7 @@ fn fire_rockets(
                     puff: i as f32 * 0.01,
                     homing: None,
                     warhead: level.warhead,
+                    by: player.copied(),
                 },
             );
         }
@@ -375,12 +381,12 @@ fn fire_homing(
     time: Res<Time>,
     assets: Res<RocketAssets>,
     mut rovers: Query<
-        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers),
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Launchers, Option<&crate::player::Player>),
         (With<Rover>, Without<crate::coop::Downed>),
     >,
     enemies: Query<(Entity, &GlobalTransform, &Health), With<Enemy>>,
 ) {
-    for (rover, health, input, weapon, levels, mut inventory, mut launchers) in &mut rovers {
+    for (rover, health, input, weapon, levels, mut inventory, mut launchers, player) in &mut rovers {
         let cooldown = &mut launchers.salvo;
         *cooldown = (*cooldown - time.delta_secs()).max(0.0);
         let trigger = input.trigger()
@@ -425,6 +431,7 @@ fn fire_homing(
                         entity: targets.get(i).copied(),
                     }),
                     warhead: level.warhead,
+                    by: player.copied(),
                 },
             );
         }
@@ -601,9 +608,10 @@ fn fly_rockets(
                 radius: rocket.warhead.radius,
                 power: rocket.warhead.power,
                 source_team: team,
+                by: rocket.by,
             });
             if rocket.warhead.burn {
-                spawn_fire(&mut commands, &terrain, to, rocket.warhead.radius, team);
+                spawn_fire(&mut commands, &terrain, to, rocket.warhead.radius, team, rocket.by);
             }
             continue;
         }
@@ -640,6 +648,7 @@ struct ThermoFire {
     remaining: f32,
     radius: f32,
     team: Team,
+    by: Option<crate::player::Player>,
 }
 
 /// Языки пламени пятна термобарики радиуса `radius`: смещение от центра и размер огня.
@@ -657,7 +666,14 @@ fn fire_patch(radius: f32) -> Vec<(Vec2, f32)> {
 
 /// Огонь на месте взрыва: сущность урона и пятно пламени модуля огня на весь круг урона,
 /// которое горит ровно столько, сколько ранит.
-fn spawn_fire(commands: &mut Commands, terrain: &Terrain, at: Vec3, blast_radius: f32, team: Team) {
+fn spawn_fire(
+    commands: &mut Commands,
+    terrain: &Terrain,
+    at: Vec3,
+    blast_radius: f32,
+    team: Team,
+    by: Option<crate::player::Player>,
+) {
     let radius = blast_radius * upgrades::FIRE_REACH;
     let ground = at.with_y(terrain.height_at(at.x, at.z));
     commands.spawn((
@@ -665,6 +681,7 @@ fn spawn_fire(commands: &mut Commands, terrain: &Terrain, at: Vec3, blast_radius
             remaining: upgrades::FIRE_SECONDS,
             radius,
             team,
+            by,
         },
         RunScoped,
         Transform::from_translation(ground),
@@ -704,6 +721,7 @@ fn burn_fires(
                     target,
                     amount: upgrades::FIRE_DAMAGE * dt,
                     source_team: fire.team,
+                    by: fire.by,
                 });
             }
         }

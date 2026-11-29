@@ -1363,6 +1363,7 @@ fn shockwave_props(
                 target: entity,
                 amount,
                 source_team: explosion.source_team,
+                by: None,
             });
         }
     }

@@ -169,6 +169,8 @@ pub struct Shell {
     radius: f32,
     /// Суббоеприпасов кассеты: разлетаются из точки взрыва.
     cluster: u8,
+    /// Чей луноход выстрелил: взрыв и кассета несут его дальше.
+    by: Option<crate::player::Player>,
 }
 
 impl Shell {
@@ -195,6 +197,8 @@ pub struct FireShell {
     pub radius: f32,
     /// Кассетный снаряд: столько суббоеприпасов разлетится из точки взрыва.
     pub cluster: u8,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 /// Отметка будущей точки падения на земле.
@@ -292,12 +296,12 @@ fn fire(
     time: Res<Time>,
     assets: Res<MortarAssets>,
     mut rovers: Query<
-        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Mortar),
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut Mortar, Option<&crate::player::Player>),
         (With<Rover>, Without<crate::coop::Downed>),
     >,
     mut shots: MessageWriter<FireShell>,
 ) {
-    for (rover, health, input, weapon, levels, mut inventory, mut mortar) in &mut rovers {
+    for (rover, health, input, weapon, levels, mut inventory, mut mortar, player) in &mut rovers {
         let trigger = input.trigger()
             && *weapon == CurrentWeapon::Mortar
             && inventory.usable(CurrentWeapon::Mortar)
@@ -315,6 +319,7 @@ fn fire(
             power: level.power,
             radius: level.radius,
             cluster: level.cluster,
+            by: player.copied(),
         });
         commands.spawn((
             MuzzleFlash::default(),
@@ -363,6 +368,7 @@ fn spawn_shell(
             power: shot.power,
             radius: shot.radius,
             cluster: shot.cluster,
+            by: shot.by,
         },
         Mesh3d(assets.shell_mesh.clone()),
         MeshMaterial3d(assets.shell_material.clone()),
@@ -418,6 +424,7 @@ fn fly_shells(
                 radius: shell.radius,
                 power: shell.power,
                 source_team: shell.team,
+                by: shell.by,
             });
             // Кассета: суббоеприпасы разлетаются вразброс вокруг точки взрыва.
             for i in 0..shell.cluster {
@@ -431,6 +438,7 @@ fn fly_shells(
                     power: upgrades::CLUSTER_POWER,
                     radius: upgrades::CLUSTER_RADIUS,
                     cluster: 0,
+                    by: shell.by,
                 });
             }
             commands.entity(entity).despawn();

@@ -190,6 +190,22 @@ fn create_assets(
     });
 }
 
+/// Облик танка для портрета на экране конца забега (`portraits`): корпус, верх и гусеничные блоки
+/// без грунтозацепов и линии прицела, в системе танка.
+pub fn spawn_portrait(parent: &mut ChildSpawnerCommands, models: &mut Models, laser: bool) {
+    let top = top(if laser { TankArm::Laser } else { TankArm::Rockets });
+    models.spawn_visual(parent, "enemy_tank_hull", Transform::from_xyz(0.0, GROUND_Y, 0.0), |_| {});
+    parent.spawn((Transform::from_xyz(0.0, GROUND_Y + TURRET_Y, 0.0), Visibility::default())).with_children(|turret| {
+        models.spawn_visual(turret, top.model, Transform::IDENTITY, |_| {});
+    });
+    for side in [-1.0f32, 1.0] {
+        parent.spawn((Transform::from_xyz(side * TRACK_X, TRACK_Y, 0.0), Visibility::default())).with_children(|frame| {
+            let yaw = if side > 0.0 { PI } else { 0.0 };
+            models.spawn_visual(frame, "enemy_tank_track", Transform::from_rotation(Quat::from_rotation_y(yaw)), |_| {});
+        });
+    }
+}
+
 /// Ставит на новый танк корпус, башню с линией прицела, гусеничные блоки и грунтозацепы.
 fn attach_look(
     mut commands: Commands,

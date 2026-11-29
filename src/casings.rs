@@ -316,6 +316,7 @@ mod tests {
                     team: Team::Player,
                     damage: 1.0,
                     heavy: false,
+                    by: None,
                 });
             }
             app.update();

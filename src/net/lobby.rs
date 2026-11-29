@@ -154,6 +154,7 @@ fn restore_solo_rovers(
         return;
     }
     info!("Сеть: меню после сетевой игры — луноходы одиночной игры ({})", solo.0);
+    commands.insert_resource(crate::player_stats::PlayerNames::default());
     for (entity, ..) in &rovers {
         commands.entity(entity).despawn();
     }
@@ -301,14 +302,39 @@ fn client_lobby(
 }
 
 /// Хост: забег кончился (погиб последний луноход) — у всех экран конца забега с временем хоста.
-fn announce_run_over(role: Res<NetRole>, session: Res<Session>, link: Res<NetLink>, survival: Res<crate::combat::SurvivalTime>) {
+fn announce_run_over(
+    role: Res<NetRole>,
+    session: Res<Session>,
+    link: Res<NetLink>,
+    survival: Res<crate::combat::SurvivalTime>,
+    stats: Res<crate::player_stats::PlayerStats>,
+) {
     if *role != NetRole::Host {
         return;
     }
-    info!("Сеть: конец забега, время {:.1} с, игрокам: {}", survival.0, session.players.len());
+    info!("Сеть: конец забега, время {:.1} с, игрокам: {}; счёт {}", survival.0, session.players.len(), stats_line(&stats));
     for peer in session.players.keys() {
-        link.send(*peer, &Control::RunOver { survival_time: survival.0 });
+        link.send(*peer, &Control::RunOver { survival_time: survival.0, stats: stats.to_wire() });
     }
+}
+
+/// Счёт игроков одной строкой для лога: по нему сцена `SPACE_GUARD_CHECK=net` сверяет хоста и клиента.
+pub(crate) fn stats_line(stats: &crate::player_stats::PlayerStats) -> String {
+    stats
+        .present()
+        .map(|(player, line)| {
+            format!(
+                "P{}: урон {:.0}, убийств {} {:?}, получено {:.0}, лечение {:.0}",
+                player + 1,
+                line.dealt,
+                line.total_kills(),
+                line.kills,
+                line.taken,
+                line.healed
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Клиент: конец забега от хоста — время хоста и экран конца забега.
@@ -317,15 +343,18 @@ fn client_run_over(
     mut controls: MessageReader<NetControl>,
     state: Res<State<GameState>>,
     mut survival: ResMut<crate::combat::SurvivalTime>,
+    mut stats: ResMut<crate::player_stats::PlayerStats>,
     mut next: ResMut<NextState<GameState>>,
 ) {
     for message in controls.read() {
-        let Control::RunOver { survival_time } = message.control else { continue };
+        let Control::RunOver { survival_time, stats: host_stats } = &message.control else { continue };
+        let (survival_time, host_stats) = (*survival_time, crate::player_stats::PlayerStats::from_wire(host_stats));
         if *role != NetRole::Client {
             continue;
         }
-        info!("Сеть: хост закончил забег, время {survival_time:.1} с");
+        info!("Сеть: хост закончил забег, время {survival_time:.1} с; счёт {}", stats_line(&host_stats));
         survival.0 = survival_time;
+        *stats = host_stats;
         if matches!(state.get(), GameState::Playing | GameState::Paused) {
             next.set(GameState::GameOver);
         }
@@ -340,12 +369,21 @@ pub(crate) struct StartParams<'w, 's> {
     difficulty: ResMut<'w, RunDifficulty>,
     world: RunWorld<'w, 's>,
     rovers: Query<'w, 's, (Entity, &'static Player), With<Rover>>,
+    names: ResMut<'w, crate::player_stats::PlayerNames>,
 }
 
 /// Начинает сетевой забег у этого устройства: луноходы по списку игроков (свой — `LocalPlayer`,
 /// чужие — [`NetDriven`], ботов нет), число игроков, сложность и сид хоста.
 pub(crate) fn begin_run(start: &mut StartParams, seed: u32, difficulty: u8, players: &[LobbyPlayer], me: u8) {
     let numbers: Vec<u8> = players.iter().map(|p| p.player).collect();
+    // Имена для таблицы сравнения на экране конца забега.
+    let mut names = crate::player_stats::PlayerNames::default();
+    for player in players {
+        if let Some(slot) = names.0.get_mut(player.player as usize) {
+            *slot = Some(player.name.clone());
+        }
+    }
+    *start.names = names;
     let mut present = Vec::new();
     for (entity, player) in &start.rovers {
         if !numbers.contains(&player.0) {

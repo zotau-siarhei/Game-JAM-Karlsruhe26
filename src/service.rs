@@ -838,6 +838,7 @@ fn shoot_rover(
                         team: Team::Service,
                         damage: balance::BULLET_DAMAGE,
                         heavy: false,
+                        by: None,
                     });
                 } else {
                     vehicle.burst_timer = 0.35;
@@ -853,6 +854,7 @@ fn shoot_rover(
                         power: balance::SHELL_POWER,
                         radius: mortar::EXPLOSION_RADIUS,
                         cluster: 0,
+                        by: None,
                     });
                 }
             }
@@ -868,6 +870,7 @@ fn shoot_rover(
                     origin: muzzle,
                     target,
                     team: Team::Service,
+                    by: None,
                 });
             }
         }
@@ -899,6 +902,7 @@ fn service_deaths(
             radius: DEATH_BLAST.0,
             power: DEATH_BLAST.1,
             source_team: Team::Service,
+            by: None,
         });
     }
 }

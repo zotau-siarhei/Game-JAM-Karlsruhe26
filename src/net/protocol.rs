@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Версия протокола: при несовпадении служба отвечает [`ServiceError::WrongVersion`].
-pub const PROTOCOL: u16 = 3;
+pub const PROTOCOL: u16 = 4;
 
 /// ALPN службы комнат.
 pub const ROOMS_ALPN: &[u8] = b"space-guard/rooms/1";
@@ -327,8 +327,9 @@ pub mod play {
         Rejoin { player: u8, session_token: u64, last_event_id: u32 },
         /// Клиент загрузился и стоит в лобби: только теперь хост может начать забег.
         Ready,
-        /// Забег кончился у хоста (погиб последний луноход): у всех экран конца забега с этим временем.
-        RunOver { survival_time: f32 },
+        /// Забег кончился у хоста (погиб последний луноход): у всех экран конца забега с этим временем
+        /// и счётом игроков хоста (`player_stats`).
+        RunOver { survival_time: f32, stats: Stats },
         /// Новый хост после смены: у вернувшегося событий больше — пусть пришлёт те, что новее `after`.
         NeedTail { after: u32 },
         /// Ответ на `NeedTail`: события своего журнала новее запрошенного, с прежними номерами.
@@ -394,6 +395,23 @@ pub mod play {
         pub players: Vec<RosterEntry>,
         /// Живые реплицируемые: номер, вид, здоровье, флаги.
         pub entities: Vec<CheckpointEntity>,
+        /// Счёт игроков (`player_stats`): новый хост после смены продолжает с него.
+        pub stats: Stats,
+    }
+
+    /// Счёт игроков забега (`player_stats` игры) по номерам игроков: в `RunOver` и контрольной точке.
+    pub type Stats = [StatsLine; 4];
+
+    /// Счёт одного игрока: урон врагам, полученный урон и лечение (единицы здоровья), убийства по
+    /// типам врагов, время в строю, с. `present` — игрок был в забеге.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+    pub struct StatsLine {
+        pub present: bool,
+        pub dealt: f32,
+        pub taken: f32,
+        pub healed: f32,
+        pub kills: [u16; 7],
+        pub alive: f32,
     }
 
     /// Игрок в контрольной точке. `endpoint` — открытый ключ его узла: новый хост пускает `Rejoin`
@@ -632,7 +650,7 @@ mod tests {
         let player = LobbyPlayer { player: 1, name: "ANNA".into(), device_class: DeviceClass::PhoneHigh, ready: true };
         for control in [
             Control::Hello { protocol: PROTOCOL, name: "ANNA".into(), device_class: DeviceClass::Computer, player: Some(2) },
-            Control::RunOver { survival_time: 93.5 },
+            Control::RunOver { survival_time: 93.5, stats: Default::default() },
             Control::Welcome { player: 2, session_token: u64::MAX },
             Control::Refused { reason: Refusal::WrongVersion },
             Control::Lobby(Lobby { difficulty: 1, players: vec![player.clone()] }),
@@ -659,6 +677,22 @@ mod tests {
         roundtrip(Snapshot { tick: 100, center: [10.0, 0.0, -5.0], entities: vec![EntityState { id: 9, ..Default::default() }; 50] });
     }
 
+    /// Счёт четырёх игроков с убийствами всех типов: самый длинный.
+    fn full_stats() -> play::Stats {
+        let line = play::StatsLine { present: true, dealt: 123456.0, taken: 9999.0, healed: 888.0, kills: [300; 7], alive: 1800.0 };
+        [line; 4]
+    }
+
+    #[test]
+    fn конец_забега_несёт_счёт_игроков() {
+        use play::*;
+        let stats = full_stats();
+        let bytes = encode_packet(1, 1, &Control::RunOver { survival_time: 61.0, stats }).unwrap();
+        let (header, body) = Header::split(&bytes).unwrap();
+        assert_eq!(decode_body::<Control>(&header, body), Some(Control::RunOver { survival_time: 61.0, stats }));
+        assert!(bytes.len() < 200, "конец забега {} байт", bytes.len());
+    }
+
     #[test]
     fn контрольная_точка_90_сущностей_меньше_килобайта() {
         use play::*;
@@ -678,9 +712,10 @@ mod tests {
             last_event_id: 3 << 24 | 4000,
             players,
             entities,
+            stats: full_stats(),
         };
         let bytes = encode_packet(1, 1, &Control::Checkpoint(point)).unwrap();
-        assert!(bytes.len() < 1024, "контрольная точка {} байт", bytes.len());
+        assert!(bytes.len() < 1100, "контрольная точка {} байт", bytes.len());
     }
 
     #[test]

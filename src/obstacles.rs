@@ -378,6 +378,7 @@ fn ram_obstacles(
                     target: entity,
                     amount: health.current + 1.0,
                     source_team: Team::Player,
+                    by: None,
                 });
             }
             rammed.write(Rammed {

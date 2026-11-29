@@ -467,6 +467,20 @@ fn enemy_model(kind: EnemyKind) -> Option<&'static str> {
     }
 }
 
+/// Облик лёгкого врага для портрета на экране конца забега (`portraits`): модель и колёса, в системе
+/// врага. `kind`: 0 — таран-стрелок, 1 — мортирщик, иначе — перехватчик.
+pub fn spawn_portrait(parent: &mut ChildSpawnerCommands, models: &mut Models, kind: usize, fallback: (Handle<Mesh>, Handle<StandardMaterial>)) {
+    let (model, wheels) = match kind {
+        0 => ("enemy_rammer", Some(&enemy_look::RAMMER_WHEELS)),
+        1 => ("enemy_mortar", Some(&enemy_look::MORTAR_WHEELS)),
+        _ => ("enemy_interceptor", None),
+    };
+    models.spawn_visual(parent, model, Transform::from_xyz(0.0, -RIDE_HEIGHT, 0.0), |_| {});
+    if let Some(layout) = wheels {
+        enemy_look::spawn_wheels(parent, models, layout, -RIDE_HEIGHT, fallback);
+    }
+}
+
 /// Создаёт врага типа `kind` в точке `position` носом к точке `target`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_enemy(
@@ -804,6 +818,7 @@ fn drive_tanks(
                         origin,
                         target,
                         team: Team::Enemy,
+                        by: None,
                     });
                     tank.reload = difficulty.0.tank_reload().1;
                     tank.state = TankState::Flank;
@@ -908,6 +923,7 @@ fn fire_mortarmen(
             power: enemy_damage::MORTAR_POWER,
             radius: crate::mortar::EXPLOSION_RADIUS,
             cluster: 0,
+            by: None,
         });
     }
 }
@@ -976,6 +992,7 @@ fn ram_rover(
                 target,
                 amount: enemy_damage::RAM,
                 source_team: Team::Enemy,
+                by: None,
             });
         }
     }
@@ -1039,6 +1056,7 @@ fn shoot_rover(
                 team: Team::Enemy,
                 damage: enemy_damage::BULLET,
                 heavy: false,
+                by: None,
             });
         }
     }
@@ -1078,6 +1096,7 @@ fn remove_dead_enemies(
                 radius: DEATH_BLAST.0,
                 power: DEATH_BLAST.1,
                 source_team: Team::Enemy,
+                by: None,
             });
             commands.entity(message.entity).try_despawn();
         }

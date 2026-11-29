@@ -315,6 +315,8 @@ pub struct FireLaser {
     pub half_width: f32,
     /// Взрыв на конце луча: радиус и мощность. Лазер третьего уровня.
     pub end_blast: Option<(f32, f32)>,
+    /// Игрок, чей луноход выпустил: по нему счёт игрока (`player_stats`). `None` — не игрок.
+    pub by: Option<crate::player::Player>,
 }
 
 impl FireLaser {
@@ -327,6 +329,7 @@ impl FireLaser {
         length: BEAM_LENGTH,
         half_width: TRENCH_HALF_WIDTH,
         end_blast: None,
+        by: None,
     };
 }
 
@@ -334,12 +337,12 @@ impl FireLaser {
 fn fire_laser(
     time: Res<Time>,
     mut rovers: Query<
-        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut LaserReload),
+        (&Transform, &Health, &PlayerInput, &CurrentWeapon, &WeaponLevels, &mut Inventory, &mut LaserReload, Option<&crate::player::Player>),
         (With<Rover>, Without<crate::coop::Downed>),
     >,
     mut shots: MessageWriter<FireLaser>,
 ) {
-    for (rover, health, input, weapon, levels, mut inventory, mut reload) in &mut rovers {
+    for (rover, health, input, weapon, levels, mut inventory, mut reload, player) in &mut rovers {
         let cooldown = &mut reload.0;
         *cooldown = (*cooldown - time.delta_secs()).max(0.0);
         let trigger = input.trigger()
@@ -361,6 +364,7 @@ fn fire_laser(
             length: level.length,
             half_width: level.trench_half_width,
             end_blast: level.end_blast,
+            by: player.copied(),
         });
     }
 }
@@ -415,6 +419,7 @@ fn apply_laser_shots(
                         target: entity,
                         amount,
                         source_team: shot.team,
+                        by: shot.by,
                     });
                 }
             }
@@ -429,6 +434,7 @@ fn apply_laser_shots(
                         target: entity,
                         amount: shot.damage,
                         source_team: shot.team,
+                        by: shot.by,
                     });
                 }
             }
@@ -450,6 +456,7 @@ fn apply_laser_shots(
                     radius,
                     power,
                     source_team: shot.team,
+                    by: shot.by,
                 });
             }
             mark_dirty(&mut commands, &visible, trench.chunks);

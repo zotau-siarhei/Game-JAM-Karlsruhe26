@@ -761,6 +761,7 @@ fn dodge_vehicles(
                         target: entity,
                         amount: 5.0,
                         source_team: *team,
+                        by: None,
                     });
                 }
             } else {

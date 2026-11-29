@@ -9,7 +9,7 @@ use crate::bullet::FireBullet;
 use crate::combat::{Health, Team};
 use crate::frame::GameSet;
 use crate::models::Models;
-use crate::player::{InputWrite, PlayerInput};
+use crate::player::{InputWrite, Player, PlayerInput};
 use crate::rng::GameRng;
 use crate::rover::{self, Rover};
 use crate::upgrades::{self, WeaponLevels};
@@ -339,12 +339,12 @@ fn fire_machine_gun(
     time: Res<Time>,
     mut dice: ResMut<GameRng>,
     mut rovers: Query<
-        (&Transform, &Health, &mut MachineGun, &PlayerInput, &CurrentWeapon, &WeaponLevels),
+        (&Transform, &Health, &mut MachineGun, &PlayerInput, &CurrentWeapon, &WeaponLevels, Option<&Player>),
         (With<Rover>, Without<crate::coop::Downed>),
     >,
     mut bullets: MessageWriter<FireBullet>,
 ) {
-    for (transform, health, mut gun, input, weapon, levels) in &mut rovers {
+    for (transform, health, mut gun, input, weapon, levels, player) in &mut rovers {
         let trigger = input.trigger() && *weapon == CurrentWeapon::MachineGun && !health.is_dead();
         let level = upgrades::machine_gun(levels.level(CurrentWeapon::MachineGun));
         for _ in 0..gun.shots(time.delta_secs(), trigger, level.rate) {
@@ -362,6 +362,7 @@ fn fire_machine_gun(
                 team: Team::Player,
                 damage: level.damage,
                 heavy: level.heavy,
+                by: player.copied(),
             });
         }
     }

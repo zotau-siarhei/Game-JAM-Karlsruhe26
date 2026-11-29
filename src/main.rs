@@ -64,6 +64,9 @@ mod pickups;
 mod props;
 mod perf;
 mod player;
+mod player_stats;
+mod portraits;
+mod stats_table;
 mod platform;
 mod fade;
 mod fonts;
@@ -317,7 +320,7 @@ fn game_plugins(app: &mut App) {
     // Профиль платформы — первым: из него берут значения настройки, качество и меню.
     app.add_plugins(profile::ProfilePlugin);
     // Настройки игрока и сложность: из них берут начальные значения качество и меню.
-    app.add_plugins((settings::SettingsPlugin, difficulty::DifficultyPlugin, menu::MenuPlugin, google_auth::GoogleAuthPlugin, rooms::RoomsPlugin));
+    app.add_plugins((settings::SettingsPlugin, difficulty::DifficultyPlugin, menu::MenuPlugin, google_auth::GoogleAuthPlugin, rooms::RoomsPlugin, player_stats::PlayerStatsPlugin, portraits::PortraitsPlugin));
     // Роли сетевой игры и прямое подключение по флагам; без флагов сети нет.
     #[cfg(not(target_arch = "wasm32"))]
     app.add_plugins(net::NetPlugin);
