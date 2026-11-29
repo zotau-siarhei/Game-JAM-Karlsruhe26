@@ -256,7 +256,7 @@ fn show_leash_warning(
             ))
             .with_children(|row| {
                 row.spawn((
-                    Text::new("НЕ ОТРЫВАЙТЕСЬ ОТ ГРУППЫ"),
+                    Text::new("STAY WITH YOUR TEAM"),
                     TextFont {
                         font_size: FontSize::Px(26.0),
                         ..default()

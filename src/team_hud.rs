@@ -177,7 +177,7 @@ fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>, panels: Query
         ))
         .with_children(|notice| {
             notice.spawn((
-                Text::new("ПОДБИТ: НАПАРНИК ПОДНИМЕТ, ПОДЪЕХАВ"),
+                Text::new("DOWN! WAIT FOR YOUR TEAMMATE"),
                 TextFont {
                     font_size: FontSize::Px(26.0),
                     ..default()
