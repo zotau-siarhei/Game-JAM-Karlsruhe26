@@ -279,16 +279,18 @@ fn turret_yaw_towards(rover: &Transform, aim: Vec3) -> Option<f32> {
     (local.length_squared() >= 0.25).then(|| vehicle::heading_towards(local))
 }
 
-/// Откуда и куда летит пуля пулемёта при таком положении лунохода и прицела.
-fn machine_gun_shot(rover: Vec3, aim: Vec3) -> (Vec3, Vec3) {
-    let mut flat = aim - rover;
-    flat.y = 0.0;
-    let forward = flat.try_normalize().unwrap_or(Vec3::NEG_Z);
+/// Откуда и куда летит пуля пулемёта: `rover` — ось башни, `tilt` — поворот корпуса с наклоном.
+/// Дуло выносится по корпусу, как нарисован ствол (башня поворачивается вокруг оси корпуса): по
+/// горизонтали и вертикали мира оно на склоне вверх оказывалось внутри горы, и очередь шла в землю.
+fn machine_gun_shot(rover: Vec3, tilt: Quat, aim: Vec3) -> (Vec3, Vec3) {
+    let mut local = tilt.inverse() * (aim - rover);
+    local.y = 0.0;
+    let forward = tilt * local.try_normalize().unwrap_or(Vec3::NEG_Z);
     let scale = crate::rover::ROVER_SCALE;
-    let origin = rover + (Vec3::Y * MUZZLE_HEIGHT + forward * MUZZLE_FORWARD) * scale;
+    let origin = rover + (tilt * Vec3::Y * MUZZLE_HEIGHT + forward * MUZZLE_FORWARD) * scale;
     let target = aim + Vec3::Y * AIM_HEIGHT;
     // Прицел у самого лунохода: стреляем вперёд по башне, а не себе под колёса.
-    let direction = if flat.length() > MUZZLE_FORWARD + 0.5 {
+    let direction = if local.length() > MUZZLE_FORWARD + 0.5 {
         target - origin
     } else {
         forward
@@ -348,7 +350,7 @@ fn fire_machine_gun(
         for _ in 0..gun.shots(time.delta_secs(), trigger, level.rate) {
             // Пуля вылетает из ствола: ось башни позади центра лунохода.
             let pivot = transform.translation + transform.rotation * TURRET_OFFSET;
-            let (origin, direction) = machine_gun_shot(pivot, input.aim);
+            let (origin, direction) = machine_gun_shot(pivot, transform.rotation, input.aim);
             let barrel = gun.next_barrel % level.barrels.max(1);
             gun.next_barrel = gun.next_barrel.wrapping_add(1);
             let side = Vec3::Y.cross(direction.with_y(0.0)).normalize_or_zero();
@@ -403,7 +405,7 @@ mod tests {
     fn bullet_flies_from_the_muzzle_towards_the_aim_point() {
         let rover = Vec3::new(10.0, 2.0, 10.0);
         let aim = Vec3::new(10.0, 5.0, -10.0);
-        let (origin, direction) = machine_gun_shot(rover, aim);
+        let (origin, direction) = machine_gun_shot(rover, Quat::IDENTITY, aim);
         // Дуло вынесено вперёд, в сторону прицела, и приподнято: вынос и высота заданы в мерах
         // модели и растут вместе с луноходом.
         let scale = crate::rover::ROVER_SCALE;
@@ -447,8 +449,28 @@ mod tests {
     #[test]
     fn aim_point_under_the_rover_shoots_forward() {
         let rover = Vec3::new(0.0, 1.0, 0.0);
-        let (_, direction) = machine_gun_shot(rover, Vec3::new(0.3, 0.2, 0.0));
+        let (_, direction) = machine_gun_shot(rover, Quat::IDENTITY, Vec3::new(0.3, 0.2, 0.0));
         assert!(direction.y.abs() < 1e-4);
         assert!(direction.x > 0.9);
+    }
+
+    #[test]
+    fn на_крутом_склоне_дуло_над_горой_и_очередь_идёт_вверх_по_склону() {
+        // Склон 35° вверх по -Z, луноход носом в гору: корпус наклонён вокруг оси X.
+        let slope = 35f32.to_radians();
+        let tilt = Quat::from_rotation_x(slope);
+        let ground = |z: f32| -z * slope.tan();
+        let rover = Vec3::ZERO;
+        let aim = Vec3::new(0.0, ground(-20.0), -20.0);
+        let (origin, direction) = machine_gun_shot(rover, tilt, aim);
+        assert!(origin.y > ground(origin.z) + 0.5, "дуло {origin} в горе: земля {}", ground(origin.z));
+        // Вся дорога пули до прицела — над склоном.
+        for k in 1..=10 {
+            let p = origin + direction * (k as f32 / 10.0);
+            assert!(p.y > ground(p.z), "пуля {p} ушла в склон");
+        }
+        // Прицел под самим луноходом: очередь вперёд вдоль склона, а не в гору.
+        let (_, forward) = machine_gun_shot(rover, tilt, Vec3::new(0.0, 0.0, -0.5));
+        assert!(forward.y > 0.5, "{forward}");
     }
 }

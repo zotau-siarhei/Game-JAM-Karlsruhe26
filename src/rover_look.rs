@@ -110,6 +110,10 @@ const SOOT_STEP: f32 = 0.02;
 /// Цикл эмиттеров пыли и дыма, с: новая густота вступает в силу не позже чем через него.
 const EMIT_PERIOD: f32 = 0.1;
 
+/// Сигнальный дым подбитого лунохода, частиц в секунду: высокий столб цвета игрока, видный
+/// напарнику издали, поверх обычного тёмного дыма.
+const SIGNAL_RATE: f32 = 12.0;
+
 /// Плагин облика лунохода.
 pub struct RoverLookPlugin;
 
@@ -281,6 +285,10 @@ struct DustEmitter;
 #[derive(Component)]
 struct SmokeEmitter;
 
+/// Эмиттер сигнального дыма цвета игрока: дымит, пока луноход подбит.
+#[derive(Component)]
+struct SignalEmitter;
+
 /// Копоть на материалах лунохода: исходные цвета и последняя нанесённая доля.
 #[derive(Default)]
 struct Soot {
@@ -419,15 +427,16 @@ impl SpareLook {
 /// Ставит на новый луноход корпус, гусеничные блоки и грунтозацепы.
 fn attach_look(
     mut commands: Commands,
-    rovers: Query<Entity, Added<Rover>>,
+    rovers: Query<(Entity, Option<&Player>), Added<Rover>>,
     mut models: Models,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut effects: ResMut<Assets<EffectAsset>>,
 ) {
-    for rover in &rovers {
+    for (rover, player) in &rovers {
         let dust = effects.add(dust_effect());
         let smoke = effects.add(smoke_effect());
+        let signal = effects.add(signal_effect(player_color(player.copied().unwrap_or(Player(0)))));
         let spare = SpareLook::new(&mut meshes, &mut materials);
         let grouser_mesh = meshes.add(Cuboid::from_size(GROUSER_SIZE));
         let grouser_material = materials.add(StandardMaterial {
@@ -474,6 +483,7 @@ fn attach_look(
                     ));
                 }
                 parent.spawn((SmokeEmitter, emitter(&smoke), Transform::from_xyz(0.0, 0.5, 0.2)));
+                parent.spawn((SignalEmitter, emitter(&signal), Transform::from_xyz(0.0, 0.8, 0.2)));
             });
     }
 }
@@ -584,6 +594,60 @@ fn smoke_effect() -> EffectAsset {
         })
 }
 
+/// Сигнальный дым подбитого лунохода цвета `color`: густой столб поднимается высоко, его видно
+/// из-за холмов и с края экрана.
+fn signal_effect(color: Color) -> EffectAsset {
+    let writer = ExprWriter::new();
+    let init_pos = SetPositionSphereModifier {
+        center: writer.lit(Vec3::ZERO).expr(),
+        radius: writer.lit(0.4).expr(),
+        dimension: ShapeDimension::Volume,
+    };
+    let init_vel = SetVelocitySphereModifier {
+        center: writer.lit(Vec3::Y * -4.0).expr(),
+        speed: writer.lit(3.0).uniform(writer.lit(4.5)).expr(),
+    };
+    let init_lifetime = SetAttributeModifier::new(Attribute::LIFETIME, writer.lit(3.0).uniform(writer.lit(4.0)).expr());
+    let init_age = SetAttributeModifier::new(Attribute::AGE, writer.lit(0.0).expr());
+    // Ветер — как у тёмного дыма, только слабее: столб стоит почти прямо.
+    let update_wind = AccelModifier::new(writer.lit(Vec3::new(0.4, 0.6, -0.2)).expr());
+    let update_drag = LinearDragModifier::new(writer.lit(0.6).expr());
+    let round = RoundModifier {
+        roundness: writer.lit(1.0).expr(),
+    };
+
+    let c = color.to_linear();
+    let (r, g, b) = (c.red, c.green, c.blue);
+    let mut colors = bevy_hanabi::Gradient::new();
+    colors.add_key(0.0, Vec4::new(r, g, b, 0.0));
+    colors.add_key(0.08, Vec4::new(r, g, b, 0.85));
+    colors.add_key(0.6, Vec4::new(r, g, b, 0.5));
+    colors.add_key(1.0, Vec4::new(r * 0.7 + 0.2, g * 0.7 + 0.2, b * 0.7 + 0.2, 0.0));
+    let mut size = bevy_hanabi::Gradient::new();
+    size.add_key(0.0, Vec3::splat(0.8));
+    size.add_key(1.0, Vec3::splat(3.6));
+
+    EffectAsset::new(96, SpawnerSettings::rate(0.0.into()), writer.finish())
+        .with_name("rover_signal")
+        .init(init_pos)
+        .init(init_vel)
+        .init(init_lifetime)
+        .init(init_age)
+        .update(update_wind)
+        .update(update_drag)
+        .render(OrientModifier::new(OrientMode::FaceCameraPosition))
+        .render(round)
+        .render(ColorOverLifetimeModifier {
+            gradient: colors,
+            blend: ColorBlendMode::Overwrite,
+            mask: ColorBlendMask::RGBA,
+        })
+        .render(SizeOverLifetimeModifier {
+            gradient: size,
+            screen_space_size: false,
+        })
+}
+
 /// Густота пыли, частиц в секунду с гусеницы: по доле от полной скорости.
 pub fn dust_rate(speed: f32) -> f32 {
     DUST_RATE * (speed.abs() / MAX_FORWARD_SPEED).min(1.0)
@@ -641,9 +705,10 @@ fn emit_dust_and_smoke(
     quality: Res<Quality>,
     pools: Res<crate::lava::LavaPools>,
     puddles: Res<crate::puddles::Puddles>,
-    rovers: Query<(&RoverMotion, &Health, &Transform), With<Rover>>,
-    mut dust: Query<(&ChildOf, &mut EffectSpawner), (With<DustEmitter>, Without<SmokeEmitter>)>,
-    mut smoke: Query<(&ChildOf, &mut EffectSpawner), (With<SmokeEmitter>, Without<DustEmitter>)>,
+    rovers: Query<(&RoverMotion, &Health, &Transform, Has<crate::coop::Downed>), With<Rover>>,
+    mut dust: Query<(&ChildOf, &mut EffectSpawner), (With<DustEmitter>, Without<SmokeEmitter>, Without<SignalEmitter>)>,
+    mut smoke: Query<(&ChildOf, &mut EffectSpawner), (With<SmokeEmitter>, Without<DustEmitter>, Without<SignalEmitter>)>,
+    mut signal: Query<(&ChildOf, &mut EffectSpawner), (With<SignalEmitter>, Without<DustEmitter>, Without<SmokeEmitter>)>,
 ) {
     let share = quality.particle_share();
     let dusty = |transform: &Transform| {
@@ -660,16 +725,25 @@ fn emit_dust_and_smoke(
     // Эмиттеры — дети своего лунохода: пыль по его скорости, дым по его здоровью. Подбитый дымит
     // в полную силу: здоровье у него ноль.
     for (parent, mut spawner) in &mut dust {
-        let Ok((motion, _, transform)) = rovers.get(parent.parent()) else {
+        let Ok((motion, _, transform, _)) = rovers.get(parent.parent()) else {
             continue;
         };
         set(&mut spawner, if dusty(transform) { dust_rate(motion.speed) } else { 0.0 });
     }
     for (parent, mut spawner) in &mut smoke {
-        let Ok((_, health, _)) = rovers.get(parent.parent()) else {
+        let Ok((_, health, _, _)) = rovers.get(parent.parent()) else {
             continue;
         };
         set(&mut spawner, smoke_rate(health.fraction()));
+    }
+    // Подбитый подаёт знак напарнику: столб цветного дыма. На «Низкой» он тоже есть — это не
+    // украшение, а метка, где поднимать напарника.
+    for (parent, mut spawner) in &mut signal {
+        let Ok((_, _, _, downed)) = rovers.get(parent.parent()) else {
+            continue;
+        };
+        let rate = if downed { SIGNAL_RATE * share.max(0.5) } else { 0.0 };
+        set(&mut spawner, rate);
     }
 }
 

@@ -1,5 +1,6 @@
-//! Напарники на экране: короткая полоса здоровья каждого напарника в левом углу, стрелка у края
-//! экрана к подбитому напарнику за кадром и надпись своему подбитому луноходу. Только в команде.
+//! Напарники на экране: короткая полоса здоровья каждого напарника в левом углу, треугольник цвета
+//! напарника (у края экрана к напарнику за кадром, над видимым — остриём вниз; у подбитого мигает)
+//! и надпись своему подбитому луноходу. Только в команде.
 //!
 //! Узлы создаются при старте на всех возможных напарников и только показываются и прячутся:
 //! во время забега интерфейс не создаётся.
@@ -24,6 +25,15 @@ const PANEL_TOP: f32 = 100.0;
 /// Отступ стрелки от края экрана, точки интерфейса.
 const ARROW_INSET: f32 = 36.0;
 
+/// Размер треугольника-указателя, точки интерфейса.
+const ARROW_SIZE: f32 = 30.0;
+
+/// Насколько выше лунохода на экране стоит указатель над видимым напарником, точки интерфейса.
+const ARROW_ABOVE: f32 = 48.0;
+
+/// Указатель над видимым напарником меньше, чем у края экрана.
+const ARROW_NEAR_SCALE: f32 = 0.85;
+
 /// Строка напарника: номер места по порядку игроков без своего.
 #[derive(Component)]
 struct MateRow(usize);
@@ -36,7 +46,7 @@ struct MateFill(usize);
 #[derive(Component)]
 struct MateSwatch(usize);
 
-/// Стрелка к подбитому напарнику за краем экрана.
+/// Треугольник-указатель на напарника: у края экрана, если он за кадром, иначе над ним.
 #[derive(Component)]
 struct MateArrow(usize);
 
@@ -136,9 +146,9 @@ fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>, panels: Query
         commands.spawn((
             TeamPanel,
             MateArrow(slot),
-            Text::new("↑"),
+            Text::new("▲"),
             TextFont {
-                font_size: FontSize::Px(34.0),
+                font_size: FontSize::Px(ARROW_SIZE),
                 ..default()
             },
             TextColor(Color::WHITE),
@@ -167,7 +177,7 @@ fn spawn_team_hud(mut commands: Commands, count: Res<PlayerCount>, panels: Query
         ))
         .with_children(|notice| {
             notice.spawn((
-                Text::new("ПОДБИТ: НАПАРНИК ПОДНИМЕТ РЕМОНТОМ"),
+                Text::new("ПОДБИТ: НАПАРНИК ПОДНИМЕТ, ПОДЪЕХАВ"),
                 TextFont {
                     font_size: FontSize::Px(26.0),
                     ..default()
@@ -262,21 +272,22 @@ fn update_mates(
     }
 }
 
-/// Стрелка направления на экране для смещения `d` от центра (ось y — вниз).
-fn arrow_glyph(d: Vec2) -> &'static str {
-    let angle = (-d.y).atan2(d.x).to_degrees();
-    let sector = ((angle + 360.0 + 22.5) / 45.0) as i32 % 8;
-    ["→", "↗", "↑", "↖", "←", "↙", "↓", "↘"][sector as usize]
+/// Поворот треугольника «▲» к смещению `d` от центра экрана (ось y — вниз), рад: по часовой
+/// стрелке на экране, как поворачивает `UiTransform`.
+fn arrow_angle(d: Vec2) -> f32 {
+    d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2
 }
 
-/// Стрелки к подбитым напарникам за краем кадра: у края экрана, цвета напарника, мигают.
+/// Треугольники напарников цвета игрока: за краем кадра — у края экрана в его сторону, в кадре —
+/// небольшой над ним остриём вниз. Подбитого напарника треугольник мигает.
+#[allow(clippy::type_complexity)]
 fn update_arrows(
     time: Res<Time<Real>>,
     state: Res<State<GameState>>,
     mates: Mates,
     camera: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     window: Query<&Window>,
-    mut arrows: Query<(&MateArrow, &mut Node, &mut Text, &mut TextColor, &mut Visibility)>,
+    mut arrows: Query<(&MateArrow, &mut Node, &mut UiTransform, &mut TextColor, &mut Visibility)>,
 ) {
     let list = sorted_mates(&mates);
     let (Ok((camera, camera_transform)), Ok(window)) = (camera.single(), window.single()) else {
@@ -285,42 +296,48 @@ fn update_arrows(
     let size = window.size();
     let center = size * 0.5;
     let blink = (time.elapsed_secs() * 3.0).fract() < 0.7;
-    for (arrow, mut node, mut text, mut color, mut visibility) in &mut arrows {
-        let target = list
-            .get(arrow.0)
-            .filter(|(_, _, downed, _)| downed.is_some() && *state.get() == GameState::Playing);
-        let Some((player, _, _, transform)) = target else {
+    for (arrow, mut node, mut ui, mut color, mut visibility) in &mut arrows {
+        let target = list.get(arrow.0).filter(|_| *state.get() == GameState::Playing);
+        let Some((player, _, downed, transform)) = target else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
         let screen = camera.world_to_viewport(camera_transform, transform.translation).ok();
         let inside = screen.is_some_and(|s| s.x > 0.0 && s.y > 0.0 && s.x < size.x && s.y < size.y);
-        if inside {
-            visibility.set_if_neq(Visibility::Hidden);
-            continue;
-        }
-        // Позади камеры экранной точки нет: направление — по плану мира (север вверху экрана).
-        let d = match screen {
-            Some(s) => s - center,
-            None => {
-                let flat = transform.translation - camera_transform.translation();
-                Vec2::new(flat.x, flat.z)
+        let (at, angle, scale) = match screen {
+            Some(s) if inside => (s - Vec2::Y * ARROW_ABOVE, std::f32::consts::PI, ARROW_NEAR_SCALE),
+            _ => {
+                // Позади камеры экранной точки нет: направление — по плану мира (север вверху экрана).
+                let d = match screen {
+                    Some(s) => s - center,
+                    None => {
+                        let flat = transform.translation - camera_transform.translation();
+                        Vec2::new(flat.x, flat.z)
+                    }
+                };
+                let d = d.normalize_or(Vec2::NEG_Y);
+                let k = ((center.x - ARROW_INSET) / d.x.abs().max(1e-3))
+                    .min((center.y - ARROW_INSET) / d.y.abs().max(1e-3));
+                (center + d * k, arrow_angle(d), 1.0)
             }
         };
-        let d = d.normalize_or(Vec2::NEG_Y);
-        let k = ((center.x - ARROW_INSET) / d.x.abs().max(1e-3)).min((center.y - ARROW_INSET) / d.y.abs().max(1e-3));
-        let at = center + d * k;
-        let (left, top) = (Val::Px(at.x - 12.0), Val::Px(at.y - 20.0));
+        let half = ARROW_SIZE * 0.5;
+        let (left, top) = (Val::Px(at.x - half), Val::Px(at.y - half * 1.2));
         if node.left != left || node.top != top {
             node.left = left;
             node.top = top;
         }
-        let glyph = arrow_glyph(d);
-        if text.0 != glyph {
-            text.0 = glyph.to_string();
+        let wanted = UiTransform {
+            rotation: Rot2::radians(angle),
+            scale: Vec2::splat(scale),
+            ..default()
+        };
+        if *ui != wanted {
+            *ui = wanted;
         }
         color.set_if_neq(TextColor(player_color(**player)));
-        visibility.set_if_neq(if blink { Visibility::Inherited } else { Visibility::Hidden });
+        let shown = downed.is_none() || blink;
+        visibility.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
     }
 }
 
@@ -351,9 +368,15 @@ mod tests {
 
     #[test]
     fn стрелка_смотрит_в_сторону_напарника() {
-        assert_eq!(arrow_glyph(Vec2::new(1.0, 0.0)), "→");
-        assert_eq!(arrow_glyph(Vec2::new(0.0, -1.0)), "↑");
-        assert_eq!(arrow_glyph(Vec2::new(-1.0, 1.0)), "↙");
-        assert_eq!(arrow_glyph(Vec2::new(0.0, 1.0)), "↓");
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        // «▲» смотрит вверх: поворот по часовой стрелке на экране до смещения (по модулю оборота).
+        let same = |d: Vec2, want: f32| {
+            let diff = (arrow_angle(d) - want).rem_euclid(TAU);
+            diff < 1e-5 || TAU - diff < 1e-5
+        };
+        assert!(same(Vec2::new(0.0, -1.0), 0.0));
+        assert!(same(Vec2::new(1.0, 0.0), FRAC_PI_2));
+        assert!(same(Vec2::new(0.0, 1.0), PI));
+        assert!(same(Vec2::new(-1.0, 0.0), -FRAC_PI_2));
     }
 }

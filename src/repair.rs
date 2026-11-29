@@ -1,7 +1,8 @@
 //! Ремонт и аптечки: два способа вернуть здоровье.
 //!
-//! Ремонт идёт, пока зажат ремонт (`PlayerInput::repair`, пробел), и замедляет луноход. Рядом
-//! с подбитым или раненым напарником ремонт чинит напарника. Аптечки появляются вокруг группы
+//! Подбитого напарника поднимает любой живой луноход рядом сам, без кнопки и без замедления:
+//! достаточно подъехать. Ремонт себя и раненого напарника идёт, пока зажат ремонт
+//! (`PlayerInput::repair`, пробел), и замедляет луноход. Аптечки появляются вокруг группы
 //! луноходов и подбираются проездом любым раненым луноходом.
 
 use std::f32::consts::TAU;
@@ -190,9 +191,15 @@ fn can_repair(health: &Health) -> bool {
     !health.is_dead() && health.current < health.max
 }
 
-/// Кого чинит ремонтник: подбитого напарника рядом, иначе раненого напарника рядом, иначе себя.
-/// `mates` — напарники: сущность, расстояние, здоровье и подбит ли.
-fn repair_target(me: Entity, own: &Health, mates: impl Iterator<Item = (Entity, f32, Health, bool)>) -> Option<(Entity, bool)> {
+/// Кого чинит ремонтник: подбитого напарника рядом, иначе — только с зажатым ремонтом (`keyed`) —
+/// раненого напарника рядом, иначе себя. `mates` — напарники: сущность, расстояние, здоровье и
+/// подбит ли. Второе в ответе — подъём подбитого.
+fn repair_target(
+    me: Entity,
+    own: &Health,
+    keyed: bool,
+    mates: impl Iterator<Item = (Entity, f32, Health, bool)>,
+) -> Option<(Entity, bool)> {
     let mut downed: Option<(Entity, f32)> = None;
     let mut wounded: Option<(Entity, f32)> = None;
     for (mate, distance, health, is_downed) in mates {
@@ -210,10 +217,13 @@ fn repair_target(me: Entity, own: &Health, mates: impl Iterator<Item = (Entity, 
             *slot = Some((mate, distance));
         }
     }
-    downed
-        .map(|(e, _)| (e, true))
-        .or(wounded.map(|(e, _)| (e, false)))
-        .or(can_repair(own).then_some((me, false)))
+    if let Some((e, _)) = downed {
+        return Some((e, true));
+    }
+    if !keyed {
+        return None;
+    }
+    wounded.map(|(e, _)| (e, false)).or(can_repair(own).then_some((me, false)))
 }
 
 /// Ремонт: пока зажат ремонт, здоровье растёт, а луноход едет медленнее.
@@ -236,8 +246,9 @@ pub(crate) fn block_fire_while_repairing(
     }
 }
 
-/// Ремонт каждого лунохода по его вводу. Рядом (до [`REVIVE_DISTANCE`]) подбитый напарник —
-/// копится его шкала подъёма; раненый напарник — лечится он; иначе ремонтник чинит себя.
+/// Ремонт каждого лунохода. Рядом (до [`REVIVE_DISTANCE`]) подбитый напарник — копится его шкала
+/// подъёма, сама, без кнопки и без замедления; с зажатым ремонтом — лечится раненый напарник рядом,
+/// иначе ремонтник чинит себя и едет медленнее.
 /// Шкала подъёма без ремонта медленно убывает; полная — [`Heal`] на треть здоровья, луноход
 /// встаёт (`coop::stand_up`). Подбитый сам не чинится.
 #[allow(clippy::too_many_arguments)]
@@ -246,7 +257,16 @@ fn repair(
     time: Res<Time>,
     difficulty: Res<crate::difficulty::RunDifficulty>,
     mut rovers: Query<
-        (Entity, &Transform, &Health, &PlayerInput, Option<&mut Repairing>, Has<LocalPlayer>, Option<&mut Downed>),
+        (
+            Entity,
+            &Transform,
+            &Health,
+            &PlayerInput,
+            Option<&mut Repairing>,
+            Has<LocalPlayer>,
+            Option<&mut Downed>,
+            Has<SpeedFactor>,
+        ),
         With<Rover>,
     >,
     mut changed: MessageWriter<RepairChanged>,
@@ -255,17 +275,17 @@ fn repair(
     let dt = time.delta_secs();
     let all: Vec<(Entity, Vec3, Health, bool)> = rovers
         .iter()
-        .map(|(entity, transform, health, _, _, _, downed)| (entity, transform.translation, *health, downed.is_some()))
+        .map(|(entity, transform, health, _, _, _, downed, _)| (entity, transform.translation, *health, downed.is_some()))
         .collect();
     let mut revive: Vec<Entity> = Vec::new();
-    for (entity, transform, health, input, repairing, local, downed) in &mut rovers {
-        let target = (input.repair && downed.is_none() && !health.is_dead())
+    for (entity, transform, health, input, repairing, local, downed, slowed) in &mut rovers {
+        let target = (downed.is_none() && !health.is_dead())
             .then(|| {
                 let at = transform.translation;
                 let mates = all
                     .iter()
                     .map(|(e, p, h, d)| (*e, p.xz().distance(at.xz()), *h, *d));
-                repair_target(entity, health, mates)
+                repair_target(entity, health, input.repair, mates)
             })
             .flatten();
         let Some((target, revives)) = target else {
@@ -291,17 +311,21 @@ fn repair(
                 }
             }
             None => {
-                commands
-                    .entity(entity)
-                    .try_insert((Repairing { target, debt: 0.0 }, SpeedFactor(REPAIR_SLOWDOWN)));
+                commands.entity(entity).try_insert(Repairing { target, debt: 0.0 });
                 if local {
                     changed.write(RepairChanged::Started);
                 }
             }
         }
+        // Замедляет только ремонт с кнопкой: подъём напарника сам по себе не держит луноход.
+        if input.repair && !slowed {
+            commands.entity(entity).try_insert(SpeedFactor(REPAIR_SLOWDOWN));
+        } else if !input.repair && slowed {
+            commands.entity(entity).try_remove::<SpeedFactor>();
+        }
     }
     // Шкала подъёма: каждый ремонтник рядом добавляет свою долю, без ремонта она убывает.
-    for (entity, _, _, _, _, _, downed) in &mut rovers {
+    for (entity, _, _, _, _, _, downed, _) in &mut rovers {
         let Some(mut downed) = downed else {
             continue;
         };
@@ -613,31 +637,46 @@ mod tests {
     }
 
     #[test]
-    fn четыре_секунды_ремонта_поднимают_подбитого_с_третью_здоровья() {
+    fn подбитого_поднимают_четыре_секунды_рядом_без_кнопки_и_без_замедления() {
         let mut app = repair_app();
-        let repairer = rover_at(&mut app, 0.0, Health::new(ROVER_MAX_HEALTH), true);
+        let repairer = rover_at(&mut app, 0.0, Health::new(ROVER_MAX_HEALTH), false);
         let mut dead = Health::new(ROVER_MAX_HEALTH);
         dead.damage(ROVER_MAX_HEALTH);
         let downed = rover_at(&mut app, 5.0, dead, false);
         app.world_mut().entity_mut(downed).insert(Downed::default());
-        // 3,5 с — ещё подбит.
+        // 3,5 с рядом — ещё подбит; ремонтник не замедлен.
         for _ in 0..7 {
             step(&mut app);
         }
         assert!(app.world().get::<Downed>(downed).is_some());
-        // Отпустил ремонт на секунду — шкала убывает, но не до нуля.
-        app.world_mut().get_mut::<PlayerInput>(repairer).unwrap().repair = false;
+        assert!(app.world().get::<SpeedFactor>(repairer).is_none());
+        // Отъехал на секунду — шкала убывает, но не до нуля.
+        app.world_mut().get_mut::<Transform>(repairer).unwrap().translation.x = -10.0;
         step(&mut app);
         step(&mut app);
         let revive = app.world().get::<Downed>(downed).unwrap().revive;
         assert!((revive - (0.875 - REVIVE_DECAY)).abs() < 1e-3, "{revive}");
-        app.world_mut().get_mut::<PlayerInput>(repairer).unwrap().repair = true;
+        app.world_mut().get_mut::<Transform>(repairer).unwrap().translation.x = 0.0;
         step(&mut app);
         assert!(app.world().get::<Downed>(downed).is_some());
         step(&mut app);
         // Полная шкала: здоровье — треть, подбитие снято.
         assert!(app.world().get::<Downed>(downed).is_none());
         assert!((app.world().get::<Health>(downed).unwrap().current - ROVER_MAX_HEALTH / 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn без_кнопки_раненый_рядом_и_сам_не_чинятся() {
+        let mut app = repair_app();
+        let mut wounded = Health::new(ROVER_MAX_HEALTH);
+        wounded.damage(0.5 * ROVER_MAX_HEALTH);
+        let me = rover_at(&mut app, 0.0, wounded, false);
+        let mate = rover_at(&mut app, 4.0, wounded, false);
+        step(&mut app);
+        let health = |e: Entity, app: &App| app.world().get::<Health>(e).unwrap().current;
+        assert_eq!(health(me, &app), 0.5 * ROVER_MAX_HEALTH);
+        assert_eq!(health(mate, &app), 0.5 * ROVER_MAX_HEALTH);
+        assert!(app.world().get::<Repairing>(me).is_none());
     }
 
     #[derive(Resource, Default)]

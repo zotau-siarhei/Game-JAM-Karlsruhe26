@@ -334,6 +334,17 @@ fn fire_rockets(
     }
 }
 
+/// Вертикальная скорость ракеты, идущей низко над рельефом со скоростью `flat` по горизонтали:
+/// подъём рельефа под ней за шаг (склоны до 45°) плюс доводка до высоты полёта. Одной доводки
+/// не хватало: на склоне вверх круче ~12° ракета отставала от рельефа и врезалась в гору у лунохода.
+fn cruise_climb(height: impl Fn(f32, f32) -> f32, from: Vec3, flat: Vec3, dt: f32) -> f32 {
+    let ahead = from + flat * dt;
+    let here = height(from.x, from.z);
+    let rise = (height(ahead.x, ahead.z) - here) / dt;
+    let limit = flat.length();
+    rise.clamp(-limit, limit) + (here + CRUISE_HEIGHT - from.y) * CRUISE_FOLLOW
+}
+
 /// Сдвиг ракеты `index` вбок от оси выстрела при `count` ракетах за выстрел, м.
 fn pair_offset(count: u8, index: u8) -> f32 {
     if count < 2 {
@@ -507,10 +518,7 @@ fn fly_rockets(
         let mut new_target = last_target;
         match rocket.homing.as_mut() {
             None => {
-                // Низко над рельефом: высота догоняет рельеф под ракетой.
-                let ahead = from + velocity * dt;
-                let cruise = terrain.height_at(ahead.x, ahead.z) + CRUISE_HEIGHT;
-                velocity.y = (cruise - from.y) * CRUISE_FOLLOW;
+                velocity.y = cruise_climb(|x, z| terrain.height_at(x, z), from, velocity.with_y(0.0), dt);
                 let flat_to_target = (last_target - from).with_y(0.0).length();
                 explode_at_target = flat_to_target <= ROCKET_SPEED * dt;
             }
@@ -721,6 +729,24 @@ fn fade_puffs(mut commands: Commands, time: Res<Time>, mut puffs: Query<(Entity,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ракета_вверх_по_склону_30_градусов_не_врезается_в_гору() {
+        let slope = 30f32.to_radians().tan();
+        let ground = |_: f32, z: f32| -z * slope;
+        let dt = 1.0 / 60.0;
+        // Дуло — 0,9 м над луноходом, ракета летит в гору по -Z.
+        let mut at = Vec3::new(0.0, 0.9, 0.0);
+        let flat = Vec3::NEG_Z * ROCKET_SPEED;
+        for step in 0..60 {
+            let climb = cruise_climb(ground, at, flat, dt);
+            at += (flat + Vec3::Y * climb) * dt;
+            let above = at.y - ground(at.x, at.z);
+            assert!(above > 0.3, "шаг {step}: ракета {above:.2} м над склоном");
+        }
+        // За секунду вышла на высоту полёта.
+        assert!((at.y - ground(at.x, at.z) - CRUISE_HEIGHT).abs() < 0.1);
+    }
 
     #[test]
     fn single_enemy_takes_the_whole_salvo() {
