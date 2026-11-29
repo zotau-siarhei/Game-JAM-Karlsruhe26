@@ -5,8 +5,9 @@
 //!
 //! Звено рвётся от взрыва не слабее ракеты и когда рельеф под его концом просел ниже уровня путей.
 //! Разрушенные звенья хранятся в [`TrackDamage`] до конца забега. Разрушенное звено рисуется
-//! изломанными кусками рельсов, свисающими к текущей поверхности, и сбитыми шпалами; вид задаётся
-//! хешем индекса звена, поэтому после отъезда и возвращения он тот же.
+//! разрывом: у края, где соседнее звено цело, торчат короткие загнутые вниз обрывки рельсов, дальше
+//! — пустота, на дне лежат вырванный кусок рельса и сбитые шпалы; вид задаётся хешем индекса
+//! звена, поэтому после отъезда и возвращения он тот же.
 //!
 //! На входах в туннель стоят каменные порталы с тёмным проёмом и коллайдером. Если выстрелами
 //! срыть гору над туннелем ниже уровня путей плюс 6 м, участок туннеля в 8 м вскрывается: полоса
@@ -38,6 +39,9 @@ pub const LINK_LENGTH: f32 = 4.0;
 
 /// Половина ширины колеи, м.
 const GAUGE_HALF: f32 = 0.72;
+
+/// Длина обрывка рельса у края разрыва: от и до, м.
+const RAIL_STUB: (f32, f32) = (0.7, 1.6);
 
 /// Шпал на звено.
 const SLEEPERS: usize = 6;
@@ -453,8 +457,7 @@ fn stream_links(
                     portals.push(spawn_portal(&mut commands, &assets, at, toward, level));
                 }
             }
-            let broken = damage.broken.contains_key(&key);
-            let entity = spawn_link(&mut commands, &assets, &terrain, key, a, b, broken);
+            let entity = spawn_link(&mut commands, &assets, &terrain, key, a, b, &damage);
             links.push(SpawnedLink { key, a, b, entity });
         }
         spawned.links.insert(coord, links);
@@ -693,8 +696,9 @@ fn spawn_link(
     key: LinkKey,
     a: Vec2,
     b: Vec2,
-    broken: bool,
+    damage: &TrackDamage,
 ) -> Entity {
+    let broken = damage.broken.contains_key(&key);
     let ground = |p: Vec2| Vec3::new(p.x, rail_height(terrain, key.0, p), p.y);
     let start = ground(a);
     let end = ground(b);
@@ -736,22 +740,43 @@ fn spawn_link(
             .id();
     }
 
-    // Разрушенное звено: куски в мировых координатах под корнем без смещения.
+    // Разрушенное звено: куски в мировых координатах под корнем без смещения. Рельсы порваны:
+    // у края разрыва, где соседнее звено цело, из него торчит короткий загнутый вниз обрывок,
+    // дальше — пустота. Между двумя разрушенными звеньями рельсов нет, лишь вырванный кусок
+    // рельса и шпалы лежат на дне.
     let dir = (b - a).normalize_or(Vec2::X);
     let side = Vec2::new(-dir.y, dir.x);
+    let (line, index) = key;
+    let lift = Vec3::Y * 0.15;
+    let section = Vec2::new(0.1, 0.14);
     let mut parts: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
-    for (r, x) in [-GAUGE_HALF, GAUGE_HALF].into_iter().enumerate() {
-        // Рельс рвётся в точке излома и оба конца свисают к поверхности.
-        let k = 0.3 + 0.4 * link_hash(key, r as u32);
-        let kink = a.lerp(b, k) + side * (link_hash(key, 10 + r as u32) - 0.5) * 0.8;
-        let pa = a + side * x;
-        let pb = b + side * x;
-        let lift = Vec3::Y * 0.15;
-        let gap = dir * 0.25;
-        let mid_a = ground(kink - gap) + lift + Vec3::Y * (link_hash(key, 20 + r as u32) * 0.6);
-        let mid_b = ground(kink + gap) + lift;
-        parts.push((assets.rail.clone(), beam(ground(pa) + lift, mid_a, Vec2::new(0.1, 0.14))));
-        parts.push((assets.rail.clone(), beam(mid_b, ground(pb) + lift, Vec2::new(0.1, 0.14))));
+    for (end, from, inward, neighbor) in [(0u32, a, dir, index - 1), (1, b, -dir, index + 1)] {
+        if damage.broken.contains_key(&(line, neighbor)) {
+            continue;
+        }
+        for (r, x) in [-GAUGE_HALF, GAUGE_HALF].into_iter().enumerate() {
+            let salt = end * 100 + r as u32;
+            let anchor = ground(from + side * x) + lift;
+            // Обрывок: прямой кусок с лёгким провисом и загнутый вниз конец, концы не уходят в землю.
+            let length = RAIL_STUB.0 + (RAIL_STUB.1 - RAIL_STUB.0) * link_hash(key, salt);
+            let bend = side * (link_hash(key, salt + 10) - 0.5) * 0.5;
+            let droop = 0.25 + 0.5 * link_hash(key, salt + 20);
+            let above = |p: Vec3| p.max(Vec3::new(p.x, terrain.height_at(p.x, p.z) + 0.07, p.z));
+            let h = (inward + bend * 0.3).normalize_or(inward);
+            let mid = above(anchor + Vec3::new(h.x, 0.0, h.y) * length * 0.6 - Vec3::Y * length * 0.6 * droop * 0.4);
+            let h2 = (inward + bend).normalize_or(inward);
+            let tip = above(mid + Vec3::new(h2.x, 0.0, h2.y) * length * 0.4 * (1.0 - droop * 0.5) - Vec3::Y * length * 0.4 * droop * 1.6);
+            parts.push((assets.rail.clone(), beam(anchor, mid, section)));
+            parts.push((assets.rail.clone(), beam(mid, tip, section)));
+        }
+    }
+    // Вырванный кусок рельса лежит на дне ямы.
+    if link_hash(key, 30) < 0.5 {
+        let at = a.lerp(b, 0.3 + 0.4 * link_hash(key, 31)) + side * (link_hash(key, 32) - 0.5) * 3.0;
+        let yaw = (link_hash(key, 33) - 0.5) * 2.0;
+        let along = Vec2::from_angle(yaw).rotate(dir);
+        let half = along * (0.6 + 0.6 * link_hash(key, 34));
+        parts.push((assets.rail.clone(), beam(ground(at - half) + Vec3::Y * 0.07, ground(at + half) + Vec3::Y * 0.07, section)));
     }
     for i in 0..SLEEPERS {
         // Часть шпал вырвана совсем.
@@ -803,8 +828,9 @@ fn links_from_host(
         }
         for link in spawned.links.values_mut().flatten().filter(|link| link.key == key) {
             commands.entity(link.entity).try_despawn();
-            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, true);
+            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, &damage);
         }
+        respawn_neighbors(&mut commands, &mut spawned, &terrain, &assets, &damage, &[key]);
     }
 }
 
@@ -844,6 +870,7 @@ fn break_links(
         (a + ab * t).distance(c)
     };
     let near = |list: &[(Vec2, f32)], a: Vec2, b: Vec2| list.iter().any(|&(c, r)| reach(c, a, b) <= r);
+    let mut newly = Vec::new();
     // Чей взрыв задел звено; кратер шире радиуса взрыва, поэтому с запасом. Траншея и прочее — ничьё.
     let culprit = |a: Vec2, b: Vec2| {
         all_blasts
@@ -865,13 +892,40 @@ fn break_links(
                 let s = Lines::param(line, p);
                 terrain.height_at(p.x, p.y) < terrain.track_level(line, s) - BREAK_SAG
             });
+            // Звено перекладывается на новый рельеф: целое — ровно, разрушенное — обрывками.
+            let was_broken = damage.broken.contains_key(&link.key);
             if (blasted || sagged) && role.as_ref().is_none_or(|role| role.authority()) {
                 damage.break_link_by(link.key, culprit(link.a, link.b));
             }
-            // Звено перекладывается на новый рельеф: целое — ровно, разрушенное — свисает в кратер.
+            if !was_broken && damage.broken.contains_key(&link.key) {
+                newly.push(link.key);
+            }
             commands.entity(link.entity).try_despawn();
-            let broken = damage.broken.contains_key(&link.key);
-            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, broken);
+            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, &damage);
+        }
+    }
+    respawn_neighbors(&mut commands, &mut spawned, &terrain, &assets, &damage, &newly);
+}
+
+/// Соседи только что порванных звеньев перерисовываются: у разрушенного соседа обрывок со
+/// стороны нового разрыва пропадает.
+fn respawn_neighbors(
+    commands: &mut Commands,
+    spawned: &mut SpawnedLinks,
+    terrain: &Terrain,
+    assets: &RailAssets,
+    damage: &TrackDamage,
+    newly: &[LinkKey],
+) {
+    if newly.is_empty() {
+        return;
+    }
+    for link in spawned.links.values_mut().flatten() {
+        let (line, i) = link.key;
+        let touched = newly.iter().any(|&(l, k)| l == line && (k - i).abs() == 1);
+        if touched && damage.broken.contains_key(&link.key) {
+            commands.entity(link.entity).try_despawn();
+            link.entity = spawn_link(commands, assets, terrain, link.key, link.a, link.b, damage);
         }
     }
 }

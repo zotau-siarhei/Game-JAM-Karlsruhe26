@@ -39,6 +39,9 @@
 //!   Службы, на 4-й секунде все гибнут: посмотреть куски корпуса и колёса.
 //! - `SPACE_GUARD_SCENE=derail` — как `train`, но первый вагон, подошедший ближе 30 м, гибнет:
 //!   состав сходит, локомотив и цистерны взрываются кусками корпуса и листами.
+//! - `SPACE_GUARD_SCENE=derail_mortar` — как `train`, но под ближайший вагон (не локомотив) падает
+//!   снаряд мортиры: передняя часть едет дальше, вагон над ямой сходит. `derail_pit` — снаряд на
+//!   путь в 30 м перед локомотивом: голова ныряет в яму и взрывается в ней.
 //! - `SPACE_GUARD_SCENE=rocks` — на 3-й секунде забега три ближайших к луноходу валуна и кварца
 //!   разбиваются: куски модели и глыбы с осколками.
 //! - `SPACE_GUARD_SCENE=boss` — босс выходит сразу, после посадки встаёт в 26 м от лунохода
@@ -110,6 +113,8 @@ impl Plugin for DebugShotPlugin {
             menu,
             keys,
             taken: None,
+            event: None,
+            series: 0,
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
@@ -130,6 +135,11 @@ struct DebugShot {
     /// Когда снимок заказан, по реальному времени.
     taken: Option<f32>,
     staged: bool,
+    /// Когда сцена сделала главное (снаряд крушения), по реальному времени: от него считаются
+    /// снимки серии `SPACE_GUARD_SHOTS`.
+    event: Option<f32>,
+    /// Снимков серии уже сделано.
+    series: usize,
 }
 
 /// Открывает подэкран меню из `SPACE_GUARD_MENU` при первом входе в меню.
@@ -281,7 +291,7 @@ fn stage_train(
     mut done: Local<bool>,
     mut clock: Local<f32>,
 ) {
-    if *done || !matches!(debug.scene.as_deref(), Some("train" | "derail")) || *state.get() != GameState::Playing {
+    if *done || !matches!(debug.scene.as_deref(), Some("train" | "derail" | "derail_mortar" | "derail_pit")) || *state.get() != GameState::Playing {
         return;
     }
     // Время с начала забега: перенос до старта забега сбрасывается и оставляет чёрный экран.
@@ -700,11 +710,11 @@ fn stage_pieces(
 /// Сцены `wrecks` и `boss`: техника встаёт перед луноходом и гибнет.
 #[allow(clippy::too_many_arguments)]
 fn stage_wrecks(
-    time: Res<Time>,
-    debug: Res<DebugShot>,
+    (time, real): (Res<Time>, Res<Time<Real>>),
+    mut debug: ResMut<DebugShot>,
     state: Res<State<GameState>>,
     terrain: Res<Terrain>,
-    rover: Query<&Transform, With<Rover>>,
+    mut rovers: Query<&mut Transform, With<Rover>>,
     mut vehicles: Query<
         (Entity, &mut Transform, Has<crate::boss::Boss>),
         (Or<(With<crate::enemy::Enemy>, With<crate::service::ServiceVehicle>)>, Without<Rover>),
@@ -713,17 +723,19 @@ fn stage_wrecks(
     mut service: MessageWriter<crate::service::SpawnService>,
     mut boss: MessageWriter<crate::boss::SpawnBoss>,
     mut damage: MessageWriter<crate::combat::Damage>,
-    cars: Query<(Entity, &GlobalTransform), With<crate::trains::Car>>,
+    cars: Query<(Entity, &GlobalTransform, &crate::trains::Car)>,
+    mut explosions: MessageWriter<crate::explosion::Explosion>,
     props: Query<(Entity, &crate::props::Prop, &GlobalTransform), With<crate::combat::Health>>,
     mut clock: Local<f32>,
     mut step: Local<u8>,
 ) {
-    let scene = debug.scene.as_deref();
-    if !matches!(scene, Some("wrecks" | "boss" | "derail" | "rocks")) || *state.get() != GameState::Playing {
+    let scene_name = debug.scene.clone();
+    let scene = scene_name.as_deref();
+    if !matches!(scene, Some("wrecks" | "boss" | "derail" | "derail_mortar" | "derail_pit" | "rocks")) || *state.get() != GameState::Playing {
         return;
     }
     *clock += time.delta_secs();
-    let Some(rover) = rover.iter().next().copied() else {
+    let Some(rover) = rovers.iter().next().copied() else {
         return;
     };
     let ground = |x: f32, z: f32| {
@@ -762,7 +774,7 @@ fn stage_wrecks(
         if *step == 0 && t >= 2.5 {
             let near = cars
                 .iter()
-                .map(|(e, g)| (e, g.translation().distance(rover.translation)))
+                .map(|(e, g, _)| (e, g.translation().distance(rover.translation)))
                 .filter(|(_, d)| *d < 30.0)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((car, _)) = near {
@@ -770,6 +782,46 @@ fn stage_wrecks(
                 info!("Сцена derail: вагон гибнет");
                 kill(&mut damage, car);
             }
+        }
+        return;
+    }
+    if matches!(scene, Some("derail_mortar" | "derail_pit")) {
+        if *step > 0 || t < 2.5 {
+            return;
+        }
+        // Снаряд мортиры: под вагон ближе 30 м (третий от локомотива или дальше) или на путь в 30 м перед локомотивом.
+        // Луноход встаёт в 14 м сбоку от места попадания: крушение в кадре.
+        let travel = |g: &GlobalTransform| (-g.forward().as_vec3()).with_y(0.0).normalize_or(Vec3::Z);
+        // Под мортиру — вагон подальше от локомотива: голова с ближними вагонами должна уехать.
+        let loco = cars.iter().find(|(_, _, car)| car.is_locomotive()).map(|(_, g, _)| g.translation());
+        let target = if scene == Some("derail_mortar") {
+            cars.iter()
+                .filter(|(_, g, car)| !car.is_locomotive() && loco.is_some_and(|l| l.distance(g.translation()) > 30.0))
+                .map(|(_, g, _)| (g.translation(), travel(g), g.translation().distance(rover.translation)))
+                .filter(|(_, _, d)| *d < 30.0)
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(p, along, _)| (p, along))
+        } else {
+            cars.iter()
+                .find(|(_, g, car)| car.is_locomotive() && g.translation().distance(rover.translation) < 80.0)
+                .map(|(_, g, _)| (g.translation() + travel(g) * 30.0, travel(g)))
+        };
+        if let Some((p, along)) = target {
+            *step = 1;
+            debug.event = Some(real.elapsed_secs());
+            let at = Vec3::new(p.x, terrain.height_at(p.x, p.z), p.z);
+            let beside = at + along.cross(Vec3::Y) * 14.0;
+            for mut transform in &mut rovers {
+                transform.translation = Vec3::new(beside.x, terrain.height_at(beside.x, beside.z) + 0.5, beside.z);
+            }
+            info!("Сцена {}: снаряд в {at:?}", scene.unwrap_or_default());
+            explosions.write(crate::explosion::Explosion {
+                position: at,
+                radius: crate::mortar::EXPLOSION_RADIUS,
+                power: crate::mortar::EXPLOSION_POWER,
+                source_team: Team::Player,
+                by: None,
+            });
         }
         return;
     }
@@ -999,6 +1051,25 @@ fn take_shot(
         return;
     };
     let now = time.elapsed_secs();
+    // `SPACE_GUARD_SHOTS=1,2.5,5` — серия снимков через столько секунд после события сцены:
+    // `путь-1.png`, `путь-2.png`…, игра закрывается после последнего.
+    if let Ok(series) = std::env::var("SPACE_GUARD_SHOTS") {
+        let times: Vec<f32> = series.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        let Some(event) = debug.event else {
+            return;
+        };
+        if let Some(&after) = times.get(debug.series) {
+            if now - event >= after {
+                debug.series += 1;
+                let numbered = path.replace(".png", &format!("-{}.png", debug.series));
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(numbered));
+                debug.taken = Some(now);
+            }
+        } else if debug.taken.is_some_and(|at| now - at > 1.5) {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
     // `SPACE_GUARD_SHOT_RUN=1`: `SPACE_GUARD_SHOT_AT` считается от начала забега, а не от запуска.
     let from_run = std::env::var_os("SPACE_GUARD_SHOT_RUN").is_some();
     // Номер забега, от начала которого считать (`SPACE_GUARD_SHOT_RUN=2` — от второго).

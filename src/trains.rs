@@ -42,6 +42,7 @@ use crate::rng::GameRng;
 use crate::rover::{Rover, RoverMotion};
 use crate::run::{RunScoped, WorldRebuilt};
 use crate::settlements::Footprint;
+use crate::subsidence::TerrainChanged;
 use crate::sound_list::Dice;
 use crate::terrain::{self, Terrain, VisibleChunks, chunk_coord_at};
 use crate::vehicle::GroundVehicle;
@@ -90,8 +91,12 @@ const DERAIL_BLAST: (f32, f32) = (3.0, 1.55);
 /// Взрыв локомотива и цистерны: радиус, мощность.
 const LOCO_BLAST: (f32, f32) = (6.0, 1.6);
 const TANK_BLAST: (f32, f32) = (7.0, 2.0);
-/// Локомотив взрывается через столько после схода, цистерна — не позже, с.
-const LOCO_DELAY: f32 = 0.3;
+/// Локомотив, ушедший в разрыв пути, взрывается от удара о дно или стенку ямы, но не позже
+/// стольких секунд после схода, с.
+const LOCO_DELAY: f32 = 1.5;
+/// Подбитый вагон с горючим (локомотив, цистерна) рвётся через столько, с.
+const DESTROYED_DELAY: f32 = 0.1;
+/// Цистерна из первых двух сошедших вагонов рвётся не позже стольких секунд, с.
 const TANK_DELAY: f32 = 1.2;
 /// Каждая следующая цистерна состава рвётся позже предыдущей на столько, с.
 const TANK_STAGGER: f32 = 0.35;
@@ -111,6 +116,25 @@ const CHARRED_SHADE: f32 = 0.1;
 const MODEL_DROP: f32 = 0.3;
 /// Очков тревоги за пассажирский вагон, уничтоженный игроком: как за дом.
 const PASSENGER_ALARM: f32 = 6.0;
+/// Сколько первых сошедших вагонов разбивается: летят, кувыркаются и горят. Вагоны позади без
+/// тяги просто сползают с путей и налетают на завал.
+const CRASH_CARS: usize = 2;
+/// Тележка вагона стоит на столько от его конца, м: так же вагон ставится на путь.
+const BOGIE_INSET: f32 = 1.5;
+/// Колёса тележки — на столько в обе стороны от её середины, м.
+const BOGIE_REACH: f32 = 1.0;
+/// Голова сходит, дойдя до разрыва на столько, м: локомотив ныряет в яму, а не взрывается перед ней.
+const HEAD_REACH: f32 = 0.5;
+/// Первый вагон, ушедший в разрыв, даёт взрыв схода при ударе не позже стольких секунд, с.
+const CRASH_BLAST_LIMIT: f32 = 1.2;
+/// Удар о рельеф сильнее этого, м/с, — крушение: взрыв схода, подрыв локомотива и цистерны.
+const HARD_IMPACT: f32 = 6.0;
+/// Ускорение свободного падения обломков, м/с².
+const GRAVITY: f32 = 25.0;
+/// Угол кузова ближе этого к рельефу — опора, м.
+const CONTACT: f32 = 0.1;
+/// Центр тяжести дальше этого от середины опор — вагон опрокидывается, м.
+const TIP_DEAD_ZONE: f32 = 0.3;
 /// Больше остовов забег не хранит: старые исчезают первыми.
 const MAX_WRECKS: usize = 40;
 
@@ -157,7 +181,7 @@ impl Plugin for TrainsPlugin {
                         .after(crate::vehicle::move_ground_vehicles)
                         .in_set(GameSet::Simulation),
                     blast_cars.run_if(crate::netplay::authority).in_set(GameSet::Damage),
-                    derail_trains.in_set(GameSet::Death),
+                    (derail_trains, wake_wrecks).in_set(GameSet::Death),
                     stream_wrecks.after(terrain::stream_chunks).in_set(GameSet::Streaming),
                     burn_fires.in_set(GameSet::Presentation),
                     (find_wheels, roll_wheels, turn_wheels).chain().in_set(GameSet::Presentation),
@@ -250,6 +274,13 @@ pub struct Car {
     spent: bool,
 }
 
+impl Car {
+    /// Локомотив ли это: отладочные сцены ищут голову состава.
+    pub fn is_locomotive(&self) -> bool {
+        self.kind == CarKind::Locomotive
+    }
+}
+
 /// Сошедший вагон: свободное тело.
 #[derive(Component)]
 struct Wreck {
@@ -257,10 +288,15 @@ struct Wreck {
     /// Угловая скорость в осях вагона, рад/с.
     spin: Vec3,
     age: f32,
-    /// Когда взорваться, с от схода; у вагонов, которые не взрываются, — бесконечность.
+    /// Когда взорваться, с от схода; пока повода нет (вагон без горючего, цистерна в хвосте) —
+    /// бесконечность. Подбитая цистерна, удар о дно ямы ставят срок.
     due: f32,
     /// Взорвался ли уже: у локомотива и цистерны.
     exploded: bool,
+    /// Горит: разбитый, взорвавшийся или подбитый вагон. Сползший с путей хвост не горит.
+    burning: bool,
+    /// Первый вагон, ушедший в разрыв: взрыв схода — при ударе о яму, а не над ней.
+    crash: bool,
     /// Кто вызвал сход: на него записываются взрывы вагона.
     cause: Team,
     /// Пауза до следующего урона от кувыркания, с.
@@ -337,6 +373,27 @@ impl WreckStore {
         let shown = self.shown.get_mut(&oldest_coord)?;
         let at = shown.iter().position(|&(s, _)| s == oldest)?;
         Some(shown.remove(at).1)
+    }
+
+    /// Забывает остов, показанный сущностью `entity`: он снова падает и ляжет заново.
+    fn forget(&mut self, entity: Entity) {
+        let Some((&coord, at)) = self
+            .shown
+            .iter()
+            .find_map(|(c, list)| list.iter().position(|&(_, e)| e == entity).map(|at| (c, at)))
+        else {
+            return;
+        };
+        let Some(shown) = self.shown.get_mut(&coord) else {
+            return;
+        };
+        let (serial, _) = shown.remove(at);
+        if let Some(list) = self.records.get_mut(&coord) {
+            list.retain(|r| r.serial != serial);
+            if list.is_empty() {
+                self.records.remove(&coord);
+            }
+        }
     }
 
     /// Лежит ли остов на оси линии между параметрами `from` и `to`.
@@ -582,7 +639,7 @@ fn run_schedule(
     }
     let timer = schedule.timer.get_or_insert_with(|| {
         // Отладочная сцена поезда (`src/debug_shot.rs`): состав выходит сразу.
-        if std::env::var("SPACE_GUARD_SCENE").is_ok_and(|s| s == "train" || s == "derail") {
+        if std::env::var("SPACE_GUARD_SCENE").is_ok_and(|s| s == "train" || s.starts_with("derail")) {
             1.0
         } else {
             dice.range(SCHEDULE_DELAY.0, SCHEDULE_DELAY.1)
@@ -777,8 +834,8 @@ fn place_cars(
             let p = terrain.lines().point(train.line, s);
             Vec3::new(p.x, terrain.track_level(train.line, s) + 0.3, p.y)
         };
-        let f = bogie(front - train.dir * 1.5);
-        let b = bogie(back + train.dir * 1.5);
+        let f = bogie(front - train.dir * BOGIE_INSET);
+        let b = bogie(back + train.dir * BOGIE_INSET);
         let forward = (f - b).normalize_or(Vec3::Z);
         transform.translation = (f + b) * 0.5;
         transform.rotation = Quat::from_rotation_arc(Vec3::Z, forward);
@@ -1008,11 +1065,55 @@ fn car_destroyed(
     }
 }
 
-/// Сход с рельсов: разрушенное звено перед головой — весь состав; гибель вагона — он и все позади.
+/// Чем начался сход: вагон ушёл в разрыв пути или вагон подбит.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    Break,
+    Destroyed,
+}
+
+/// Первый от головы вагон, под тележкой которого порван путь вне невскрытого туннеля, и кто
+/// порвал. Голова сходит, дойдя до разрыва на [`HEAD_REACH`]; вагон в середине — когда разрыв под
+/// его колёсами: вагон, чьи тележки на целом пути, уезжает от воронки.
+#[allow(clippy::type_complexity)]
+fn broken_under(
+    terrain: &Terrain,
+    damage: &TrackDamage,
+    train: &Train,
+    cars: &Query<(&mut Car, &Transform, &GlobalTransform, Option<&OnTrack>)>,
+) -> Option<(usize, Team)> {
+    for (i, &entity) in train.cars.iter().enumerate() {
+        let Ok((car, _, _, Some(on))) = cars.get(entity) else {
+            continue;
+        };
+        let (front, back) = car_span(train, on, car.kind);
+        let bogies = [front - train.dir * BOGIE_INSET, back + train.dir * BOGIE_INSET];
+        let mut points: Vec<f32> = bogies
+            .iter()
+            .flat_map(|&b| [b - BOGIE_REACH, b, b + BOGIE_REACH])
+            .collect();
+        if i == 0 {
+            points.push(front + train.dir * HEAD_REACH);
+        }
+        for at in points {
+            if damage.is_broken(train.line, at) && !damage.in_tunnel(terrain, train.line, at) {
+                return Some((i, damage.broken_by(train.line, at).unwrap_or(Team::Neutral)));
+            }
+        }
+    }
+    None
+}
+
+/// Сход с рельсов: путь порван под вагоном (у головы — прямо перед ней) или вагон подбит — сходит
+/// он и все позади, передняя часть с локомотивом едет дальше.
+///
+/// Первые [`CRASH_CARS`] сошедших разбиваются и горят: ушедший в разрыв ныряет в яму и взрывается
+/// при ударе, подбитый подлетает. Вагоны позади без тяги сползают с путей и налетают на завал, не
+/// загораясь; цистерна среди них рвётся, только если её подбили или она сильно ударилась.
 ///
 /// Сход записывается на того, кто его вызвал: на порвавшего путь или на добившего вагон. Вагоны,
 /// которые в этот момент целиком в невскрытом туннеле, остаются в горе: они исчезают, а не
-/// выходят на её поверхность.
+/// выходят на её поверхность. Подбитый остов, уже сошедший с путей, загорается, а с горючим — рвётся.
 #[allow(clippy::too_many_arguments)]
 fn derail_trains(
     mut commands: Commands,
@@ -1025,45 +1126,52 @@ fn derail_trains(
     mut died: MessageReader<Died>,
     mut trains: Query<(Entity, &mut Train)>,
     mut cars: Query<(&mut Car, &Transform, &GlobalTransform, Option<&OnTrack>)>,
+    mut wrecks: Query<&mut Wreck>,
     mut explosions: MessageWriter<Explosion>,
     mut loot: MessageWriter<SpawnLoot>,
     mut derailed: MessageWriter<TrainDerailed>,
     mut debris: MessageWriter<SpawnDebris>,
     bank: Res<ModelBank>,
 ) {
-    let mut derails: Vec<(Entity, usize, Team)> = Vec::new();
+    let mut derails: Vec<(Entity, usize, Team, Lead)> = Vec::new();
     for death in died.read() {
         let Ok((mut car, _, global, on)) = cars.get_mut(death.entity) else {
             continue;
         };
         let on_train = on.map(|on| on.train);
+        let kind = car.kind;
         car_destroyed(&mut car, global.translation(), death.killer, survival.0, &mut dice, &mut alarm, &mut loot);
+        if let Ok(mut wreck) = wrecks.get_mut(death.entity) {
+            wreck.burning = true;
+            if matches!(kind, CarKind::Locomotive | CarKind::Tank) {
+                wreck.due = wreck.due.min(wreck.age + DESTROYED_DELAY);
+            }
+        }
         if let Some(train_entity) = on_train
             && let Ok((_, train)) = trains.get(train_entity)
             && let Some(index) = train.cars.iter().position(|&c| c == death.entity)
         {
-            derails.push((train_entity, index, death.killer));
+            derails.push((train_entity, index, death.killer, Lead::Destroyed));
         }
     }
     for (entity, train) in &trains {
-        let ahead = train.head + train.dir * TRAIN_SPEED * 0.2;
-        let blocked = damage.is_broken(train.line, ahead) && !damage.in_tunnel(&terrain, train.line, ahead);
-        if blocked {
-            let cause = damage.broken_by(train.line, ahead).unwrap_or(Team::Neutral);
-            derails.push((entity, 0, cause));
+        if let Some((index, cause)) = broken_under(&terrain, &damage, &train, &cars) {
+            derails.push((entity, index, cause, Lead::Break));
         }
     }
-    for (entity, from, cause) in derails {
+    for (entity, from, cause, lead) in derails {
         let Ok((_, mut train)) = trains.get_mut(entity) else {
             continue;
         };
         if from >= train.cars.len() {
             continue;
         }
+        info!(
+            "Поезд сходит с вагона {from} из {}: {}",
+            train.cars.len(),
+            if lead == Lead::Break { "разрыв пути" } else { "вагон подбит" }
+        );
         let fallen: Vec<Entity> = train.cars.split_off(from);
-        let tangent = terrain.lines().tangent(train.line, train.head) * train.dir;
-        let forward = Vec3::new(tangent.x, 0.0, tangent.y);
-        let side = forward.cross(Vec3::Y);
         let mut first = true;
         let mut tanks = 0;
         for (j, car_entity) in fallen.into_iter().enumerate() {
@@ -1078,35 +1186,64 @@ fn derail_trains(
             }
             if first {
                 first = false;
-                explosions.write(Explosion {
-                    position: transform.translation,
-                    radius: DERAIL_BLAST.0,
-                    power: DERAIL_BLAST.1,
-                    source_team: cause,
-                    by: None,
-                });
+                // Подбитый вагон рвётся сразу; ушедший в разрыв — когда ударится о яму.
+                if lead == Lead::Destroyed {
+                    explosions.write(Explosion {
+                        position: transform.translation,
+                        radius: DERAIL_BLAST.0,
+                        power: DERAIL_BLAST.1,
+                        source_team: cause,
+                        by: None,
+                    });
+                }
                 derailed.write(TrainDerailed {
                     position: transform.translation,
                     cause,
                 });
             }
-            // При сходе с кузова срывает обшивку.
-            burst_car(&mut debris, &bank, car.kind, transform, 4, 6.0, 0);
-            // Цистерны состава рвутся по очереди, а не в одном кадре.
+            let crash = j < CRASH_CARS;
+            if crash {
+                // При сходе с кузова срывает обшивку.
+                burst_car(&mut debris, &bank, car.kind, transform, 4, 6.0, 0);
+            }
             let due = match car.kind {
+                CarKind::Locomotive if lead == Lead::Destroyed => DESTROYED_DELAY,
                 CarKind::Locomotive => LOCO_DELAY,
-                CarKind::Tank => {
+                CarKind::Tank if j == 0 && lead == Lead::Destroyed => DESTROYED_DELAY,
+                // Цистерны разбитой головы рвутся по очереди, а не в одном кадре.
+                CarKind::Tank if crash => {
                     tanks += 1;
                     TANK_DELAY + (tanks - 1) as f32 * TANK_STAGGER
                 }
                 _ => f32::MAX,
             };
-            // Хореография: гармошка — бок чередуется, разворот, у каждого второго — переворот.
+            let forward = (transform.rotation * Vec3::Z).with_y(0.0).normalize_or(Vec3::Z);
+            let side = forward.cross(Vec3::Y);
+            // Хореография: бок чередуется, разбитые разворачивает и переворачивает, хвост сползает.
             let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
-            let speed = TRAIN_SPEED * (1.0 - 0.04 * j as f32).max(0.5);
-            let velocity = forward * speed + side * sign * dice.range(2.0, 5.0) + Vec3::Y * dice.range(1.5, 4.0);
-            let roll = if j % 2 == 1 { sign * dice.range(1.8, 3.4) } else { sign * dice.range(0.0, 0.6) };
-            let spin = Vec3::new(dice.range(-0.4, 0.4), sign * dice.range(1.0, 3.0), roll);
+            let (velocity, spin) = match (j, lead) {
+                // Ушёл в разрыв: по инерции вперёд и вниз, носом в яму.
+                (0, Lead::Break) => (
+                    forward * TRAIN_SPEED * 0.8 + side * sign * dice.range(0.0, 1.0),
+                    Vec3::new(dice.range(0.5, 1.0), sign * dice.range(0.2, 0.8), sign * dice.range(0.0, 0.4)),
+                ),
+                // Подбит: взрыв подбрасывает и переворачивает.
+                (0, Lead::Destroyed) => (
+                    forward * TRAIN_SPEED * 0.6 + side * sign * dice.range(2.0, 5.0) + Vec3::Y * dice.range(2.0, 5.0),
+                    Vec3::new(dice.range(-0.4, 0.4), sign * dice.range(1.0, 3.0), sign * dice.range(1.8, 3.4)),
+                ),
+                // Следующий налетает на разбитый и уходит вбок гармошкой.
+                (1, _) => (
+                    forward * TRAIN_SPEED * 0.75 + side * sign * dice.range(2.0, 4.0) + Vec3::Y * dice.range(0.5, 2.0),
+                    Vec3::new(dice.range(-0.3, 0.3), sign * dice.range(1.0, 2.5), sign * dice.range(0.0, 0.8)),
+                ),
+                // Хвост без тяги: сползает с путей, тормозит о землю и налетает на завал.
+                _ => (
+                    forward * TRAIN_SPEED * (0.65 - 0.04 * (j - CRASH_CARS) as f32).max(0.35)
+                        + side * sign * dice.range(0.5, 1.5),
+                    Vec3::new(0.0, sign * dice.range(0.3, 1.0), 0.0),
+                ),
+            };
             commands
                 .entity(car_entity)
                 .remove::<OnTrack>()
@@ -1116,7 +1253,9 @@ fn derail_trains(
                         spin,
                         age: 0.0,
                         due,
-                        exploded: !matches!(car.kind, CarKind::Locomotive | CarKind::Tank),
+                        exploded: false,
+                        burning: crash,
+                        crash: j == 0 && lead == Lead::Break,
                         cause,
                         hit_cooldown: 0.0,
                         still: 0.0,
@@ -1149,6 +1288,34 @@ fn corners(transform: &Transform, kind: CarKind) -> [Vec3; 8] {
     out
 }
 
+/// Опрокидывание на опоре: центр тяжести вне середины углов, касающихся рельефа, — сила тяжести
+/// поворачивает вагон вокруг опоры. Так вагон, повисший углом на краю ямы, сваливается в неё, а
+/// лежащий концами на обоих краях остаётся мостом.
+fn tip_over(terrain: &Terrain, transform: &mut Transform, wreck: &mut Wreck, kind: CarKind, dt: f32) {
+    let (length, height) = kind.size();
+    let mut support = Vec3::ZERO;
+    let mut count = 0.0;
+    for c in corners(transform, kind) {
+        let depth = terrain.height_at(c.x, c.z) - c.y;
+        if depth > -CONTACT && depth <= WALL_STEP {
+            support += c;
+            count += 1.0;
+        }
+    }
+    if count == 0.0 {
+        return;
+    }
+    let center = transform.transform_point(Vec3::Y * height * 0.5);
+    let lever = (center - support / count).with_y(0.0);
+    if lever.length() < TIP_DEAD_ZONE {
+        return;
+    }
+    // Момент силы тяжести r × (0, −g, 0) делится на момент инерции бруса вокруг опоры.
+    let inertia = (length * length + height * height) / 12.0 + lever.length_squared();
+    let accel = Vec3::new(lever.z, 0.0, -lever.x) * GRAVITY / inertia;
+    wreck.spin += transform.rotation.inverse() * accel * dt;
+}
+
 /// Свободные вагоны: гравитация, трение о рельеф по углам кузова, расталкивание, взрывы.
 ///
 /// Угол, ушедший под рельеф глубже [`WALL_STEP`], упёрся в стену — склон горы у портала или
@@ -1174,13 +1341,15 @@ fn move_wrecks(
     };
     for (entity, car, mut transform, mut wreck) in &mut wrecks {
         wreck.age += dt;
-        wreck.velocity.y -= 25.0 * dt;
+        wreck.velocity.y -= GRAVITY * dt;
         let before = transform.translation;
         transform.translation += wreck.velocity * dt;
         let spin = wreck.spin;
         transform.rotation = (transform.rotation * Quat::from_scaled_axis(spin * dt)).normalize();
         // Стена: шаг по плану отменяется, скорость вдоль плана гасится с отскоком.
+        let mut impact = 0.0_f32;
         if depths(&transform, car.kind).iter().any(|&d| d > WALL_STEP) {
+            impact = wreck.velocity.with_y(0.0).length();
             transform.translation.x = before.x;
             transform.translation.z = before.z;
             wreck.velocity.x *= -0.2;
@@ -1196,22 +1365,38 @@ fn move_wrecks(
         let lift = depths.iter().copied().filter(|&d| d <= WALL_STEP).fold(f32::MIN, f32::max);
         if lift > 0.0 {
             transform.translation.y += lift;
-            let impact = -wreck.velocity.y;
-            if impact > 0.0 {
-                wreck.velocity.y = impact * 0.15;
+            let fall = -wreck.velocity.y;
+            if fall > 0.0 {
+                wreck.velocity.y = fall * 0.15;
+                impact = impact.max(fall);
             }
             let friction = (1.0 - 2.2 * dt).max(0.0);
             wreck.velocity.x *= friction;
             wreck.velocity.z *= friction;
             wreck.spin *= (1.0 - 2.5 * dt).max(0.0);
-            // Цистерна рвётся при сильном ударе о землю — в свою очередь, не раньше.
-            if car.kind == CarKind::Tank && impact > 6.0 && !wreck.exploded {
-                wreck.due = wreck.due.min(wreck.age);
-            }
+            tip_over(&terrain, &mut transform, &mut wreck, car.kind, dt);
+        }
+        let hard = impact > HARD_IMPACT;
+        // Локомотив и цистерна рвутся при сильном ударе — в свою очередь, не раньше.
+        if hard && matches!(car.kind, CarKind::Locomotive | CarKind::Tank) && !wreck.exploded {
+            wreck.due = wreck.due.min(wreck.age);
+            wreck.burning = true;
+        }
+        // Ушедший в разрыв вагон бьётся о яму: взрыв схода там, где он упал.
+        if wreck.crash && (hard || wreck.age >= CRASH_BLAST_LIMIT) {
+            wreck.crash = false;
+            explosions.write(Explosion {
+                position: transform.translation,
+                radius: DERAIL_BLAST.0,
+                power: DERAIL_BLAST.1,
+                source_team: wreck.cause,
+                by: None,
+            });
         }
         // Взрывы вагонов разнесены по времени: не чаще одного за BLAST_GAP.
         if !wreck.exploded && wreck.age >= wreck.due && *blast_wait <= 0.0 {
             wreck.exploded = true;
+            wreck.burning = true;
             *blast_wait = BLAST_GAP;
             let (radius, power) = if car.kind == CarKind::Tank { TANK_BLAST } else { LOCO_BLAST };
             explosions.write(Explosion {
@@ -1235,8 +1420,8 @@ fn move_wrecks(
             );
             burst_car(&mut breaker.debris, &bank, car.kind, &transform, 8, 9.0, 2);
         }
-        // Вагон загорается сразу после схода: свет, огонь и дым из кузова.
-        if !wreck.lit {
+        // Разбитый вагон загорается: свет, огонь и дым из кузова.
+        if wreck.burning && !wreck.lit {
             wreck.lit = true;
             let height = car.kind.size().1;
             commands.spawn((
@@ -1349,7 +1534,7 @@ fn settle_wrecks(
         } else {
             wreck.still = 0.0;
         }
-        if wreck.still < 0.5 || wreck.age < 1.5 || !wreck.exploded {
+        if wreck.still < 0.5 || wreck.age < 1.5 || (!wreck.exploded && wreck.due < f32::MAX) {
             continue;
         }
         car_destroyed(&mut car, transform.translation, wreck.cause, survival.0, &mut dice, &mut alarm, &mut loot);
@@ -1373,6 +1558,37 @@ fn settle_wrecks(
                 shape: Shape::Rect(car_footprint(transform, car.kind)),
                 top,
             });
+    }
+}
+
+/// Под остовом вырыли воронку: он снова падает свободным телом и ляжет заново, а не висит над ямой.
+fn wake_wrecks(
+    mut commands: Commands,
+    mut changed: MessageReader<TerrainChanged>,
+    mut store: ResMut<WreckStore>,
+    wrecks: Query<(Entity, &Car, &Transform), (With<Obstacle>, Without<Wreck>, Without<OnTrack>)>,
+) {
+    for change in changed.read() {
+        let center = Vec2::new(change.center.x, change.center.z);
+        for (entity, car, transform) in &wrecks {
+            if car_footprint(transform, car.kind).distance(center) > change.radius {
+                continue;
+            }
+            store.forget(entity);
+            commands.entity(entity).remove::<Obstacle>().insert(Wreck {
+                velocity: Vec3::ZERO,
+                spin: Vec3::ZERO,
+                age: 0.0,
+                due: f32::MAX,
+                exploded: true,
+                burning: false,
+                crash: false,
+                cause: Team::Neutral,
+                hit_cooldown: 0.0,
+                still: 0.0,
+                lit: true,
+            });
+        }
     }
 }
 
