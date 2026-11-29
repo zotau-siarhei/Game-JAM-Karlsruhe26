@@ -46,8 +46,12 @@ impl Plugin for ObstaclesPlugin {
                 // До ввода и прицела стиком, в любом состоянии: машины, жители, пули и прицел
                 // этого кадра обходят свежую сетку, а трава в меню видит дома нового мира.
                 index_obstacles.after(GameSet::Reset).before(GameSet::Input),
-                // После того как машины сдвинулись в этом кадре.
-                ram_obstacles.after(vehicle::move_ground_vehicles).in_set(GameSet::Simulation),
+                // После того как машины сдвинулись в этом кадре. И у клиента: свой луноход
+                // проезжает сквозь сбитое, а разрушение присылает хост.
+                ram_obstacles
+                    .after(vehicle::move_ground_vehicles)
+                    .before(push_vehicles_out)
+                    .in_set(GameSet::SimulationShared),
                 // И у клиента сетевой игры: свой луноход выталкивает владелец.
                 push_vehicles_out.in_set(GameSet::SimulationShared),
             ),
@@ -312,15 +316,31 @@ pub struct Rammed {
 ///
 /// Сбитое препятствие сразу перестаёт быть стеной, но немного сносит луноход и чуть
 /// поворачивает его от себя: крупное — сильнее.
+///
+/// В сетевой игре луноход ведёт владелец: клиент сбивает своим луноходом сам (снос, поворот,
+/// «бонк», препятствие больше не стена), а урон и разрушение — дело хоста, он увидит луноход
+/// клиента внутри препятствия. Луноход клиента хост не сносит: это уже сделал владелец, а сдвиг
+/// хоста ушёл бы ему поправкой, и луноход дёргался бы. Иначе у клиента деревья и дома были
+/// стенами: он скользил вдоль них, а хост, получая точку после выталкивания, их не сбивал.
+#[allow(clippy::too_many_arguments)]
 fn ram_obstacles(
     mut commands: Commands,
-    mut rovers: Query<(&mut Transform, &mut RoverMotion, Option<&Collider>), With<Rover>>,
+    role: Option<Res<crate::netplay::NetRole>>,
+    mut rovers: Query<
+        (&mut Transform, &mut RoverMotion, Option<&Collider>, Has<crate::netplay::NetDriven>),
+        With<Rover>,
+    >,
     grid: Res<ObstacleGrid>,
     obstacles: Query<(Entity, &Obstacle, &Health), Without<Enemy>>,
     mut damages: MessageWriter<Damage>,
     mut rammed: MessageWriter<Rammed>,
 ) {
-    for (mut transform, mut motion, collider) in &mut rovers {
+    let authority = role.is_none_or(|role| role.authority());
+    for (mut transform, mut motion, collider, driven) in &mut rovers {
+        // У клиента чужие луноходы приходят снимками: сбивает за них хост.
+        if driven && !authority {
+            continue;
+        }
         let radius = collider.map_or(DEFAULT_VEHICLE_RADIUS, |c| c.radius);
         let mut p = Vec2::new(transform.translation.x, transform.translation.z);
         let near: Vec<Entity> = grid.near(p, radius).collect();
@@ -336,14 +356,16 @@ fn ram_obstacles(
                 continue;
             };
             // Доля выталкивания и поворот от препятствия растут с его размером.
-            let weight = (0.1 + 0.06 * r).min(0.5);
-            p += push * weight;
-            if let Some(away) = push.try_normalize() {
-                let wanted = (-away.x).atan2(-away.y);
-                let diff = (wanted - motion.heading + PI).rem_euclid(TAU) - PI;
-                motion.heading += diff.clamp(-1.0, 1.0) * weight * 0.4;
+            if !driven {
+                let weight = (0.1 + 0.06 * r).min(0.5);
+                p += push * weight;
+                if let Some(away) = push.try_normalize() {
+                    let wanted = (-away.x).atan2(-away.y);
+                    let diff = (wanted - motion.heading + PI).rem_euclid(TAU) - PI;
+                    motion.heading += diff.clamp(-1.0, 1.0) * weight * 0.4;
+                }
+                motion.speed *= 1.0 - weight * 0.5;
             }
-            motion.speed *= 1.0 - weight * 0.5;
             commands
                 .entity(entity)
                 .try_remove::<Obstacle>()
@@ -351,11 +373,13 @@ fn ram_obstacles(
                     crate::props::PropBlastFrom(transform.translation),
                     crate::buildings::BlastFrom(transform.translation),
                 ));
-            damages.write(Damage {
-                target: entity,
-                amount: health.current + 1.0,
-                source_team: Team::Player,
-            });
+            if authority {
+                damages.write(Damage {
+                    target: entity,
+                    amount: health.current + 1.0,
+                    source_team: Team::Player,
+                });
+            }
             rammed.write(Rammed {
                 position: Vec3::new(center.x, transform.translation.y, center.y),
                 radius: r,
@@ -408,6 +432,66 @@ mod tests {
             yaw: 0.3,
             half: Vec2::new(2.5, 6.0),
         })
+    }
+
+    fn ram_app(role: crate::netplay::NetRole) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.insert_resource(role)
+            .init_resource::<ObstacleGrid>()
+            .add_message::<Damage>()
+            .add_message::<Rammed>()
+            .add_systems(Update, (index_obstacles, ram_obstacles).chain());
+        let tree = app
+            .world_mut()
+            .spawn((
+                Obstacle { shape: Shape::Circle { center: Vec2::ZERO, radius: 0.5 }, top: 6.0 },
+                Health::new(10.0),
+            ))
+            .id();
+        let rover = app
+            .world_mut()
+            .spawn((
+                Rover,
+                Transform::from_xyz(1.5, 0.0, 0.0),
+                RoverMotion { speed: 10.0, heading: std::f32::consts::FRAC_PI_2, up: Vec3::Y },
+                Collider { radius: 2.0 },
+            ))
+            .id();
+        (app, tree, rover)
+    }
+
+    fn damage_count(app: &mut App) -> usize {
+        app.world_mut().resource_mut::<Messages<Damage>>().drain().count()
+    }
+
+    #[test]
+    fn клиент_проезжает_сквозь_сбитое_а_урон_шлёт_хост() {
+        let (mut app, tree, rover) = ram_app(crate::netplay::NetRole::Client);
+        app.update();
+        // Свой луноход клиента сбил дерево: стеной оно больше не держит, скорость упала.
+        assert!(app.world().get::<Obstacle>(tree).is_none());
+        assert!(app.world().get::<RoverMotion>(rover).unwrap().speed < 10.0);
+        assert_eq!(damage_count(&mut app), 0, "урон клиент не считает");
+    }
+
+    #[test]
+    fn хост_сбивает_за_клиента_не_сдвигая_его_луноход() {
+        let (mut app, tree, rover) = ram_app(crate::netplay::NetRole::Host);
+        app.world_mut().entity_mut(rover).insert(crate::netplay::NetDriven);
+        app.update();
+        assert!(app.world().get::<Obstacle>(tree).is_none());
+        assert_eq!(damage_count(&mut app), 1);
+        // Луноход клиента ведёт владелец: хост его не сносит и не тормозит.
+        assert_eq!(app.world().get::<Transform>(rover).unwrap().translation.x, 1.5);
+        assert_eq!(app.world().get::<RoverMotion>(rover).unwrap().speed, 10.0);
+    }
+
+    #[test]
+    fn у_клиента_чужой_луноход_не_сбивает() {
+        let (mut app, tree, rover) = ram_app(crate::netplay::NetRole::Client);
+        app.world_mut().entity_mut(rover).insert(crate::netplay::NetDriven);
+        app.update();
+        assert!(app.world().get::<Obstacle>(tree).is_some());
     }
 
     #[test]
