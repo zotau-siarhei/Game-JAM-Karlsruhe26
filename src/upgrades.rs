@@ -182,18 +182,18 @@ fn apply_picked(
 pub fn title(weapon: CurrentWeapon, level: u8) -> &'static str {
     use CurrentWeapon::*;
     match (weapon, level) {
-        (MachineGun, 2) => "ДВОЙНОЙ ПУЛЕМЁТ!",
-        (MachineGun, _) => "ТЯЖЁЛЫЕ ПУЛИ!",
-        (Mortar, 2) => "ТЯЖЁЛЫЙ СНАРЯД!",
-        (Mortar, _) => "КАССЕТНАЯ МОРТИРА!",
-        (Rockets, 2) => "СПАРЕННЫЕ РАКЕТЫ!",
-        (Rockets, _) => "ТЕРМОБАРИЧЕСКИЕ РАКЕТЫ!",
-        (HomingRockets, 2) => "БОЛЬШОЙ ЗАЛП!",
-        (HomingRockets, _) => "ТЯЖЁЛЫЕ БОЕГОЛОВКИ!",
-        (Laser, 2) => "ДАЛЬНИЙ ЛУЧ!",
-        (Laser, _) => "ВЗРЫВНОЙ ЛУЧ!",
-        (Airstrike, 2) => "КОВРОВАЯ БОМБЁЖКА!",
-        (Airstrike, _) => "ДВА САМОЛЁТА!",
+        (MachineGun, 2) => "TWIN GUNS!",
+        (MachineGun, _) => "HEAVY ROUNDS!",
+        (Mortar, 2) => "HEAVY SHELLS!",
+        (Mortar, _) => "RAPID MORTAR!",
+        (Rockets, 2) => "TWIN ROCKETS!",
+        (Rockets, _) => "THERMOBARIC ROCKETS!",
+        (HomingRockets, 2) => "BIG SALVO!",
+        (HomingRockets, _) => "HEAVY WARHEADS!",
+        (Laser, 2) => "LONG BEAM!",
+        (Laser, _) => "BLAST BEAM!",
+        (Airstrike, 2) => "CARPET BOMBING!",
+        (Airstrike, _) => "TWIN BOMBERS!",
     }
 }
 
@@ -224,6 +224,8 @@ pub struct MortarLevel {
     pub power: f32,
     /// Суббоеприпасов кассеты вокруг основного взрыва.
     pub cluster: u8,
+    /// Перезарядка, с: на третьем уровне мортира стреляет втрое чаще.
+    pub reload: f32,
 }
 
 /// Суббоеприпас кассеты: радиус, мощность и разброс от точки взрыва, м.
@@ -233,9 +235,15 @@ pub const CLUSTER_SPREAD: (f32, f32) = (3.0, 6.0);
 
 pub fn mortar(level: u8) -> MortarLevel {
     match level {
-        1 => MortarLevel { radius: crate::mortar::EXPLOSION_RADIUS, power: crate::mortar::EXPLOSION_POWER, cluster: 0 },
-        2 => MortarLevel { radius: 8.5, power: 1.8, cluster: 0 },
-        _ => MortarLevel { radius: 8.5, power: 1.8, cluster: 4 },
+        1 => MortarLevel {
+            radius: crate::mortar::EXPLOSION_RADIUS,
+            power: crate::mortar::EXPLOSION_POWER,
+            cluster: 0,
+            reload: crate::mortar::RELOAD_TIME,
+        },
+        // Второй — тяжёлый снаряд: больше урон и разрушение. Третий — тот же снаряд втрое чаще.
+        2 => MortarLevel { radius: 8.5, power: 1.8, cluster: 0, reload: crate::mortar::RELOAD_TIME },
+        _ => MortarLevel { radius: 8.5, power: 1.8, cluster: 0, reload: 0.35 },
     }
 }
 
@@ -382,7 +390,10 @@ mod tests {
     fn every_level_is_stronger_than_the_previous_one() {
         for l in 1..MAX_LEVEL {
             let (a, b) = (mortar(l), mortar(l + 1));
-            assert!(b.radius * b.power >= a.radius * a.power && (b.radius > a.radius || b.cluster > a.cluster));
+            assert!(
+                b.radius * b.power / b.reload >= a.radius * a.power / a.reload
+                    && (b.radius > a.radius || b.cluster > a.cluster || b.reload < a.reload)
+            );
             let (a, b) = (rockets(l), rockets(l + 1));
             assert!(
                 b.per_shot as f32 * b.warhead.radius * b.warhead.power

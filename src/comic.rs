@@ -171,7 +171,7 @@ fn upgrade_captions(mut commands: Commands, mut upgraded: MessageReader<WeaponUp
     for u in upgraded.read() {
         let (text, position) = match *u {
             WeaponUpgraded::Level { weapon, level, position, .. } => (upgrades::title(weapon, level), position),
-            WeaponUpgraded::Refill { position, .. } => ("ПОЛНЫЙ БОЕЗАПАС!", position),
+            WeaponUpgraded::Refill { position, .. } => ("FULL AMMO!", position),
         };
         spawn_caption(&mut commands, text, UPGRADE_COLOR, position + Vec3::Y * 3.0, 0.0, UPGRADE_LIFETIME, 52.0);
     }

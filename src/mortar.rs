@@ -29,7 +29,7 @@ pub const FLIGHT_TIME: f32 = 1.2;
 const GRAVITY: f32 = 60.0;
 
 /// Перезарядка мортиры, с.
-const RELOAD_TIME: f32 = 1.0;
+pub const RELOAD_TIME: f32 = 1.0;
 
 /// Первые доли секунды снаряд не взрывается: на крутом склоне ствол бывает у самой земли, с.
 const ARM_TIME: f32 = 0.1;
@@ -141,11 +141,12 @@ pub struct Mortar {
 }
 
 impl Mortar {
-    /// Отсчитывает перезарядку и решает, стреляет ли мортира в этом кадре при нажатом спуске.
-    fn try_fire(&mut self, dt: f32, trigger: bool) -> bool {
+    /// Отсчитывает перезарядку и решает, стреляет ли мортира в этом кадре при нажатом спуске;
+    /// `reload` — перезарядка уровня мортиры.
+    fn try_fire(&mut self, dt: f32, trigger: bool, reload: f32) -> bool {
         self.cooldown = (self.cooldown - dt).max(0.0);
         if trigger && self.cooldown <= 0.0 {
-            self.cooldown = RELOAD_TIME;
+            self.cooldown = reload;
             true
         } else {
             false
@@ -301,12 +302,12 @@ fn fire(
             && *weapon == CurrentWeapon::Mortar
             && inventory.usable(CurrentWeapon::Mortar)
             && !health.is_dead();
-        if !mortar.try_fire(time.delta_secs(), trigger) {
+        let level = upgrades::mortar(levels.level(CurrentWeapon::Mortar));
+        if !mortar.try_fire(time.delta_secs(), trigger, level.reload) {
             continue;
         }
         inventory.spend(CurrentWeapon::Mortar);
         let muzzle = rover.transform_point(MUZZLE_OFFSET);
-        let level = upgrades::mortar(levels.level(CurrentWeapon::Mortar));
         shots.write(FireShell {
             origin: muzzle,
             target: input.aim,
@@ -562,11 +563,11 @@ mod tests {
         let mut mortar = Mortar::default();
         let dt = 1.0 / 60.0;
         // Кнопка зажата 3,5 с: выстрел сразу и затем раз в секунду.
-        let shots = (0..210).filter(|_| mortar.try_fire(dt, true)).count();
+        let shots = (0..210).filter(|_| mortar.try_fire(dt, true, RELOAD_TIME)).count();
         assert_eq!(shots, 4);
         // Кнопка отпущена: перезарядка дошла, следующий клик стреляет сразу.
-        mortar.try_fire(1.0, false);
-        assert!(mortar.try_fire(dt, true));
-        assert!(!mortar.try_fire(dt, true));
+        mortar.try_fire(1.0, false, RELOAD_TIME);
+        assert!(mortar.try_fire(dt, true, RELOAD_TIME));
+        assert!(!mortar.try_fire(dt, true, RELOAD_TIME));
     }
 }

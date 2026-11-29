@@ -20,9 +20,9 @@
 //! - `SPACE_GUARD_SCENE=weapons` — оружие `SPACE_GUARD_WEAPON` (mg, mortar, rockets, homing, laser,
 //!   airstrike) уровня `SPACE_GUARD_LEVEL` (1–3) стреляет вперёд на 18 м каждые 0,7 с с 3-й секунды:
 //!   посмотреть оружие по уровням (`upgrades`). Авиаудар подтверждается следующим нажатием.
-//! - `SPACE_GUARD_SCENE=wheel` — на 2-й секунде забега у лунохода ракеты (последняя порция), залп
-//!   и пустой лазер, выбраны ракеты, открыто колесо оружия с сектором залпа под курсором
-//!   (`weapon_wheel`).
+//! - `SPACE_GUARD_SCENE=wheel` — на 2-й секунде забега у лунохода ракеты второго уровня (последняя
+//!   порция), мортира третьего, залп и пустой лазер, выбраны ракеты; с `SPACE_GUARD_WHEEL=open`
+//!   открыто колесо оружия с сектором залпа под курсором (`weapon_wheel`).
 //! - `SPACE_GUARD_SCENE=gadflies` — на 2-й секунде забега у лунохода появляются два дрона-овода:
 //!   кружат, по очереди разгоняют ядро и бросаются (`interceptor::Gadfly`).
 //! - `SPACE_GUARD_SCENE=lava` — через 2 с забега в 14 м перед луноходом раз в 1,5 с бьёт
@@ -405,7 +405,7 @@ fn stage_wheel(
     state: Res<State<GameState>>,
     mut wheel: ResMut<crate::weapon_wheel::Wheel>,
     mut local: Query<
-        (&mut crate::arsenal::Inventory, &mut crate::weapons::CurrentWeapon),
+        (&mut crate::arsenal::Inventory, &mut crate::weapons::CurrentWeapon, &mut crate::upgrades::WeaponLevels),
         With<crate::player::LocalPlayer>,
     >,
     mut since: Local<Option<f32>>,
@@ -419,15 +419,19 @@ fn stage_wheel(
     if now - *since.get_or_insert(now) < 2.0 {
         return;
     }
-    let Ok((mut inventory, mut weapon)) = local.single_mut() else {
+    let Ok((mut inventory, mut weapon, mut levels)) = local.single_mut() else {
         return;
     };
     *done = true;
+    levels.set(W::Rockets, 2);
+    levels.set(W::Mortar, 3);
     inventory.add(W::Rockets, 7);
     inventory.add(W::HomingRockets, 6);
     inventory.add(W::Laser, 0);
     *weapon = W::Rockets;
-    wheel.show(W::HomingRockets);
+    if std::env::var("SPACE_GUARD_WHEEL").is_ok_and(|v| v == "open") {
+        wheel.show(W::HomingRockets);
+    }
 }
 
 /// Сцена `airstrike`: авиаудар в руки и открытое наведение.

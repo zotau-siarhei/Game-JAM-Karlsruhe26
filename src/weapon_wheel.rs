@@ -1,14 +1,16 @@
-//! Колесо оружия и карточка текущего оружия.
+//! Колесо оружия и карточка оружия.
 //!
-//! Карточка внизу по центру: значок, боезапас «47 / 150», название, уровень золотыми шевронами
-//! и строка остального оружия со своим боезапасом. Последняя порция (не больше ящика) красная,
-//! пустое — «EMPTY».
+//! Карточка внизу по центру (правый нижний угол на телефоне — стик прицела):
+//! строка текущего оружия (название цветом оружия, «LV 2», боезапас «47 / 150») и ряд плиток всех
+//! шести видов с постоянными местами. Текущее — в рамке своего цвета, пустое и ещё не найденное —
+//! серое, уровень выше первого — золотой номер в углу плитки. Последняя порция (не больше ящика)
+//! красная. Касание плитки выбирает оружие.
 //!
-//! Колесо открывается удержанием Q или L1 (короткое нажатие L1 — предыдущее оружие), на касаниях —
-//! касанием карточки. Сектор выбирает мышь (от центра экрана), правый стик или касание сектора;
-//! отпустил клавишу, щёлкнул левой кнопкой или коснулся — выбрано. Правая кнопка закрывает без
-//! выбора. Пока колесо открыто, оружие не стреляет, а в одиночной игре время идёт втрое медленнее
-//! (в команде время не трогается). Цифры 1–6 и колесо мыши работают как прежде (`arsenal`).
+//! Колесо открывается удержанием Q или L1 (короткое нажатие L1 — предыдущее оружие). Сектор
+//! выбирают мышь (от центра экрана) или правый стик; отпустил клавишу или щёлкнул левой кнопкой —
+//! выбрано. Правая кнопка закрывает без выбора. Пока колесо открыто, оружие не стреляет, а в
+//! одиночной игре время идёт втрое медленнее (в команде время не трогается). Цифры 1–6 и колесо
+//! мыши работают как прежде (`arsenal`).
 //!
 //! Значки — `assets/ui/weapons/*.png`, белые силуэты (делает `scripts/weapon_icons.sh`), цвет даёт
 //! игра.
@@ -22,7 +24,7 @@ use crate::arsenal::{Inventory, WeaponDenied, spec};
 use crate::frame::GameSet;
 use crate::player::{InputWrite, LocalPlayer, PlayerCount, PlayerInput};
 use crate::run::GameState;
-use crate::upgrades::{MAX_LEVEL, WeaponLevels, WeaponUpgraded};
+use crate::upgrades::{WeaponLevels, WeaponUpgraded};
 use crate::weapons::CurrentWeapon;
 
 /// Дольше этого L1 держится — открывается колесо, короче — шаг к предыдущему оружию, с.
@@ -42,6 +44,9 @@ const DISC: f32 = 440.0;
 const RING: f32 = 155.0;
 /// Сторона сектора.
 const SLOT: f32 = 116.0;
+/// Ширина плитки оружия в карточке и промежуток между плитками, точки интерфейса.
+const TILE: f32 = 46.0;
+const TILE_GAP: f32 = 4.0;
 
 /// Сколько вспыхивает карточка при новом оружии и улучшении, с.
 const FLASH_SECONDS: f32 = 1.2;
@@ -132,12 +137,6 @@ fn icon_path(weapon: CurrentWeapon) -> &'static str {
         CurrentWeapon::Laser => "ui/weapons/laser.png",
         CurrentWeapon::Airstrike => "ui/weapons/airstrike.png",
     }
-}
-
-/// Уровень шевронами: «▲▲» и бледные до третьего.
-fn chevrons(level: u8) -> (String, String) {
-    let level = level.min(MAX_LEVEL);
-    ("▲".repeat(level as usize), "▲".repeat((MAX_LEVEL - level) as usize))
 }
 
 /// Последняя порция: зарядов не больше, чем даёт ящик.
@@ -299,26 +298,28 @@ impl Icons {
 /// Корень карточки.
 #[derive(Component)]
 struct CardRoot;
-/// Карточка: рамка цвета оружия.
+/// Карточка: подложка, вспыхивает при новом оружии и улучшении.
 #[derive(Component)]
 struct Card;
-#[derive(Component)]
-struct CardIcon;
-#[derive(Component)]
-struct CardCount;
-#[derive(Component)]
-struct CardLimit;
+/// Название текущего оружия.
 #[derive(Component)]
 struct CardName;
+/// Уровень текущего оружия: «LV 2».
 #[derive(Component)]
 struct CardLevel;
+/// Боезапас текущего оружия: «47 / 150».
 #[derive(Component)]
-struct CardLevelOff;
-/// Остальное оружие в строке карточки.
+struct CardCount;
+/// Плитка оружия в ряду карточки.
 #[derive(Component)]
-struct Mini(CurrentWeapon);
+struct Tile(CurrentWeapon);
 #[derive(Component)]
-struct MiniAmmo(CurrentWeapon);
+struct TileIcon(CurrentWeapon);
+#[derive(Component)]
+struct TileAmmo(CurrentWeapon);
+/// Значок уровня на плитке: «2», «3»; на первом уровне скрыт.
+#[derive(Component)]
+struct TileLevel(CurrentWeapon);
 
 /// Корень колеса.
 #[derive(Component)]
@@ -349,7 +350,7 @@ fn text(value: &str, size: f32, color: Color) -> impl Bundle {
 fn spawn_ui(mut commands: Commands, assets: Res<AssetServer>) {
     let icons = Icons(CurrentWeapon::ALL.map(|w| assets.load(icon_path(w))));
 
-    // Карточка внизу по центру.
+    // Карточка: строка текущего оружия и ряд плиток всего оружия.
     commands
         .spawn((
             CardRoot,
@@ -367,94 +368,91 @@ fn spawn_ui(mut commands: Commands, assets: Res<AssetServer>) {
         .with_children(|root| {
             root.spawn((
                 Card,
-                // Касание карточки открывает колесо.
-                crate::touch::TapAction::Key(KeyCode::KeyQ),
                 Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(12.0),
-                    padding: UiRect::new(Val::Px(12.0), Val::Px(14.0), Val::Px(8.0), Val::Px(8.0)),
-                    border: UiRect::left(Val::Px(4.0)),
-                    min_width: Val::Px(250.0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(6.0),
+                    padding: UiRect::all(Val::Px(8.0)),
                     ..default()
                 },
                 BackgroundColor(HUD),
-                BorderColor::all(Color::WHITE),
             ))
             .with_children(|card| {
-                card.spawn((
-                    CardIcon,
-                    ImageNode::new(icons.get(CurrentWeapon::MachineGun)),
-                    Node {
-                        width: Val::Px(48.0),
-                        height: Val::Px(48.0),
-                        ..default()
-                    },
-                ));
                 card.spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(3.0),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Baseline,
+                    column_gap: Val::Px(8.0),
+                    padding: UiRect::horizontal(Val::Px(2.0)),
                     ..default()
                 })
-                .with_children(|column| {
-                    column
-                        .spawn(Node {
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Baseline,
-                            column_gap: Val::Px(6.0),
-                            ..default()
-                        })
-                        .with_children(|row| {
-                            row.spawn((CardCount, text("", 26.0, Color::WHITE)));
-                            row.spawn((CardLimit, text("", 13.0, Color::srgb(0.65, 0.65, 0.65))));
+                .with_children(|row| {
+                    row.spawn((CardName, text("", 15.0, Color::WHITE)));
+                    row.spawn((CardLevel, text("", 13.0, GOLD)));
+                    row.spawn(Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    });
+                    row.spawn((CardCount, text("", 15.0, Color::WHITE)));
+                });
+                card.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(TILE_GAP),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (index, weapon) in CurrentWeapon::ALL.into_iter().enumerate() {
+                        row.spawn((
+                            Tile(weapon),
+                            // Касание плитки — как клавиша оружия.
+                            crate::touch::TapAction::Key(spec(weapon).key),
+                            Node {
+                                width: Val::Px(TILE),
+                                height: Val::Px(TILE + 12.0),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::Center,
+                                row_gap: Val::Px(1.0),
+                                border: UiRect::all(Val::Px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.04)),
+                            BorderColor::all(Color::NONE),
+                        ))
+                        .with_children(|tile| {
+                            tile.spawn((
+                                text(&(index + 1).to_string(), 10.0, Color::srgb(0.6, 0.6, 0.6)),
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    left: Val::Px(3.0),
+                                    top: Val::Px(1.0),
+                                    ..default()
+                                },
+                            ));
+                            tile.spawn((
+                                TileLevel(weapon),
+                                text("", 10.0, Color::BLACK),
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    right: Val::Px(1.0),
+                                    top: Val::Px(1.0),
+                                    padding: UiRect::horizontal(Val::Px(3.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(GOLD),
+                                Visibility::Hidden,
+                            ));
+                            tile.spawn((
+                                TileIcon(weapon),
+                                ImageNode::new(icons.get(weapon)),
+                                Node {
+                                    width: Val::Px(28.0),
+                                    height: Val::Px(28.0),
+                                    margin: UiRect::top(Val::Px(6.0)),
+                                    ..default()
+                                },
+                            ));
+                            tile.spawn((TileAmmo(weapon), text("", 11.0, Color::WHITE)));
                         });
-                    column
-                        .spawn(Node {
-                            flex_direction: FlexDirection::Row,
-                            column_gap: Val::Px(8.0),
-                            ..default()
-                        })
-                        .with_children(|row| {
-                            row.spawn((CardName, text("", 13.0, Color::srgb(0.88, 0.88, 0.88))));
-                            row.spawn(Node::default()).with_children(|level| {
-                                level.spawn((CardLevel, text("", 14.0, GOLD)));
-                                level.spawn((CardLevelOff, text("", 14.0, Color::srgba(1.0, 1.0, 1.0, 0.2))));
-                            });
-                        });
-                    column
-                        .spawn(Node {
-                            flex_direction: FlexDirection::Row,
-                            column_gap: Val::Px(10.0),
-                            ..default()
-                        })
-                        .with_children(|row| {
-                            for weapon in CurrentWeapon::ALL {
-                                row.spawn((
-                                    Mini(weapon),
-                                    Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(3.0),
-                                        display: Display::None,
-                                        ..default()
-                                    },
-                                ))
-                                .with_children(|mini| {
-                                    mini.spawn((
-                                        ImageNode {
-                                            color: spec(weapon).color,
-                                            ..ImageNode::new(icons.get(weapon))
-                                        },
-                                        Node {
-                                            width: Val::Px(16.0),
-                                            height: Val::Px(16.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    mini.spawn((MiniAmmo(weapon), text("", 11.0, Color::srgb(0.8, 0.8, 0.8))));
-                                });
-                            }
-                        });
+                    }
                 });
             });
         });
@@ -545,30 +543,31 @@ fn short_name(weapon: CurrentWeapon) -> &'static str {
     }
 }
 
-/// Карточка повторяет боезапас своего лунохода; вспыхивает при новом оружии и улучшении.
+/// Карточка повторяет боезапас своего лунохода: текущее оружие — в рамке своего цвета, пустое и
+/// ещё не найденное — серое, уровень выше первого — золотой номер на плитке и «LV 2» в строке.
+/// Карточка вспыхивает при новом оружии и улучшении, плитка пустого оружия мигает при попытке выбрать.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_card(
     time: Res<Time<Real>>,
     state: Res<State<GameState>>,
     device: Res<crate::gamepad::InputDevice>,
-    icons: Res<Icons>,
     mut wheel: ResMut<Wheel>,
     local: Query<(Entity, &Inventory, &WeaponLevels, &CurrentWeapon), With<LocalPlayer>>,
     mut denied: MessageReader<WeaponDenied>,
     mut upgraded: MessageReader<WeaponUpgraded>,
-    mut last: Local<Option<(CurrentWeapon, usize)>>,
-    mut root: Query<&mut Visibility, With<CardRoot>>,
-    mut card: Query<(&mut BorderColor, &mut BackgroundColor), With<Card>>,
-    mut icon: Query<&mut ImageNode, With<CardIcon>>,
+    mut last: Local<usize>,
+    mut root: Query<&mut Visibility, (With<CardRoot>, Without<TileLevel>)>,
+    mut card: Query<&mut BackgroundColor, (With<Card>, Without<Tile>, Without<TileLevel>)>,
+    ui_scale: Res<UiScale>,
+    mut tiles: Query<(&Tile, &mut Node, &mut BorderColor, &mut BackgroundColor), (Without<Card>, Without<TileLevel>)>,
+    mut icons: Query<(&TileIcon, &mut ImageNode)>,
     mut texts: ParamSet<(
-        Query<(&mut Text, &mut TextColor), With<CardCount>>,
-        Query<&mut Text, With<CardLimit>>,
-        Query<&mut Text, With<CardName>>,
+        Query<(&mut Text, &mut TextColor), With<CardName>>,
         Query<&mut Text, With<CardLevel>>,
-        Query<&mut Text, With<CardLevelOff>>,
-        Query<(&MiniAmmo, &mut Text, &mut TextColor)>,
+        Query<(&mut Text, &mut TextColor), With<CardCount>>,
+        Query<(&TileAmmo, &mut Text, &mut TextColor)>,
+        Query<(&TileLevel, &mut Text, &mut Visibility), Without<CardRoot>>,
     )>,
-    mut minis: Query<(&Mini, &mut Node)>,
 ) {
     // На экране конца забега низ занят экранной клавиатурой: карточка просвечивала бы сквозь клавиши.
     let touch_keyboard = *state.get() == GameState::GameOver && *device == crate::gamepad::InputDevice::Touch;
@@ -590,77 +589,108 @@ fn update_card(
         .any(|u| matches!(u, WeaponUpgraded::Level { rover, .. } if *rover == me));
     // Новое оружие в наборе — тоже вспышка.
     let owned = CurrentWeapon::ALL.iter().filter(|w| inventory.owns(**w)).count();
-    if up || last.is_some_and(|(_, count)| owned > count) {
+    if up || owned > *last && *last > 0 {
         wheel.flash = FLASH_SECONDS;
     }
-    *last = Some((weapon, owned));
+    *last = owned;
     wheel.flash = (wheel.flash - dt).max(0.0);
     wheel.denied = (wheel.denied - dt).max(0.0);
-
-    let s = spec(weapon);
-    let blink = wheel.denied > 0.0 && (wheel.denied * 20.0).sin() > 0.0;
     let flash = wheel.flash > 0.0 && (wheel.flash * 6.0).fract() > 0.5;
-    for (mut border, mut background) in &mut card {
-        let frame = BorderColor::all(if blink { LOW } else if flash { Color::WHITE } else { s.color });
-        if *border != frame {
-            *border = frame;
-        }
-        let fill = if flash { Color::srgba(0.25, 0.22, 0.1, 0.7) } else { HUD };
+    let blink = |w: CurrentWeapon| {
+        wheel.denied > 0.0 && wheel.denied_weapon == Some(w) && (wheel.denied * 20.0).sin() > 0.0
+    };
+
+    for mut background in &mut card {
+        let fill = if flash { Color::srgba(0.3, 0.25, 0.05, 0.75) } else { HUD };
         background.set_if_neq(BackgroundColor(fill));
     }
-    for mut image in &mut icon {
-        let handle = icons.get(weapon);
-        if image.image != handle {
-            image.image = handle;
-        }
-        if image.color != s.color {
-            image.color = s.color;
-        }
-    }
-    let ammo = inventory.ammo(weapon).unwrap_or(0);
-    let count = ammo_label(weapon, inventory);
-    let count_color = if low(weapon, ammo) { LOW } else { Color::WHITE };
+    let s = spec(weapon);
     for (mut text, mut color) in &mut texts.p0() {
-        if text.0 != count {
-            text.0.clone_from(&count);
-        }
-        color.set_if_neq(TextColor(count_color));
-    }
-    let limit = if weapon == CurrentWeapon::MachineGun { String::new() } else { format!("/ {}", s.limit) };
-    for mut text in &mut texts.p1() {
-        if text.0 != limit {
-            text.0.clone_from(&limit);
-        }
-    }
-    for mut text in &mut texts.p2() {
         if text.0 != weapon.name() {
             text.0 = weapon.name().to_string();
         }
+        color.set_if_neq(TextColor(s.color));
     }
-    let (on, off) = chevrons(levels.level(weapon));
-    for mut text in &mut texts.p3() {
-        if text.0 != on {
-            text.0.clone_from(&on);
+    let level = levels.level(weapon);
+    let level_label = format!("LV {level}");
+    for mut text in &mut texts.p1() {
+        if text.0 != level_label {
+            text.0.clone_from(&level_label);
         }
     }
-    for mut text in &mut texts.p4() {
-        if text.0 != off {
-            text.0.clone_from(&off);
+    let ammo = inventory.ammo(weapon).unwrap_or(0);
+    let count = if weapon == CurrentWeapon::MachineGun { "∞".to_string() } else { format!("{ammo} / {}", s.limit) };
+    for (mut text, mut color) in &mut texts.p2() {
+        if text.0 != count {
+            text.0.clone_from(&count);
+        }
+        color.set_if_neq(TextColor(if low(weapon, ammo) { LOW } else { Color::WHITE }));
+    }
+
+    // Под палец плитка не меньше 48 dp.
+    let side = if *device == crate::gamepad::InputDevice::Touch {
+        TILE.max(crate::touch::dp_to_ui(48.0, &ui_scale))
+    } else {
+        TILE
+    };
+    for (tile, mut node, mut border, mut background) in &mut tiles {
+        if node.width != Val::Px(side) {
+            node.width = Val::Px(side);
+            node.height = Val::Px(side + 12.0);
+        }
+        let current = tile.0 == weapon;
+        let frame = if blink(tile.0) {
+            LOW
+        } else if current {
+            spec(tile.0).color
+        } else {
+            Color::NONE
+        };
+        let frame = BorderColor::all(frame);
+        if *border != frame {
+            *border = frame;
+        }
+        let fill = if current { Color::srgba(1.0, 1.0, 1.0, 0.14) } else { Color::srgba(1.0, 1.0, 1.0, 0.04) };
+        background.set_if_neq(BackgroundColor(fill));
+    }
+    for (icon, mut image) in &mut icons {
+        // Можно выбрать — цвет оружия; пустое и не найденное — серое.
+        let color = if inventory.usable(icon.0) {
+            spec(icon.0).color
+        } else if inventory.owns(icon.0) {
+            Color::srgba(0.6, 0.6, 0.6, 0.45)
+        } else {
+            Color::srgba(0.6, 0.6, 0.6, 0.18)
+        };
+        if image.color != color {
+            image.color = color;
         }
     }
-    for (mini, mut node) in &mut minis {
-        let display = if mini.0 != weapon && inventory.owns(mini.0) { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
-    }
-    for (mini, mut text, mut color) in &mut texts.p5() {
-        let label = ammo_label(mini.0, inventory);
+    for (badge, mut text, mut visibility) in &mut texts.p4() {
+        let level = levels.level(badge.0);
+        let label = level.to_string();
         if text.0 != label {
             text.0 = label;
         }
-        let ammo = inventory.ammo(mini.0).unwrap_or(0);
-        let wanted = if low(mini.0, ammo) { LOW } else { Color::srgb(0.8, 0.8, 0.8) };
+        visibility.set_if_neq(if level > 1 { Visibility::Inherited } else { Visibility::Hidden });
+    }
+    for (ammo, mut text, mut color) in &mut texts.p3() {
+        let a = inventory.ammo(ammo.0).unwrap_or(0);
+        let label = match inventory.ammo(ammo.0) {
+            _ if ammo.0 == CurrentWeapon::MachineGun => "∞".to_string(),
+            Some(a) => a.to_string(),
+            None => "—".to_string(),
+        };
+        if text.0 != label {
+            text.0 = label;
+        }
+        let wanted = if !inventory.owns(ammo.0) {
+            Color::srgba(1.0, 1.0, 1.0, 0.3)
+        } else if low(ammo.0, a) {
+            LOW
+        } else {
+            Color::WHITE
+        };
         color.set_if_neq(TextColor(wanted));
     }
 }
@@ -712,7 +742,11 @@ fn update_wheel(
         }
     }
     for (ammo, mut text, mut color) in &mut texts.p0() {
-        let label = if inventory.owns(ammo.0) { ammo_label(ammo.0, inventory) } else { "—".into() };
+        let label = match (inventory.owns(ammo.0), levels.level(ammo.0)) {
+            (false, _) => "—".to_string(),
+            (true, 1) => ammo_label(ammo.0, inventory),
+            (true, level) => format!("{}  LV {level}", ammo_label(ammo.0, inventory)),
+        };
         if text.0 != label {
             text.0 = label;
         }
@@ -725,8 +759,7 @@ fn update_wheel(
             text.0 = focus.name().to_string();
         }
     }
-    let (on, _) = chevrons(levels.level(focus));
-    let level = if inventory.owns(focus) { on } else { String::new() };
+    let level = if inventory.owns(focus) { format!("LV {}", levels.level(focus)) } else { String::new() };
     for mut text in &mut texts.p2() {
         if text.0 != level {
             text.0.clone_from(&level);

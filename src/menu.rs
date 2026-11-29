@@ -810,7 +810,7 @@ fn draw_menu(
                 screen.spawn(run::hint_line_touch(
                     "1-6, HOLD Q - WEAPONS     HOLD SPACE - REPAIR     ESC - PAUSE",
                     "HOLD {WHEEL} - WEAPONS     HOLD {A} - REPAIR     {START} - PAUSE",
-                    "TAP WEAPON CARD - WEAPONS     II - PAUSE",
+                    "TAP A WEAPON - SWITCH     II - PAUSE",
                     18.0,
                     HINT_COLOR,
                 ));

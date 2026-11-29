@@ -153,7 +153,7 @@ struct DangerMarks(Vec<(Vec2, f32)>);
 #[derive(Component)]
 struct MinimapRoot;
 
-/// При касаниях правый нижний угол занят стиком прицела: мини-карта — в правом верхнем, левее паузы.
+/// Мини-карта — в правом верхнем углу; при касаниях левее паузы.
 fn place_for_touch(
     device: Res<crate::gamepad::InputDevice>,
     ui_scale: Res<UiScale>,
@@ -165,12 +165,8 @@ fn place_for_touch(
     let touch = *device == crate::gamepad::InputDevice::Touch;
     for mut node in &mut root {
         // Края: сверху, справа, снизу.
-        let (top, right, bottom) = if touch {
-            let pause = crate::touch::pause_footprint_ui(&settings, &ui_scale);
-            (Val::Px(MARGIN + safe.y), MARGIN + safe.z + pause, Val::Auto)
-        } else {
-            (Val::Auto, MARGIN + safe.z, Val::Px(MARGIN + safe.w))
-        };
+        let pause = if touch { crate::touch::pause_footprint_ui(&settings, &ui_scale) } else { 0.0 };
+        let (top, right, bottom) = (Val::Px(MARGIN + safe.y), MARGIN + safe.z + pause, Val::Auto);
         crate::hud::set_edges(&mut node, [None, Some(top), Some(Val::Px(right)), Some(bottom)]);
     }
 }
@@ -228,7 +224,7 @@ fn spawn_minimap(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(MARGIN),
-                bottom: Val::Px(MARGIN),
+                top: Val::Px(MARGIN),
                 width: Val::Px(RADIUS * 2.0),
                 height: Val::Px(RADIUS * 2.0),
                 border: UiRect::all(Val::Px(2.0)),
