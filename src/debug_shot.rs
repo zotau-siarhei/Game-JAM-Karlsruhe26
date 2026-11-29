@@ -39,6 +39,8 @@
 //!   Службы, на 4-й секунде все гибнут: посмотреть куски корпуса и колёса.
 //! - `SPACE_GUARD_SCENE=derail` — как `train`, но первый вагон, подошедший ближе 30 м, гибнет:
 //!   состав сходит, локомотив и цистерны взрываются кусками корпуса и листами.
+//! - `SPACE_GUARD_SCENE=boss_strike` — в начале забега авиаудар третьего уровня с полным запасом и
+//!   вызван босс: проверить авиаудар по боссу руками.
 //! - `SPACE_GUARD_SCENE=derail_mortar` — как `train`, но под ближайший вагон (не локомотив) падает
 //!   снаряд мортиры: передняя часть едет дальше, вагон над ямой сходит. `derail_pit` — снаряд на
 //!   путь в 30 м перед локомотивом: голова ныряет в яму и взрывается в ней.
@@ -118,7 +120,7 @@ impl Plugin for DebugShotPlugin {
             staged: false,
         })
         .add_systems(Update, (open_menu_page, press_keys).before(GameSet::Screens))
-        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed, stage_wheel), keep_shocked, drive, pause_at, press_over_keys, take_shot).before(GameSet::Screens));
+        .add_systems(Update, (press_start, stage_scene, stage_train, stage_collapse, stage_lava, stage_airstrike, stage_weapons, stage_gadflies, stage_pieces, stage_wrecks, (stage_gameover, stage_downed, stage_wheel, stage_boss_strike), keep_shocked, drive, pause_at, press_over_keys, take_shot).before(GameSet::Screens));
     }
 }
 
@@ -406,6 +408,33 @@ fn stage_weapons(
         *last_shot = now;
         mouse.press(MouseButton::Left);
     }
+}
+
+/// Сцена `boss_strike`: в начале забега авиаудар третьего уровня с полным запасом выбран, и
+/// приходит босс — проверить авиаудар по боссу руками.
+fn stage_boss_strike(
+    debug: Res<DebugShot>,
+    state: Res<State<GameState>>,
+    mut local: Query<
+        (&mut crate::arsenal::Inventory, &mut crate::upgrades::WeaponLevels, &mut crate::weapons::CurrentWeapon),
+        With<crate::player::LocalPlayer>,
+    >,
+    mut boss: MessageWriter<crate::boss::SpawnBoss>,
+    mut done: Local<bool>,
+) {
+    use crate::weapons::CurrentWeapon as W;
+    if *done || debug.scene.as_deref() != Some("boss_strike") || *state.get() != GameState::Playing {
+        return;
+    }
+    let Ok((mut inventory, mut levels, mut weapon)) = local.single_mut() else {
+        return;
+    };
+    *done = true;
+    levels.set(W::Airstrike, crate::upgrades::MAX_LEVEL);
+    inventory.add(W::Airstrike, crate::arsenal::spec(W::Airstrike).limit);
+    *weapon = W::Airstrike;
+    boss.write(crate::boss::SpawnBoss);
+    info!("Сцена boss_strike: авиаудар 3-го уровня, полный запас, босс вызван");
 }
 
 /// Сцена `wheel`: несколько видов оружия и открытое колесо.
