@@ -44,7 +44,8 @@ impl Plugin for GoogleAuthPlugin {
             .init_resource::<Worker>()
             .init_resource::<PageToOpen>()
             .add_message::<AuthRequest>()
-            .add_systems(Update, (handle_requests, pump, open_page).chain().in_set(GameSet::Presentation));
+            .add_message::<SetCallsign>()
+            .add_systems(Update, (handle_requests, set_callsign, pump, open_page).chain().in_set(GameSet::Presentation));
     }
 }
 
@@ -55,7 +56,40 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub email: String,
+    /// Сетевой ник (позывной): под ним игрока видят напарники и под ним сетевой забег идёт в рекорды.
+    /// Отдельно от имени рекордов одиночной игры; по умолчанию — из имени аккаунта ([`default_callsign`]).
+    pub callsign: String,
 }
+
+/// Самый длинный сетевой ник, знаков.
+pub const CALLSIGN_MAX: usize = 8;
+
+/// Ник из набранного: латинские буквы в верхнем регистре и цифры, не длиннее [`CALLSIGN_MAX`].
+pub fn clean_callsign(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .take(CALLSIGN_MAX)
+        .collect()
+}
+
+/// Ник по умолчанию: первое слово имени аккаунта, иначе почты до «@», иначе «PILOT».
+pub fn default_callsign(name: &str, email: &str) -> String {
+    let first = |text: &str| clean_callsign(text.split(|c: char| c.is_whitespace() || c == '@' || c == '.').next().unwrap_or(""));
+    [first(name), first(email)].into_iter().find(|nick| !nick.is_empty()).unwrap_or_else(|| "PILOT".into())
+}
+
+/// Ник для сетевой игры: вошедшего — его позывной, иначе (отладочные `--host`/`--join`) — `None`.
+pub fn callsign(sign_in: &SignIn) -> Option<String> {
+    match sign_in {
+        SignIn::SignedIn(account) => Some(account.callsign.clone()),
+        _ => None,
+    }
+}
+
+/// Игрок сменил сетевой ник на экране мультиплеера: пустой ник не принимается.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct SetCallsign(pub String);
 
 /// Состояние входа: по нему рисуется экран мультиплеера.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
@@ -131,14 +165,19 @@ struct Stored {
     /// Токен обновления: по нему потом берётся свежий `id_token` для сервера.
     #[serde(default)]
     refresh_token: String,
+    /// Сетевой ник; пустой — по умолчанию из имени.
+    #[serde(default)]
+    callsign: String,
 }
 
 impl Stored {
     fn account(&self) -> Account {
+        let callsign = clean_callsign(&self.callsign);
         Account {
             id: self.id.clone(),
             name: self.name.clone(),
             email: self.email.clone(),
+            callsign: if callsign.is_empty() { default_callsign(&self.name, &self.email) } else { callsign },
         }
     }
 }
@@ -289,6 +328,25 @@ fn handle_requests(
                     warn!("Вход Google: служба комнат не приняла вход");
                     *state = SignIn::Failed(SIGN_IN_EXPIRED.into());
                 }
+            }
+        }
+    }
+}
+
+/// Новый сетевой ник: в состояние входа и в `account.json`. Пустой ник не принимается.
+fn set_callsign(mut requests: MessageReader<SetCallsign>, mut state: ResMut<SignIn>) {
+    for SetCallsign(text) in requests.read() {
+        let callsign = clean_callsign(text);
+        let SignIn::SignedIn(account) = &mut *state else { continue };
+        if callsign.is_empty() || account.callsign == callsign {
+            continue;
+        }
+        info!("Вход Google: сетевой ник {callsign}");
+        account.callsign = callsign.clone();
+        if let Some(mut stored) = load().filter(|stored| stored.id == account.id) {
+            stored.callsign = callsign;
+            if let Err(error) = save(&stored) {
+                warn!("Вход Google: ник не записан: {error}");
             }
         }
     }
@@ -446,10 +504,12 @@ fn account_from_id_token(token: &str) -> Option<Account> {
     let claims: serde_json::Value = serde_json::from_slice(&base64url_decode(payload)?).ok()?;
     let text = |name: &str| claims[name].as_str().unwrap_or_default().to_string();
     let id = text("sub");
+    let (name, email) = (text("name"), text("email"));
     (!id.is_empty()).then(|| Account {
         id,
-        name: text("name"),
-        email: text("email"),
+        callsign: default_callsign(&name, &email),
+        name,
+        email,
     })
 }
 
@@ -758,16 +818,19 @@ mod net {
             .as_str()
             .and_then(super::account_from_id_token)
             .ok_or_else(|| BAD_REPLY.to_string())?;
+        // Тот же аккаунт входит снова — его ник сохраняется.
+        let kept = super::load().filter(|old| old.id == account.id).map(|old| old.callsign).unwrap_or_default();
         let stored = Stored {
             id: account.id.clone(),
             name: account.name.clone(),
             email: account.email.clone(),
             refresh_token: reply["refresh_token"].as_str().unwrap_or_default().to_string(),
+            callsign: kept,
         };
         if let Err(error) = super::save(&stored) {
             warn!("Вход Google: {} не записан: {error}", super::FILE_NAME);
         }
-        Ok(account)
+        Ok(stored.account())
     }
 
     /// Свежий `id_token` по токену обновления. `invalid_grant` — вход отозван или истёк.
@@ -794,6 +857,15 @@ mod net {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn сетевой_ник_по_умолчанию_из_имени_и_только_латиница_с_цифрами() {
+        assert_eq!(super::default_callsign("Ivan Tsarev", "ivan@example.com"), "IVAN");
+        assert_eq!(super::default_callsign("Иван", "ivan.t@example.com"), "IVAN");
+        assert_eq!(super::default_callsign("", ""), "PILOT");
+        assert_eq!(super::clean_callsign("sky-pilot 2000"), "SKYPILOT");
+        assert_eq!(super::clean_callsign("ab"), "AB");
+    }
+
     use super::*;
 
     #[test]

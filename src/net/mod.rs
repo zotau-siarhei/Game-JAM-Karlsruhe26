@@ -28,6 +28,8 @@ pub struct NetPlugin;
 impl bevy::app::Plugin for NetPlugin {
     fn build(&self, app: &mut bevy::app::App) {
         app.init_resource::<replica::Ids>()
+            .init_resource::<NetName>()
+            .add_systems(bevy::app::Update, IntoScheduleConfigs::in_set(update_net_name, crate::frame::GameSet::Screens))
             .add_systems(
                 bevy::app::Update,
                 bevy::ecs::schedule::IntoScheduleConfigs::in_set((wire::add_picked_ammo, snapshot::wreck_on_client), crate::frame::GameSet::SimulationShared),
@@ -46,7 +48,25 @@ impl bevy::app::Plugin for NetPlugin {
     }
 }
 
+use bevy::ecs::schedule::IntoScheduleConfigs;
 use protocol::DeviceClass;
+
+/// Имя этого устройства в сетевой игре: сетевой ник вошедшего (`google_auth`), без входа (отладочные
+/// `--host`/`--join`) — последнее имя рекордов. Под ним игрока видят в лобби, над луноходом и в таблице.
+#[derive(bevy::ecs::resource::Resource, Debug, Default, Clone, PartialEq, Eq)]
+pub struct NetName(pub String);
+
+fn update_net_name(
+    sign_in: bevy::ecs::system::Res<crate::google_auth::SignIn>,
+    records: bevy::ecs::system::Res<crate::run::RecordsTable>,
+    settings: bevy::ecs::system::Res<crate::settings::Settings>,
+    mut name: bevy::ecs::system::ResMut<NetName>,
+) {
+    let next = crate::google_auth::callsign(&sign_in).unwrap_or_else(|| records.table(settings.difficulty).last_name.clone());
+    if name.0 != next {
+        name.0 = next;
+    }
+}
 
 /// Класс устройства по профилю платформы: по нему выбирается новый хост.
 pub fn device_class(profile: &str) -> DeviceClass {

@@ -758,7 +758,8 @@ fn hold_dead_rover(
 /// Итог забега: если время достойно таблицы, игрок вводит имя, а наружу уходит [`RecordPlaced`].
 fn prepare_result(
     survival: Res<SurvivalTime>,
-    records: Res<RecordsTable>,
+    mut records: ResMut<RecordsTable>,
+    sign_in: Res<crate::google_auth::SignIn>,
     difficulty: Res<RunDifficulty>,
     count: Res<crate::player::PlayerCount>,
     role: Option<Res<crate::netplay::NetRole>>,
@@ -767,12 +768,29 @@ fn prepare_result(
 ) {
     // Таблица — уровня сложности этого забега. Забег с ботами (`--players`) в рекорды не пишется,
     // сетевой — пишется на каждом устройстве с числом игроков.
-    let table = records.table(difficulty.0);
     let online = role.is_some_and(|role| role.online());
-    let place = if count.team() && !online { None } else { table.place_for(f64::from(survival.0)) };
+    // Сетевой забег сам записывается в рекорды под сетевым ником: имя не вводится, экран сразу
+    // предлагает сыграть ещё.
+    if online {
+        let name = crate::google_auth::callsign(&sign_in).unwrap_or_else(|| records.table(difficulty.0).last_name.clone());
+        let place = records.add(difficulty.0, &name, survival.0, count.0);
+        *result = RunResult {
+            seconds: survival.0,
+            players: count.0,
+            place,
+            entry: None,
+            input_delay: GAME_OVER_INPUT_DELAY,
+        };
+        if let Some(place) = place {
+            placed.write(RecordPlaced { place, seconds: survival.0 });
+        }
+        return;
+    }
+    let table = records.table(difficulty.0);
+    let place = if count.team() { None } else { table.place_for(f64::from(survival.0)) };
     *result = RunResult {
         seconds: survival.0,
-        players: if online { count.0 } else { 1 },
+        players: 1,
         place,
         entry: place.map(|_| NameEntry::new(&table.last_name)),
         input_delay: GAME_OVER_INPUT_DELAY,
@@ -782,6 +800,15 @@ fn prepare_result(
             place,
             seconds: survival.0,
         });
+    }
+}
+
+/// Строка о месте команды в рекордах после сетевого забега; не попала в таблицу — строки нет.
+fn team_rank_line(place: Option<usize>) -> Option<String> {
+    match place {
+        Some(0) => Some("NEW TEAM RECORD!".to_string()),
+        Some(place) => Some(format!("TEAM RECORD - PLACE {}", place + 1)),
+        None => None,
     }
 }
 
@@ -797,7 +824,7 @@ fn rank_line(place: Option<usize>) -> String {
 /// Строка таблицы рекордов.
 pub(crate) fn table_row(place: usize, record: &Record) -> String {
     let team = if record.players > 1 { format!("  ×{}", record.players) } else { "   ".to_string() };
-    format!("{:>2}. {:<5}  {:>7}{team}", place + 1, record.name, format_time(record.seconds as f32))
+    format!("{:>2}. {:<8}  {:>7}{team}", place + 1, record.name, format_time(record.seconds as f32))
 }
 
 /// Счёт игроков для таблицы сравнения на экране конца забега.
@@ -846,9 +873,16 @@ fn draw_game_over(
         root.entry::<Node>().and_modify(|mut node| node.row_gap = Val::Px(COMPACT_GAP));
     }
     root.with_children(|screen| {
-        screen.spawn(screen_line("ROVER LOST", 56.0, Color::srgb(1.0, 0.35, 0.25)));
+        let title = if online { "MISSION OVER" } else { "ROVER LOST" };
+        screen.spawn(screen_line(title, 56.0, Color::srgb(1.0, 0.35, 0.25)));
         screen.spawn(screen_line(format!("TIME  {}", format_time(result.seconds)), 34.0, Color::WHITE));
-        screen.spawn(screen_line(rank_line(result.place), 26.0, TITLE_COLOR));
+        if online {
+            if let Some(line) = team_rank_line(result.place) {
+                screen.spawn(screen_line(line, 26.0, TITLE_COLOR));
+            }
+        } else {
+            screen.spawn(screen_line(rank_line(result.place), 26.0, TITLE_COLOR));
+        }
         if !compact {
             screen.spawn(screen_line(format!("DIFFICULTY: {}", difficulty.0.title()), 20.0, HINT_COLOR));
         }
@@ -885,8 +919,8 @@ fn draw_game_over(
             return;
         }
 
-        // Таблица сравнения игроков заняла место списка рекордов.
-        let records_shown = !team;
+        // Таблица сравнения игроков заняла место списка рекордов; после сетевого забега списка нет.
+        let records_shown = !team && !online;
         screen
             .spawn(Node {
                 flex_direction: FlexDirection::Column,
@@ -910,12 +944,12 @@ fn draw_game_over(
                 })
                 .with_children(|buttons| {
                     use crate::touch::TapAction;
-                    let again = if online { "AGAIN" } else { "RESTART" };
-                    buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), again, 130.0, &ui_scale, TITLE_COLOR));
+                    let (again, width) = if online { ("PLAY AGAIN", 190.0) } else { ("RESTART", 130.0) };
+                    buttons.spawn(touch_key(TapAction::Key(KeyCode::Enter), again, width, &ui_scale, TITLE_COLOR));
                     buttons.spawn(touch_key(TapAction::Key(KeyCode::Escape), "MENU", 130.0, &ui_scale, Color::WHITE));
                 });
         } else if online {
-            screen.spawn(hint_line("ENTER - AGAIN     ESC - MENU", "{A} - AGAIN     {B} - MENU", 22.0, HINT_COLOR));
+            screen.spawn(hint_line("ENTER - PLAY AGAIN     ESC - MENU", "{A} - PLAY AGAIN     {B} - MENU", 26.0, TITLE_COLOR));
         } else {
             screen.spawn(hint_line("ENTER - RESTART     ESC - MENU", "{A} - RESTART     {B} - MENU", 22.0, HINT_COLOR));
         }
@@ -1141,10 +1175,10 @@ mod tests {
             seconds: 187.25,
             players: 1,
         };
-        assert_eq!(table_row(0, &record), " 1. IVA     3:07.2   ");
-        assert_eq!(table_row(9, &record), "10. IVA     3:07.2   ");
+        assert_eq!(table_row(0, &record), " 1. IVA        3:07.2   ");
+        assert_eq!(table_row(9, &record), "10. IVA        3:07.2   ");
         let team = Record { players: 2, ..record };
-        assert_eq!(table_row(0, &team), " 1. IVA     3:07.2  ×2");
+        assert_eq!(table_row(0, &team), " 1. IVA        3:07.2  ×2");
     }
 
     #[test]

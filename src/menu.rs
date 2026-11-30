@@ -75,6 +75,8 @@ pub enum MenuPage {
     Online,
     /// Ввод кода комнаты.
     JoinCode,
+    /// Смена сетевого ника.
+    Callsign,
 }
 
 /// Ввод, отрисовка и подсветка меню.
@@ -142,6 +144,10 @@ enum Item {
     Setting(Setting),
     /// Переключатель таблицы на экране рекордов.
     RecordsTable,
+    /// Открыть смену сетевого ника.
+    EditCallsign,
+    /// Сохранить набранный ник.
+    SaveCallsign,
     Back,
 }
 
@@ -162,6 +168,7 @@ fn items(page: MenuPage, pad: bool, touch: bool, online: Online) -> Vec<Item> {
     match page {
         MenuPage::Online => online_items(online),
         MenuPage::JoinCode => vec![Item::Room(RoomAction::SubmitCode), Item::Back],
+        MenuPage::Callsign => vec![Item::SaveCallsign, Item::Back],
         MenuPage::Main => main_items(),
         MenuPage::Difficulty => {
             let mut items: Vec<Item> = Difficulty::ALL.iter().map(|d| Item::Choose(*d)).collect();
@@ -204,12 +211,14 @@ fn online_items(online: Online) -> Vec<Item> {
         SignIn::Requesting => vec![Item::Auth(AuthRequest::Cancel)],
         SignIn::Waiting { .. } => vec![Item::Auth(AuthRequest::OpenPage), Item::Auth(AuthRequest::Cancel)],
         SignIn::SignedIn(_) => match online.room {
-            Room::NoServer => vec![Item::Auth(AuthRequest::SignOut), Item::Back],
+            Room::NoServer => vec![Item::EditCallsign, Item::Auth(AuthRequest::SignOut), Item::Back],
             Room::Connecting | Room::InRoom { .. } => vec![Item::Room(RoomAction::Leave), Item::Back],
+            // Быстрая игра — первой: самый короткий путь в бой.
             Room::Idle | Room::Failed(_) => vec![
+                Item::Room(RoomAction::Quick),
                 Item::Room(RoomAction::Create),
                 Item::Room(RoomAction::OpenJoin),
-                Item::Room(RoomAction::Quick),
+                Item::EditCallsign,
                 Item::Auth(AuthRequest::SignOut),
                 Item::Back,
             ],
@@ -271,7 +280,7 @@ fn stepped_opacity(opacity: u8, step: i32, wrap: bool) -> u8 {
 fn back_to_main(from: MenuPage) -> Menu {
     let item = match from {
         MenuPage::Main => Item::Single,
-        MenuPage::Online | MenuPage::JoinCode => Item::Online,
+        MenuPage::Online | MenuPage::JoinCode | MenuPage::Callsign => Item::Online,
         MenuPage::Difficulty => Item::OpenDifficulty,
         MenuPage::Settings => Item::OpenSettings,
         MenuPage::Records(_) => Item::OpenRecords,
@@ -336,7 +345,12 @@ fn menu_input(
     mut quality: ResMut<Quality>,
     mut run_difficulty: ResMut<RunDifficulty>,
     mut world: RunWorld,
-    (mut sounds, mut exit, mut auth): (MessageWriter<PlaySound>, MessageWriter<AppExit>, MessageWriter<AuthRequest>),
+    (mut sounds, mut exit, mut auth, mut callsign): (
+        MessageWriter<PlaySound>,
+        MessageWriter<AppExit>,
+        MessageWriter<AuthRequest>,
+        MessageWriter<crate::google_auth::SetCallsign>,
+    ),
     (sign_in, mut last_online, mut last_page): (
         Res<SignIn>,
         Local<Option<(std::mem::Discriminant<SignIn>, std::mem::Discriminant<Room>)>>,
@@ -364,15 +378,16 @@ fn menu_input(
             ..*menu
         });
     }
-    // Ввод кода: буквы и цифры набирают код, Backspace стирает. W, A, S, D и пробел здесь — знаки.
-    let typing = menu.page == MenuPage::JoinCode;
+    // Ввод кода или ника: буквы и цифры набирают, Backspace стирает. W, A, S, D и пробел здесь — знаки.
+    let typing = matches!(menu.page, MenuPage::JoinCode | MenuPage::Callsign);
     if typing {
+        let limit = if menu.page == MenuPage::Callsign { crate::google_auth::CALLSIGN_MAX } else { CODE_LENGTH };
         let mut typed = code.0.clone();
         for key in keys.get_just_pressed() {
             if *key == KeyCode::Backspace {
                 typed.pop();
             } else if let Some(sign) = code_sign(*key)
-                && typed.len() < CODE_LENGTH
+                && typed.len() < limit
             {
                 typed.push(sign);
             }
@@ -561,7 +576,20 @@ fn menu_input(
                     next.page = MenuPage::Records(shown.step(1));
                 }
             }
-            Item::Back if menu.page == MenuPage::JoinCode => next = Menu { page: MenuPage::Online, selected: 0 },
+            Item::EditCallsign => {
+                // Набор начинается с нынешнего ника: Backspace стирает его по знаку.
+                code.0 = crate::google_auth::callsign(&sign_in).unwrap_or_default();
+                next = Menu { page: MenuPage::Callsign, selected: 0 };
+            }
+            Item::SaveCallsign => {
+                if !crate::google_auth::clean_callsign(&code.0).is_empty() {
+                    callsign.write(crate::google_auth::SetCallsign(code.0.clone()));
+                    next = Menu { page: MenuPage::Online, selected: 0 };
+                }
+            }
+            Item::Back if matches!(menu.page, MenuPage::JoinCode | MenuPage::Callsign) => {
+                next = Menu { page: MenuPage::Online, selected: 0 }
+            }
             Item::Back => next = back_to_main(menu.page),
         }
     }
@@ -572,7 +600,7 @@ fn menu_input(
     if keys.just_pressed(KeyCode::Escape) && menu.page != MenuPage::Main {
         if menu.page == MenuPage::Online && sign_in.in_progress() {
             auth.write(AuthRequest::Cancel);
-        } else if menu.page == MenuPage::JoinCode {
+        } else if matches!(menu.page, MenuPage::JoinCode | MenuPage::Callsign) {
             next = Menu { page: MenuPage::Online, selected: 0 };
         } else {
             next = back_to_main(menu.page);
@@ -890,6 +918,7 @@ fn draw_menu(
             }
             MenuPage::Online => draw_online(screen, online, &list),
             MenuPage::JoinCode => draw_join_code(screen, online.code, &list, touch, &ui_scale),
+            MenuPage::Callsign => draw_callsign(screen, online.code, &list, touch, &ui_scale),
             MenuPage::Authors => {
                 screen.spawn(run::screen_line("AUTHORS", 56.0, TITLE_COLOR));
                 spacer(screen, 4.0);
@@ -938,10 +967,9 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
         SignIn::SignedIn(account) => {
             line(screen, "SIGNED IN AS", 18.0, HINT_COLOR);
             let name = if account.name.is_empty() { &account.email } else { &account.name };
-            line(screen, name, 32.0, Color::WHITE);
-            if !account.name.is_empty() && !account.email.is_empty() {
-                line(screen, &account.email, 20.0, HINT_COLOR);
-            }
+            line(screen, name, 24.0, Color::WHITE);
+            line(screen, "CALLSIGN", 18.0, HINT_COLOR);
+            line(screen, &account.callsign, 40.0, TITLE_COLOR);
             spacer(screen, 4.0);
             match view.room {
                 Room::NoServer => {
@@ -984,6 +1012,7 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
             Item::Room(RoomAction::Quick) => "QUICK GAME",
             Item::Room(RoomAction::Leave) if matches!(view.room, Room::Connecting) => "CANCEL",
             Item::Room(RoomAction::Leave) => "LEAVE THE ROOM",
+            Item::EditCallsign => "CHANGE CALLSIGN",
             _ => "BACK",
         };
         spawn_row(screen, row, label, None, None);
@@ -994,6 +1023,27 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
         "D-PAD - SELECT     {A} - CHOOSE     {B} - BACK",
         "TAP A LINE - CHOOSE",
     );
+}
+
+/// Экран смены сетевого ника: набранное и прочерки до предела длины.
+fn draw_callsign(screen: &mut ChildSpawnerCommands, typed: &str, list: &[Item], touch: bool, ui_scale: &UiScale) {
+    screen.spawn(run::screen_line("ONLINE CALLSIGN", 56.0, TITLE_COLOR));
+    spacer(screen, 4.0);
+    let shown: String = (0..crate::google_auth::CALLSIGN_MAX)
+        .map(|index| typed.chars().nth(index).map_or("_".to_string(), |sign| sign.to_string()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    screen.spawn(run::screen_line(shown, 56.0, Color::WHITE));
+    screen.spawn(run::screen_line("TEAMMATES SEE THIS NAME. UP TO 8 LETTERS OR DIGITS", 18.0, HINT_COLOR));
+    if touch {
+        run::spawn_keyboard(screen, ui_scale, "SAVE");
+    }
+    spacer(screen, 4.0);
+    for (row, item) in list.iter().enumerate() {
+        let label = if *item == Item::Back { "BACK" } else { "SAVE" };
+        spawn_row(screen, row, label, None, None);
+    }
+    back_hint(screen, "LETTERS, DIGITS - TYPE     BACKSPACE - ERASE     ENTER - SAVE     ESC - BACK", "{B} - BACK", "TAP BACK");
 }
 
 /// Экран ввода кода комнаты: набранные знаки и прочерки на месте недостающих.
@@ -1077,13 +1127,15 @@ mod tests {
             id: "1".into(),
             name: "ROVER".into(),
             email: String::new(),
+            callsign: "ROVER".into(),
         });
         let no_server = Online { sign_in: &account, room: &Room::NoServer, code: "" };
-        assert_eq!(online_items(no_server)[online_default(no_server)], Item::Back);
+        assert_eq!(online_items(no_server)[online_default(no_server)], Item::EditCallsign);
         assert_eq!(online_items(view(&SignIn::NotConfigured)), [Item::Back]);
         assert!(!online_items(view(&SignIn::Requesting)).contains(&Item::Back));
-        // С сервером первая строка — «Создать игру», в комнате выделено «Назад», а не «Покинуть».
-        assert_eq!(online_items(view(&account))[online_default(view(&account))], Item::Room(RoomAction::Create));
+        // С сервером первая строка — «Быстрая игра», в комнате выделено «Назад», а не «Покинуть».
+        assert_eq!(online_items(view(&account))[online_default(view(&account))], Item::Room(RoomAction::Quick));
+        assert!(online_items(view(&account)).contains(&Item::EditCallsign));
         let room = Room::InRoom { code: "KX7Q".into(), player: 0, host: 0, epoch: 1, quick: false, difficulty: 1, token: 0 };
         let inside = Online { sign_in: &account, room: &room, code: "" };
         assert_eq!(online_items(inside)[online_default(inside)], Item::Back);

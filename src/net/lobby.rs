@@ -33,11 +33,18 @@ use crate::netplay::{NetDriven, NetRole};
 use crate::player::{LocalPlayer, Player, PlayerCount, player_color};
 use crate::rooms::Room;
 use crate::rover::Rover;
-use crate::run::{self, GameState, HINT_COLOR, RecordsTable, RunWorld, TITLE_COLOR};
+use crate::run::{self, GameState, HINT_COLOR, RunWorld, TITLE_COLOR};
 use crate::settings::Settings;
 
 /// Быстрая игра: хост начинает сам через столько секунд после второго игрока.
 pub const QUICK_START: f32 = 30.0;
+
+/// Реванш: после сетевого забега, когда все снова в лобби, хост начинает сам через столько секунд.
+pub const REMATCH_START: f32 = 5.0;
+
+/// Лобби открыто после сетевого забега «ещё раз» (а не из меню): все готовы — реванш начнётся сам.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Rematch(pub bool);
 
 /// Код комнаты скопирован (строка «скопировано» под кодом).
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +64,15 @@ struct Together(Option<f32>);
 struct SoloPlayers(u8);
 
 /// Через сколько секунд хост начинает сам: быстрая игра — 30 с после второго, сразу при четверых;
+/// реванш (`rematch`, лобби после забега) — через [`REMATCH_START`], когда вернулись все;
 /// `SPACE_GUARD_NET_START` — для проверок без рук. `None` — только по кнопке.
-pub fn auto_start_after(quick: bool, players: usize, debug: Option<f32>) -> Option<f32> {
+pub fn auto_start_after(quick: bool, players: usize, debug: Option<f32>, rematch: bool) -> Option<f32> {
     if quick && players >= super::protocol::MAX_PLAYERS as usize {
         return Some(0.0);
     }
     match (quick, debug) {
         (_, Some(after)) => Some(after),
+        _ if rematch => Some(REMATCH_START),
         (true, None) => Some(QUICK_START),
         (false, None) => None,
     }
@@ -100,6 +109,9 @@ impl Plugin for LobbyPlugin {
             .init_resource::<Copied>()
             .init_resource::<Countdown>()
             .init_resource::<Together>()
+            .init_resource::<Rematch>()
+            .add_systems(OnExit(GameState::GameOver), |mut rematch: ResMut<Rematch>| rematch.0 = true)
+            .add_systems(OnEnter(GameState::Menu), |mut rematch: ResMut<Rematch>| rematch.0 = false)
             .add_systems(Startup, |mut commands: Commands, count: Res<PlayerCount>| commands.insert_resource(SoloPlayers(count.0)))
             .add_systems(OnEnter(GameState::Lobby), enter_lobby)
             .add_systems(OnEnter(GameState::Menu), restore_solo_rovers)
@@ -178,7 +190,7 @@ fn host_lobby(
     session: Res<Session>,
     link: Res<NetLink>,
     settings: Res<Settings>,
-    records: Res<RecordsTable>,
+    net_name: Res<super::NetName>,
     state: Res<State<GameState>>,
     mut view: ResMut<LobbyView>,
 ) {
@@ -189,7 +201,7 @@ fn host_lobby(
     let mut players = vec![LobbyPlayer {
         ready: in_lobby,
         player: 0,
-        name: records.table(settings.difficulty).last_name.clone(),
+        name: net_name.0.clone(),
         device_class: super::device_class(&crate::profile::get().name),
     }];
     let mut remote: Vec<LobbyPlayer> = session
@@ -431,6 +443,7 @@ fn lobby_input(
     room: Res<Room>,
     (mut copied, mut countdown, mut together): (ResMut<Copied>, ResMut<Countdown>, ResMut<Together>),
     mut leave: MessageWriter<crate::rooms::LeaveNetwork>,
+    rematch: Res<Rematch>,
     mut start: StartParams,
 ) {
     if start.world.busy() {
@@ -473,9 +486,9 @@ fn lobby_input(
     let ready = can_start(*role, &view.lobby);
     let now = time.elapsed_secs();
     together.0 = if ready { Some(together.0.unwrap_or(now)) } else { None };
-    let after = auto_start_after(quick, view.lobby.players.len(), auto_start());
+    let after = auto_start_after(quick, view.lobby.players.len(), auto_start(), rematch.0);
     let left = after.zip(together.0).map(|(after, since)| after - (now - since));
-    let shown = if quick { left.map(|left| left.max(0.0).ceil() as u32) } else { None };
+    let shown = if quick || rematch.0 { left.map(|left| left.max(0.0).ceil() as u32) } else { None };
     countdown.set_if_neq(Countdown(shown));
     let auto = left.is_some_and(|left| left <= 0.0);
     let pressed = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || tap.0.is_some();
@@ -608,7 +621,7 @@ fn draw_lobby(
             screen.spawn(run::screen_line("CONNECTING TO THE HOST...", 30.0, HINT_COLOR));
         } else {
             for player in &view.lobby.players {
-                let mut label = format!("{:<5}  {}", player.name, device_label(player.device_class));
+                let mut label = format!("{:<8}  {}", player.name, device_label(player.device_class));
                 if player.player == 0 {
                     label.push_str("  HOST");
                 }
@@ -643,7 +656,7 @@ fn draw_lobby(
                 if touch {
                     screen.spawn(run::touch_key(crate::touch::TapAction::Key(KeyCode::KeyP), "PLAY ALONE", 170.0, &ui_scale, Color::WHITE));
                 }
-            } else if let (true, Some(left)) = (quick, countdown.0) {
+            } else if let Some(left) = countdown.0 {
                 screen.spawn(run::screen_line(format!("THE RUN STARTS IN {left} S"), 32.0, TITLE_COLOR));
                 if can_start(*role, &view.lobby) {
                     screen.spawn(run::hint_line_touch("ENTER - START NOW", "{A} - START NOW", "TAP - START NOW", 22.0, HINT_COLOR));
@@ -674,10 +687,13 @@ mod tests {
 
     #[test]
     fn автостарт_быстрой_игры() {
-        assert_eq!(auto_start_after(true, 2, None), Some(QUICK_START));
-        assert_eq!(auto_start_after(true, 4, None), Some(0.0), "четверо — сразу");
-        assert_eq!(auto_start_after(false, 2, None), None, "комната по коду — по кнопке");
-        assert_eq!(auto_start_after(false, 2, Some(5.0)), Some(5.0));
+        assert_eq!(auto_start_after(true, 2, None, false), Some(QUICK_START));
+        assert_eq!(auto_start_after(true, 4, None, false), Some(0.0), "четверо — сразу");
+        assert_eq!(auto_start_after(false, 2, None, false), None, "комната по коду — по кнопке");
+        assert_eq!(auto_start_after(false, 2, Some(5.0), false), Some(5.0));
+        // Реванш после забега — сам и быстро, и в комнате по коду, и в быстрой игре.
+        assert_eq!(auto_start_after(false, 2, None, true), Some(REMATCH_START));
+        assert_eq!(auto_start_after(true, 2, None, true), Some(REMATCH_START));
     }
 
     #[test]

@@ -140,8 +140,11 @@
   службы и ретранслятора — `src/net/server.rs`: вшивается при сборке переменными `SPACE_GUARD_BUILD_SERVER=EndpointId@IP:порт`,
   `SPACE_GUARD_BUILD_RELAY=https://IP:порт`, `SPACE_GUARD_BUILD_RELAY_ROOT="$(cat root.pem)"` (без них сервера в сборке нет; отладка — `--server=EndpointId@IP:порт
   --relay=https://IP:порт --relay-root=root.pem [--relay-quic=порт]`). Выход в меню из лобби или забега — выход
-  из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Enter на экране конца сетевого забега
-  («AGAIN») — снова в лобби той же комнаты (`RunWorld::open_lobby`): хост начнёт, когда вернутся все (`ready` снимается при старте). Две копии одного аккаунта на
+  из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Экран конца сетевого забега короткий
+  («MISSION OVER», сравнение игроков, забег сам пишется в рекорды под ником); Enter («PLAY AGAIN») — снова в лобби той же
+  комнаты (`RunWorld::open_lobby`): когда вернутся все, реванш начнётся сам через 5 с (`lobby::Rematch`; `ready` снимается при
+  старте). Сетевой ник (позывной) — `Account::callsign` в `account.json`, меняется на экране «Мультиплеер» («CHANGE CALLSIGN»),
+  своё имя в сети — ресурс `net::NetName`; имя рекордов одиночной игры от сетевой игры не меняется. Две копии одного аккаунта на
   одном компьютере: сервер `run … --debug-accounts`, игры с `SPACE_GUARD_DEBUG_ACCOUNT=host|client`; без рук —
   `SPACE_GUARD_ROOM=create|quick|<код>`, `SPACE_GUARD_NET_START=секунд`, `SPACE_GUARD_SCENE=gameover
   SPACE_GUARD_DIE_AT=секунд` (у хоста гибнут все), `SPACE_GUARD_KEYS_IN=lobby SPACE_GUARD_KEYS=c,p`, на экранах конца забега по очереди — `SPACE_GUARD_OVER_KEYS=enter@3,esc@2`,

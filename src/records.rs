@@ -77,9 +77,13 @@ impl Default for Records {
     }
 }
 
-/// Годится ли имя: от одной до пяти латинских букв или цифр. Прежние имена из трёх тоже годятся.
+/// Самое длинное имя в таблице: сетевой ник длиннее имени, набираемого в конце одиночного забега.
+pub const STORED_NAME_MAX: usize = crate::google_auth::CALLSIGN_MAX;
+
+/// Годится ли имя: от одной до [`STORED_NAME_MAX`] латинских букв или цифр. Набирается в конце
+/// одиночного забега до [`NAME_LENGTH`], сетевой забег записывается под ником.
 pub fn is_valid_name(name: &str) -> bool {
-    (1..=NAME_LENGTH).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    (1..=STORED_NAME_MAX).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 impl Records {
@@ -132,7 +136,11 @@ impl Records {
         if !is_valid_name(&name) || !seconds.is_finite() || seconds < 0.0 {
             return None;
         }
-        self.last_name.clone_from(&name);
+        // Имя по умолчанию для ввода в конце одиночного забега — только из одиночных: сетевой забег
+        // пишется под ником и его не трогает.
+        if players <= 1 {
+            self.last_name.clone_from(&name);
+        }
         let place = self.place_for(seconds)?;
         self.records.insert(place, Record { name, seconds, players: players.max(1) });
         self.records.truncate(MAX_RECORDS);
@@ -286,7 +294,7 @@ mod tests {
     fn invalid_entries_are_dropped() {
         let json = r#"{ "last_name": "слишком длинное", "records": [
             { "name": "IVA", "seconds": 187.25 },
-            { "name": "TOOLONG", "seconds": 300.0 },
+            { "name": "TOOLONGNAME", "seconds": 300.0 },
             { "name": "", "seconds": 200.0 },
             { "name": "NEG", "seconds": -5.0 },
             { "name": "SER", "seconds": 250.5 }
@@ -303,7 +311,10 @@ mod tests {
         assert!(is_valid_name("A1b"));
         assert!(is_valid_name("ROVER"));
         assert!(!is_valid_name(""));
-        assert!(!is_valid_name("ROVERS"));
+        // Сетевой ник — до восьми знаков.
+        assert!(is_valid_name("ROVERS"));
+        assert!(is_valid_name("SKYPILOT"));
+        assert!(!is_valid_name("SKYPILOT1"));
         assert!(!is_valid_name("L N"));
         assert!(!is_valid_name("ЛУН"));
         let mut table = Records::default();

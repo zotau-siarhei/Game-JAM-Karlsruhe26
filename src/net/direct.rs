@@ -24,8 +24,6 @@ use super::protocol::MAX_PLAYERS;
 use super::protocol::play::{Control, DIRECT_PORT, DeviceClass, PROTOCOL, Refusal};
 use super::sim::NetSim;
 use crate::frame::GameSet;
-use crate::run::RecordsTable;
-use crate::settings::Settings;
 
 pub use crate::netplay::NetRole;
 
@@ -221,8 +219,7 @@ fn handshake(
     link: Res<NetLink>,
     role: Res<NetRole>,
     mut session: ResMut<Session>,
-    records: Res<RecordsTable>,
-    settings: Res<Settings>,
+    net_name: Res<super::NetName>,
     state: Res<State<crate::run::GameState>>,
     (log, time): (Res<super::events::EventLog>, Res<Time<Real>>),
     mut controls: MessageWriter<NetControl>,
@@ -268,7 +265,7 @@ fn handshake(
                         link.send(peer, &Control::Rejoin { player, session_token: session.session_token, last_event_id: log.last_applied });
                         continue;
                     }
-                    let name = records.table(settings.difficulty).last_name.clone();
+                    let name = net_name.0.clone();
                     let device_class = super::device_class(&crate::profile::get().name);
                     let player = session.seat;
                     link.send(peer, &Control::Hello { protocol: protocol(), name, device_class, player });
@@ -351,6 +348,8 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
         refuse(link, peer, Refusal::BadRequest);
         return None;
     };
+    // Ник чужого устройства — в тех же рамках, что свой: буквы, цифры, не длиннее предела.
+    let name = Some(crate::google_auth::clean_callsign(&name)).filter(|name| !name.is_empty()).unwrap_or_else(|| "PILOT".into());
     if theirs != protocol() {
         info!("Сеть: отказ «{name}»: другая версия протокола ({theirs}, у хоста {})", protocol());
         refuse(link, peer, Refusal::WrongVersion);
