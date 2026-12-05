@@ -15,6 +15,14 @@
 //! короткое касание даёт [`TouchTap`] (экраны вне забега ищут под ним строку), горизонтальный
 //! свайп — [`TouchSwipe`].
 //!
+//! Стик езды плавающий: палец в пределах [`layout::DRIVE_FOLLOW`] радиусов от центра его не тянет, дальше —
+//! тянет за собой, но весь стик остаётся на экране. Касание стика может оборваться само: палец сполз за край,
+//! касание отменила система, сенсор на миг сбросил все пальцы (на A059 — через 30–200 мс палец снова на
+//! экране). Поэтому новый палец в области езды в течение [`layout::REGRAB_SECONDS`] берёт стик с прежним
+//! центром, а наклон держится [`layout::REGRAB_SECONDS`] после обрыва у края и отмены и
+//! [`layout::DROPOUT_HOLD`] после конца касания посреди экрана. Без этого новое касание ставило стик заново
+//! под пальцем, и луноход вставал.
+//!
 //! Размеры — в dp: на Android логическая точка окна — dp, в браузере на телефоне холст рисует
 //! в `platform::canvas_scale` раз меньше точек, чем у страницы.
 
@@ -55,6 +63,17 @@ pub mod layout {
     pub const AIM_HOME: (f32, f32) = (110.0, 98.0);
     /// Мёртвая зона стика езды, доля радиуса.
     pub const DRIVE_DEADZONE: f32 = 0.12;
+    /// Палец ходит, не сдвигая стик езды, так далеко, доля радиуса; дальше тянет центр за собой. Наклон
+    /// полный уже на радиусе: запас нужен, чтобы стик не уползал за пальцем к краю экрана.
+    pub const DRIVE_FOLLOW: f32 = 1.6;
+    /// Касание стика езды, кончившееся ближе к краю экрана, dp, — палец соскользнул, а не отпущен.
+    pub const EDGE_SLIP: f32 = 20.0;
+    /// Сколько стик езды ждёт палец после обрыва касания, с: новый палец берёт прежний центр; после
+    /// обрыва у края или отмены системой столько же держится и наклон.
+    pub const REGRAB_SECONDS: f32 = 0.4;
+    /// Сколько держится наклон, когда касание стика езды кончилось посреди экрана, с: сенсор теряет палец
+    /// и там, а обычное отпускание почти не докатывается.
+    pub const DROPOUT_HOLD: f32 = 0.2;
     /// Оттяжка стика прицела, после которой прицел и огонь, доля радиуса.
     pub const AIM_DEADZONE: f32 = 0.2;
     /// Короткое касание: не дольше, с, и не дальше доли радиуса прицела.
@@ -260,6 +279,10 @@ pub struct TouchControls {
     point: Option<Vec2>,
     /// Угол между двумя пальцами в наведении авиаудара, не отданный шагами поворота.
     twist: Option<f32>,
+    /// Стик езды, чьё касание кончилось: центр, наклон, когда (реальное время, с) и сколько держать наклон, с.
+    slipped: Option<(Vec2, Vec2, f64, f32)>,
+    /// Стик прицела, чьё долгое касание кончилось: центр и когда. Палец в течение [`REGRAB_SECONDS`] берёт его.
+    aim_slipped: Option<(Vec2, f64)>,
     /// Стики сейчас на экране: центр и рукоять (логические точки), для экранных элементов.
     pub drive_stick: Option<(Vec2, Vec2)>,
     pub aim_stick: Option<(Vec2, Vec2)>,
@@ -336,6 +359,12 @@ impl Layout {
 
     fn in_drive_zone(&self, point: Vec2) -> bool {
         point.x < self.size.x * DRIVE_ZONE_RIGHT && point.y > self.size.y * ZONE_TOP
+    }
+
+    /// Точка ближе [`EDGE_SLIP`] dp к краю экрана: здесь сенсор теряет палец.
+    fn at_edge(&self, point: Vec2) -> bool {
+        let edge = EDGE_SLIP * self.unit;
+        point.x < edge || point.y < edge || point.x > self.size.x - edge || point.y > self.size.y - edge
     }
 
     fn in_aim_zone(&self, point: Vec2) -> bool {
@@ -527,6 +556,8 @@ fn release_on_blur(
     controls.tap_fire = 0.0;
     controls.point = None;
     controls.twist = None;
+    controls.slipped = None;
+    controls.aim_slipped = None;
     controls.drive_stick = None;
     controls.aim_stick = None;
 }
@@ -652,8 +683,15 @@ fn read_touches(
             )
         };
         let base = match control {
-            Control::Drive => layout.stick_base(point, layout.drive_radius()),
-            Control::Aim => layout.stick_base(point, layout.aim_radius()),
+            Control::Drive => match controls.slipped.take() {
+                // Палец вернулся после соскальзывания: стик с прежним центром, наклон не прерывается.
+                Some((base, _, at, _)) if now - at <= f64::from(REGRAB_SECONDS) => base,
+                _ => layout.stick_base(point, layout.drive_radius()),
+            },
+            Control::Aim => match controls.aim_slipped.take() {
+                Some((base, at)) if now - at <= f64::from(REGRAB_SECONDS) => base,
+                _ => layout.stick_base(point, layout.aim_radius()),
+            },
             _ => point,
         };
         if let Control::Button(action) = control {
@@ -692,7 +730,24 @@ fn read_touches(
         let Some(finger) = controls.fingers.remove(&id) else {
             continue;
         };
+        if finger.control == Control::Drive && playing {
+            let tilt = deadzone(stick_tilt(finger.base, point, layout.drive_radius()), DRIVE_DEADZONE);
+            let slipped = !released || layout.at_edge(point);
+            let hold = if slipped { REGRAB_SECONDS } else { DROPOUT_HOLD };
+            controls.slipped = Some((finger.base, tilt, now, hold));
+            if slipped {
+                info!(
+                    "Касания: палец стика езды {} у ({:.0}, {:.0}) — стик ждёт его {REGRAB_SECONDS} с",
+                    if released { "соскользнул с экрана" } else { "отменён системой" },
+                    point.x,
+                    point.y
+                );
+            }
+        }
         let short = released && now - finger.started <= f64::from(TAP_SECONDS) && !finger.moved;
+        if finger.control == Control::Aim && playing && !short {
+            controls.aim_slipped = Some((finger.base, now));
+        }
         match finger.control {
             Control::Aim if short && playing => {
                 input.snap = true;
@@ -739,7 +794,7 @@ fn read_touches(
         match finger.control {
             Control::Drive if playing => {
                 let radius = layout.drive_radius();
-                finger.base = follow_base(finger.base, point, radius);
+                finger.base = layout.stick_base(follow_base(finger.base, point, radius * DRIVE_FOLLOW), radius);
                 let tilt = deadzone(stick_tilt(finger.base, point, radius), DRIVE_DEADZONE);
                 input.drive_world = to_world(tilt, axes);
                 controls.drive_stick = Some((
@@ -778,6 +833,21 @@ fn read_touches(
                 strike_fingers.push((touch.previous_position(), point))
             }
             _ => {}
+        }
+    }
+
+    // Касание стика езды оборвалось: пока палец не вернулся, луноход едет, как ехал (недолго), а стик
+    // ждёт палец на прежнем месте.
+    if controls.drive_stick.is_none()
+        && let Some((base, tilt, at, hold)) = controls.slipped
+    {
+        let since = now - at;
+        if !playing || since > f64::from(REGRAB_SECONDS) {
+            controls.slipped = None;
+        } else if since <= f64::from(hold) {
+            input.drive_world = to_world(tilt, axes);
+            let knob = base + Vec2::new(tilt.x, -tilt.y) * layout.drive_radius();
+            controls.drive_stick = Some((base, knob));
         }
     }
 
@@ -1314,6 +1384,14 @@ mod tests {
         // Палец ушёл на 100 вправо: центр подтянулся на 40.
         let moved = follow_base(base, Vec2::new(200.0, 300.0), 60.0);
         assert!((moved - Vec2::new(140.0, 300.0)).length() < 1e-4, "{moved}");
+    }
+
+    #[test]
+    fn край_экрана_это_соскальзывание() {
+        let layout = phone();
+        assert!(layout.at_edge(Vec2::new(5.0, 200.0)));
+        assert!(layout.at_edge(Vec2::new(300.0, 355.0)));
+        assert!(!layout.at_edge(Vec2::new(120.0, 260.0)));
     }
 
     #[test]
