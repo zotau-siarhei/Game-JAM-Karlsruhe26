@@ -72,7 +72,40 @@ impl Default for AudioOutput {
     }
 }
 
-/// Opens the default output device; the error callback raises `lost` when the device is gone.
+/// Space Guard: stream errors are logged at most once per this interval.
+#[cfg(not(target_arch = "wasm32"))]
+const ERROR_LOG_EVERY: core::time::Duration = core::time::Duration::from_secs(5);
+
+/// Space Guard: the stream error log of one stream. A broken ALSA stream (Bluetooth headphones
+/// after a hiccup) reports `alsa::poll() returned POLLERR` in a tight loop, tens of thousands of times
+/// a second; a log line per report wrote 5.5 GB in 12 minutes, filled the disk, and writes to the
+/// full disk stalled the game for seconds. Repeats are counted and reported with the next line.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ErrorLog {
+    last: Option<std::time::Instant>,
+    repeated: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ErrorLog {
+    fn report(&mut self, err: &rodio::cpal::StreamError) {
+        let now = std::time::Instant::now();
+        if self.last.is_some_and(|last| now.duration_since(last) < ERROR_LOG_EVERY) {
+            self.repeated += 1;
+            return;
+        }
+        if self.repeated > 0 {
+            warn!("audio stream error: {err} (errors since the last report: {})", self.repeated);
+        } else {
+            warn!("audio stream error: {err}");
+        }
+        self.last = Some(now);
+        self.repeated = 0;
+    }
+}
+
+/// Opens the default output device; the error callback raises `lost` when the stream is broken.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_default(lost: &Arc<AtomicBool>) -> (Option<MixerDeviceSink>, Option<rodio::cpal::DeviceId>) {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
@@ -83,18 +116,18 @@ fn open_default(lost: &Arc<AtomicBool>) -> (Option<MixerDeviceSink>, Option<rodi
     };
     let id = device.id().ok();
     let flag = lost.clone();
+    let mut errors = ErrorLog::default();
     let stream = DeviceSinkBuilder::from_device(device)
         .and_then(|builder| {
             builder
                 .with_error_callback(move |err| {
-                    if matches!(
-                        err,
-                        rodio::cpal::StreamError::DeviceNotAvailable
-                            | rodio::cpal::StreamError::StreamInvalidated
-                    ) {
+                    // Any error but an underrun means a broken stream: `follow_output_device`
+                    // reopens it. ALSA never recovers from `POLLERR` by itself: the sound was gone
+                    // until a restart, and the error loop kept a core busy.
+                    if !matches!(err, rodio::cpal::StreamError::BufferUnderrun) {
                         flag.store(true, Ordering::Relaxed);
                     }
-                    warn!("audio stream error: {err}");
+                    errors.report(&err);
                 })
                 .open_stream()
         })

@@ -11,6 +11,8 @@ mod alarm;
 mod android;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(not(target_arch = "wasm32"))]
+mod log_queue;
 mod anim_lod;
 mod arsenal;
 mod audio_events;
@@ -212,6 +214,9 @@ fn main() {
         // На iOS лог ещё и в файл песочницы: с телефона системный лог не достать (`ios.rs`).
         #[cfg(target_os = "ios")]
         custom_layer: ios::file_log_layer,
+        // Строки лога пишет свой поток: медленный stderr (файл на заполненном диске) не держит кадр.
+        #[cfg(not(target_arch = "wasm32"))]
+        fmt_layer: log_queue::fmt_layer,
         ..default()
     }).set(AssetPlugin {
         // В браузере каждый ненайденный файл `.meta` — лишний запрос с ошибкой 404,
@@ -267,6 +272,9 @@ fn main() {
         .add_systems(Startup, spawn_light)
         .run();
     trail::clean("exit");
+    // Последние строки (итог проверки или замера) дописываются до выхода.
+    #[cfg(not(target_arch = "wasm32"))]
+    log_queue::flush();
     // winit строит цикл событий один раз на процесс. Android держит процесс после выхода из игры
     // и открывает в нём новую активность (иконка, «открыть» после установки): второй запуск
     // падал с «Failed to build event loop: RecreationAttempt». Процесс уходит вместе с игрой.
