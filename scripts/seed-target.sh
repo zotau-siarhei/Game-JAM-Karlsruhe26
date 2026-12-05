@@ -71,6 +71,7 @@ if [[ "$(uname)" == "Darwin" ]]; then
     # Клон APFS; на другой файловой системе — обычная копия.
     cp -c -R "$source/target" target 2>/dev/null || { rm -rf target; cp -R "$source/target" target; }
 else
-    cp -R --reflink=auto "$source/target" target
+    # С временами файлов: по ним cargo решает, что собрано; без `-a` он пересобирал все зависимости.
+    cp -a --reflink=auto "$source/target" target
 fi
 echo "готово: теперь cargo build пересоберёт только сам крейт игры"
