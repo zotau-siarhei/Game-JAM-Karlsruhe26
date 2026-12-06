@@ -263,6 +263,8 @@ struct Finger {
     base: Vec2,
     /// Палец уходил дальше короткого касания.
     moved: bool,
+    /// Палец подхватил стик после обрыва прежнего касания (центр прежний).
+    regrabbed: bool,
 }
 
 /// Состояние сенсорного управления: пальцы и то, что они держат.
@@ -682,10 +684,14 @@ fn read_touches(
                 driving,
             )
         };
+        let mut regrabbed = false;
         let base = match control {
             Control::Drive => match controls.slipped.take() {
-                // Палец вернулся после соскальзывания: стик с прежним центром, наклон не прерывается.
-                Some((base, _, at, _)) if now - at <= f64::from(REGRAB_SECONDS) => base,
+                // Палец вернулся после обрыва: стик с прежним центром, наклон не прерывается.
+                Some((base, _, at, _)) if now - at <= f64::from(REGRAB_SECONDS) => {
+                    regrabbed = true;
+                    base
+                }
                 _ => layout.stick_base(point, layout.drive_radius()),
             },
             Control::Aim => match controls.aim_slipped.take() {
@@ -706,6 +712,7 @@ fn read_touches(
                 started: now,
                 base,
                 moved: false,
+                regrabbed,
             },
         );
     }
@@ -730,7 +737,9 @@ fn read_touches(
         let Some(finger) = controls.fingers.remove(&id) else {
             continue;
         };
-        if finger.control == Control::Drive && playing {
+        // Короткое касание без сдвига (палец задел экран, пока вставал на место) центр стика не задаёт.
+        let held = finger.regrabbed || finger.moved || now - finger.started > f64::from(TAP_SECONDS);
+        if finger.control == Control::Drive && playing && held {
             let tilt = deadzone(stick_tilt(finger.base, point, layout.drive_radius()), DRIVE_DEADZONE);
             let slipped = !released || layout.at_edge(point);
             let hold = if slipped { REGRAB_SECONDS } else { DROPOUT_HOLD };
