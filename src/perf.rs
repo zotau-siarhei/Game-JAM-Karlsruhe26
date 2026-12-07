@@ -605,7 +605,8 @@ fn log_bench(
         let visible = meshes.iter().filter(|(v, _)| v.get()).count();
         let casters = meshes.iter().filter(|(_, no_shadow)| !no_shadow).count();
         info!("  meshes {} (visible {visible}, shadow casters {casters})", meshes.iter().count());
-        info!("  shadow triangles {}", shadows.summary());
+        // Оценка сверху: меши без `NotShadowCaster`, включены ли тени и виден ли меш солнцу — не проверяется.
+        info!("  shadow casters triangles (potential) {}", shadows.summary());
         info!(
             "Bench {:.0} s: FPS {:.1}, frame {:.2} ms, worst {:.1} ms, quality {:?}, profile {}, scale {:.2}; {}; late pipelines {late} ({late_ms:.0} ms)",
             clock.total,

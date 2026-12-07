@@ -247,6 +247,9 @@ fn paint_rovers(
     if added.is_empty() && flash_ended.read().count() == 0 {
         return;
     }
+    // Исходник свой у каждого лунохода (запасной облик, грунтозацепы) исчезает вместе с ним: его
+    // копии больше не понадобятся. Без этого каждый новый забег в сети добавлял копии навсегда.
+    paints.0.retain(|(_, original), _| materials.contains(*original));
     for (rover, player) in &rovers {
         for entity in children.iter_descendants(rover) {
             let Ok(mut material) = meshes.get_mut(entity) else {
@@ -756,6 +759,10 @@ fn apply_soot(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut soots: Local<HashMap<Entity, Soot>>,
 ) {
+    // Копоть ушедших луноходов не нужна.
+    if soots.len() > rovers.iter().count() {
+        soots.retain(|rover, _| rovers.contains(*rover));
+    }
     // У каждого игрока свои материалы (`paint_rovers`): копоть одного не пачкает другого.
     for (rover, health) in &rovers {
         let soot = soots.entry(rover).or_default();

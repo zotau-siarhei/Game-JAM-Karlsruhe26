@@ -110,14 +110,17 @@ impl PlayerStats {
         })
     }
 
+    /// Число из сети — неотрицательное и конечное: таблица выделяет лучшее, а новый хост после смены
+    /// продолжает счёт с него.
     pub fn from_wire(wire: &crate::net::protocol::play::Stats) -> Self {
+        let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         Self(wire.map(|l| PlayerLine {
             present: l.present,
-            dealt: l.dealt,
-            taken: l.taken,
-            healed: l.healed,
+            dealt: clean(l.dealt),
+            taken: clean(l.taken),
+            healed: clean(l.healed),
             kills: l.kills,
-            alive: l.alive,
+            alive: clean(l.alive),
         }))
     }
 }
