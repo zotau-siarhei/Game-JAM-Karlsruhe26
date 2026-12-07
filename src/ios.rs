@@ -96,12 +96,14 @@ pub fn device() -> Device {
     *DEVICE.get_or_init(|| {
         /// `MTLGPUFamilyApple1`; `Apple<N>` = 1000 + N.
         const APPLE: isize = 1000;
-        // SAFETY: функции Metal и Foundation без побочных эффектов; объекты живут всё время процесса.
-        // Каждый ответ может оказаться nil — тогда ссылки нет (`as_ref`), а не разыменование нуля.
-        unsafe {
-            let metal = MTLCreateSystemDefaultDevice().as_ref();
+        // SAFETY: функции Metal и Foundation без побочных эффектов. Каждый ответ может оказаться nil —
+        // тогда ссылки нет (`Option`), а не разыменование нуля. До цикла событий у главного потока нет
+        // своего пула автоосвобождения: временные объекты освобождает этот.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            // Устройство Metal отдаётся во владение (+1): `Retained` освобождает его после чтения.
+            let metal: Option<Retained<AnyObject>> = Retained::from_raw(MTLCreateSystemDefaultDevice());
             // Семейства накопительные: берётся самое новое, которое устройство поддерживает.
-            let apple_family = metal.map_or(0, |metal| {
+            let apple_family = metal.as_deref().map_or(0, |metal| {
                 (1..=16).rev().find(|n| msg_send![metal, supportsFamily: APPLE + *n as isize]).unwrap_or(0)
             });
             let info: *mut AnyObject = msg_send![objc2::class!(NSProcessInfo), processInfo];
@@ -112,7 +114,7 @@ pub fn device() -> Device {
                 available: os_proc_available_memory() as u64,
                 tablet: is_tablet(),
             }
-        }
+        })
     })
 }
 
@@ -160,8 +162,10 @@ fn watch_thermal(time: Res<Time<Real>>, mut next: Local<f32>) {
         return;
     }
     *next = now + 2.0;
-    // SAFETY: `NSProcessInfo.processInfo` есть всегда, оба свойства только читаются.
-    let Some((thermal, low_power)): Option<(isize, bool)> = (unsafe {
+    // SAFETY: `NSProcessInfo.processInfo` есть всегда, оба свойства только читаются. Система идёт в
+    // потоке пула Bevy без своего пула автоосвобождения: без этого временные объекты копились бы
+    // до конца потока.
+    let Some((thermal, low_power)): Option<(isize, bool)> = objc2::rc::autoreleasepool(|_| unsafe {
         let info: *mut AnyObject = msg_send![objc2::class!(NSProcessInfo), processInfo];
         info.as_ref().map(|info| (msg_send![info, thermalState], msg_send![info, isLowPowerModeEnabled]))
     }) else {
@@ -187,7 +191,8 @@ fn watch_thermal(time: Res<Time<Real>>, mut next: Local<f32>) {
 /// без прав администратора не достать, а файл песочницы забирает
 /// `xcrun devicectl device copy from --domain-type appDataContainer --domain-identifier
 /// io.github.zotausiarhei.spaceguard --source "Library/Application Support/space_guard.log"`.
-/// Файл начинается заново при каждом запуске.
+/// Файл начинается заново при каждом запуске и не растёт больше [`LOG_FILE_LIMIT`]. Строки пишутся
+/// сразу, без очереди: последние строки перед падением должны попасть в файл.
 pub fn file_log_layer(_app: &mut App) -> Option<bevy::log::BoxedLayer> {
     use bevy::log::tracing_subscriber::{Layer, fmt};
     let dir = data_dir()?;
@@ -196,9 +201,39 @@ pub fn file_log_layer(_app: &mut App) -> Option<bevy::log::BoxedLayer> {
     Some(
         fmt::layer()
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(std::sync::Mutex::new(CappedLog { file, left: LOG_FILE_LIMIT }))
             .boxed(),
     )
+}
+
+/// Предел файла лога за запуск, байт: обычный долгий забег пишет сотни килобайт, а повторяющееся
+/// предупреждение без предела заняло бы место на телефоне.
+const LOG_FILE_LIMIT: u64 = 32 << 20;
+
+/// Файл лога с пределом: после [`LOG_FILE_LIMIT`] байт строки отбрасываются, в конце — пометка.
+struct CappedLog {
+    file: std::fs::File,
+    /// Сколько байт ещё можно записать.
+    left: u64,
+}
+
+impl std::io::Write for CappedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Ok(buf.len());
+        }
+        let written = self.file.write(buf)?;
+        self.left = self.left.saturating_sub(written as u64);
+        if self.left == 0 {
+            let note = format!("\n… лог обрезан: больше {} МБ за запуск\n", LOG_FILE_LIMIT >> 20);
+            let _ = self.file.write_all(note.as_bytes());
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// Меньше этого до предела процесса — «мало памяти»: обломков вдвое меньше (`profile::low_memory`).
@@ -216,8 +251,8 @@ fn log_memory(time: Res<Time<Real>>, mut next: Local<f32>) {
     *next = now + 10.0;
     // SAFETY: функция без аргументов, только читает счётчик процесса.
     let available = unsafe { os_proc_available_memory() };
-    // В симуляторе предела нет, функция отдаёт 0.
-    if available == 0 {
+    // В симуляторе предела нет, функция отдаёт 0. На телефоне 0 — предел уже исчерпан: памяти мало.
+    if available == 0 && cfg!(target_abi = "sim") {
         return;
     }
     info!("iOS: памяти до предела {} МБ", available / (1024 * 1024));

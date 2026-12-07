@@ -93,6 +93,9 @@ fn write(led: &Led, color: Vec3) -> std::io::Result<()> {
 #[derive(Resource, Default)]
 struct SysLeds {
     leds: Vec<Led>,
+    /// Светодиоды, запись в которые отказала (нет прав): до перечитывания списка их не трогаем,
+    /// а не пробуем снова на каждый новый цвет.
+    blocked: Vec<bool>,
     /// Сколько осталось до перечитывания списка, с.
     rescan: f32,
     /// Последний записанный цвет: пишем только изменения.
@@ -113,31 +116,38 @@ fn apply(light: Res<PadLight>, time: Res<Time<Real>>, mut leds: ResMut<SysLeds>)
             leds.leds = found;
             leds.written = None;
         }
+        // Отказавшим — новая попытка с текущим цветом: права могли выдать.
+        if leds.blocked.contains(&true) {
+            leds.written = None;
+        }
+        let count = leds.leds.len();
+        leds.blocked = vec![false; count];
     }
-    if leds.leds.is_empty() || leds.written.is_some_and(|c| c.distance(light.0) < 0.02) {
+    if leds.blocked.iter().all(|blocked| *blocked) || leds.written.is_some_and(|c| c.distance(light.0) < 0.02) {
         return;
     }
+    let leds = &mut *leds;
     let mut failed = None;
-    for led in &leds.leds {
+    for (led, blocked) in leds.leds.iter().zip(&mut leds.blocked) {
+        if *blocked {
+            continue;
+        }
         if let Err(error) = write(led, light.0) {
+            *blocked = true;
             failed = Some(error);
         }
     }
-    match failed {
-        None => leds.written = Some(light.0),
-        Some(error) => {
-            // Не долбим запись каждый кадр: следующая попытка — с перечитыванием списка.
-            leds.written = Some(light.0);
-            if !leds.warned {
-                leds.warned = true;
-                warn!(
-                    "Световая панель геймпада: нет записи в {LEDS} ({error}). Права даёт правило udev, \
-                     например /etc/udev/rules.d/70-space-guard-lightbar.rules:\n\
-                     ACTION==\"add\", SUBSYSTEM==\"leds\", KERNEL==\"input*:rgb:indicator|*054C*\", \
-                     RUN+=\"/bin/sh -c 'chmod a+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'\""
-                );
-            }
-        }
+    leds.written = Some(light.0);
+    if let Some(error) = failed
+        && !leds.warned
+    {
+        leds.warned = true;
+        warn!(
+            "Световая панель геймпада: нет записи в {LEDS} ({error}). Права даёт правило udev, \
+             например /etc/udev/rules.d/70-space-guard-lightbar.rules:\n\
+             ACTION==\"add\", SUBSYSTEM==\"leds\", KERNEL==\"input*:rgb:indicator|*054C*\", \
+             RUN+=\"/bin/sh -c 'chmod a+w /sys%p/brightness /sys%p/multi_intensity 2>/dev/null; true'\""
+        );
     }
 }
 

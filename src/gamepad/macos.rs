@@ -96,6 +96,9 @@ struct Pad {
 #[derive(Default)]
 pub(super) struct GcPads {
     pads: Vec<Pad>,
+    /// Сущности отключённых геймпадов: Bevy их не удаляет (снимает только `Gamepad`), и новое
+    /// подключение берёт такую снова, а не плодит пустые сущности.
+    free: Vec<Entity>,
 }
 
 pub(super) fn poll(
@@ -109,6 +112,7 @@ pub(super) fn poll(
     // SAFETY: список подключённых геймпадов; объекты удерживаются Retained.
     let current: Vec<Retained<GCController>> = unsafe { GCController::controllers() }.to_vec();
     let same = |a: &Retained<GCController>, b: &Retained<GCController>| Retained::as_ptr(a) == Retained::as_ptr(b);
+    let pads = &mut *pads;
 
     pads.pads.retain(|pad| {
         let alive = current.iter().any(|c| same(c, &pad.controller));
@@ -116,6 +120,7 @@ pub(super) fn poll(
             let event = GamepadConnectionEvent::new(pad.entity, GamepadConnection::Disconnected);
             events.write(event.clone().into());
             connections.write(event);
+            pads.free.push(pad.entity);
         }
         alive
     });
@@ -133,7 +138,10 @@ pub(super) fn poll(
                 let name = name.map_or_else(|| category.to_string(), |name| name.to_string());
                 let category = category.to_string();
                 let sony = category.contains("DualShock") || category.contains("DualSense");
-                let entity = commands.spawn(Name::new(format!("GameController: {name}"))).id();
+                let entity = match pads.free.pop() {
+                    Some(entity) => entity,
+                    None => commands.spawn(Name::new(format!("GameController: {name}"))).id(),
+                };
                 let event = GamepadConnectionEvent::new(
                     entity,
                     GamepadConnection::Connected {

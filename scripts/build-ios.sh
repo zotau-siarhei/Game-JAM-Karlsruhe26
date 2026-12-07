@@ -143,7 +143,10 @@ else
     trap 'rm -rf "$work"' EXIT
     profile=${IOS_PROFILE:-}
     if [[ -z "$profile" ]]; then
+        # Из действующих — самый новый: Xcode выпускает новый профиль, когда добавляют устройство, а
+        # старый (без нового iPhone) остаётся в папке. Профиль под эту игру важнее общего (`*`).
         now=$(date -u +%s)
+        exact="" exact_at=0 wildcard="" wildcard_at=0
         for candidate in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision \
             "$HOME/Library/MobileDevice/Provisioning Profiles"/*.mobileprovision; do
             [[ -f "$candidate" ]] || continue
@@ -151,11 +154,13 @@ else
             app_id=$("$buddy" -c "Print :Entitlements:application-identifier" "$work/p.plist" 2>/dev/null) || continue
             expires=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$(plutil -extract ExpirationDate raw "$work/p.plist")" +%s 2>/dev/null || echo 0)
             ((expires > now)) || continue
+            created=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$(plutil -extract CreationDate raw "$work/p.plist")" +%s 2>/dev/null || echo 0)
             case "$app_id" in
-                *.$bundle_id) profile=$candidate; break ;;
-                *.\*) profile=$candidate ;;
+                *.$bundle_id) if [[ -z "$exact" ]] || ((created > exact_at)); then exact=$candidate exact_at=$created; fi ;;
+                *.\*) if [[ -z "$wildcard" ]] || ((created > wildcard_at)); then wildcard=$candidate wildcard_at=$created; fi ;;
             esac
         done
+        profile=${exact:-$wildcard}
     fi
     if [[ -z "$profile" ]]; then
         echo "нет действующего профиля подготовки для $bundle_id: создай его в Xcode (см. начало скрипта)" >&2

@@ -176,6 +176,8 @@ struct Pad {
     retry: f32,
     /// Отказ уже записан в лог: не повторять его каждые несколько секунд.
     warned: bool,
+    /// Моторы создавались заново после отказа и ещё не сработали: следующий отказ — с паузой.
+    recreated: bool,
     light: Option<Vec3>,
 }
 
@@ -191,6 +193,7 @@ impl Pad {
             motors: None,
             retry: 0.0,
             warned: false,
+            recreated: false,
             light: None,
         }
     }
@@ -221,9 +224,17 @@ impl Pad {
             }
         }
         if let Some(motors) = &mut self.motors {
-            if !motors.set(rumble, dt) {
-                // Движок остановлен системой: при следующей вибрации создадим заново.
+            if motors.set(rumble, dt) {
+                self.recreated = false;
+            } else {
+                // Движок остановлен системой (игра уходила в фон): при следующей вибрации создадим заново.
+                // Отказали и только что созданные моторы — служба вибрации команды не принимает: повтор
+                // через MOTOR_RETRY, а не каждый кадр (создание с запуском движка держит кадр).
                 self.motors = None;
+                if self.recreated {
+                    self.retry = MOTOR_RETRY;
+                }
+                self.recreated = true;
             }
         }
     }
