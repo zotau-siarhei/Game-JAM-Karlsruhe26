@@ -44,6 +44,37 @@ impl Plugin for IosPlugin {
 
 const GIB: f64 = (1u64 << 30) as f64;
 
+/// Кладёт текст в общий буфер обмена (`UIPasteboard`). Только главный поток.
+pub fn copy_text(text: &str) -> bool {
+    use objc2_foundation::NSString;
+    let string = NSString::from_str(text);
+    // SAFETY: UIKit из главного потока (вызывающая система держит `NonSendMarker`).
+    unsafe {
+        let board: *mut AnyObject = msg_send![objc2::class!(UIPasteboard), generalPasteboard];
+        let Some(board) = board.as_ref() else { return false };
+        let _: () = msg_send![board, setString: &*string];
+    }
+    true
+}
+
+/// Открывает адрес в Safari (`UIApplication openURL:options:completionHandler:`). Только главный поток.
+pub fn open_url(url: &str) {
+    use objc2_foundation::NSString;
+    let string = NSString::from_str(url);
+    // SAFETY: UIKit из главного потока; nil на любом шаге — страница не открывается, адрес виден на экране.
+    unsafe {
+        let link: *mut AnyObject = msg_send![objc2::class!(NSURL), URLWithString: &*string];
+        let application: *mut AnyObject = msg_send![objc2::class!(UIApplication), sharedApplication];
+        let (Some(link), Some(application)) = (link.as_ref(), application.as_ref()) else {
+            warn!("iOS: адрес {url} не открыт");
+            return;
+        };
+        let options: *mut AnyObject = msg_send![objc2::class!(NSDictionary), dictionary];
+        let none: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![application, openURL: link, options: options, completionHandler: none];
+    }
+}
+
 /// Экран не гаснет, пока игра на экране: с геймпадом экрана никто не касается, и iOS гасила бы его
 /// по таймеру бездействия. Флаг живёт у приложения, ставится один раз; только главный поток.
 fn keep_screen_on(_main_thread: NonSendMarker, mut done: Local<bool>) {

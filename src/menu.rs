@@ -34,6 +34,9 @@ pub const AUTHORS: &[&str] = &["Nidzhat Guseynov", "Ivan Tsarev", "Sergei Zotov"
 const ROW_COLOR: Color = Color::srgb(0.7, 0.72, 0.76);
 /// Размер шрифта строк меню.
 const ROW_SIZE: f32 = 30.0;
+/// Цвет ссылки и выделенной ссылки.
+const LINK_COLOR: Color = Color::srgb(0.35, 0.65, 1.0);
+const LINK_SELECTED: Color = Color::srgb(0.6, 0.82, 1.0);
 /// Ширина подписи в строке со значением, точек: значения встают в столбик.
 const LABEL_WIDTH: f32 = 230.0;
 /// Ширина значения в строке настроек, точек: в неё входит самое длинное, «< MEDIUM >».
@@ -307,6 +310,10 @@ struct RowText(usize);
 /// Стрелка у выделенной строки.
 #[derive(Component)]
 struct RowMarker(usize);
+
+/// Текст строки-ссылки (страница Google): синий и подчёркнутый, выделенная — светлее.
+#[derive(Component)]
+struct LinkText(usize);
 
 /// Значение строки настроек: касание левой половины уменьшает, правой — увеличивает.
 #[derive(Component)]
@@ -639,6 +646,29 @@ fn row_text(text: impl Into<String>, row: usize) -> impl Bundle {
     (RowText(row), run::screen_line(text, ROW_SIZE, ROW_COLOR))
 }
 
+/// Строка-ссылка: синий подчёркнутый адрес, выбор и нажатие — как у обычной строки.
+fn spawn_link_row(parent: &mut ChildSpawnerCommands, row: usize, address: &str) {
+    parent
+        .spawn((
+            MenuRow(row),
+            Hovered::default(),
+            Node {
+                column_gap: Val::Px(14.0),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .with_children(|line| {
+            line.spawn(row_marker(">", row));
+            line.spawn((
+                LinkText(row),
+                run::screen_line(address, 34.0, LINK_COLOR),
+                bevy::text::Underline,
+            ));
+            line.spawn(row_marker("<", row));
+        });
+}
+
 /// Стрелка у выделенной строки.
 fn row_marker(text: &str, row: usize) -> impl Bundle {
     (RowMarker(row), run::screen_line(text, ROW_SIZE, TITLE_COLOR), Visibility::Hidden)
@@ -916,7 +946,7 @@ fn draw_menu(
                     "SWIPE OR TAP THE TITLE - DIFFICULTY",
                 );
             }
-            MenuPage::Online => draw_online(screen, online, &list),
+            MenuPage::Online => draw_online(screen, online, &list, touch),
             MenuPage::JoinCode => draw_join_code(screen, online.code, &list, touch, &ui_scale),
             MenuPage::Callsign => draw_callsign(screen, online.code, &list, touch, &ui_scale),
             MenuPage::Authors => {
@@ -934,7 +964,7 @@ fn draw_menu(
 }
 
 /// Экран мультиплеера: состояние входа и его строки.
-fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
+fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item], touch: bool) {
     let online = view.sign_in;
     screen.spawn(run::screen_line("MULTIPLAYER", 56.0, TITLE_COLOR));
     spacer(screen, 4.0);
@@ -955,14 +985,18 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
             line(screen, "SINGLE PLAYER NEEDS NO ACCOUNT", 18.0, HINT_COLOR);
         }
         SignIn::Requesting => line(screen, "CONTACTING GOOGLE...", 26.0, Color::WHITE),
-        SignIn::Waiting { code, url, copied } => {
-            let page = url.trim_start_matches("https://").trim_start_matches("www.");
-            line(screen, &format!("OPEN {page} AND ENTER THE CODE"), 26.0, Color::WHITE);
+        // Адрес страницы — строка-ссылка ниже (`AuthRequest::OpenPage`): нажатие копирует код и открывает её.
+        SignIn::Waiting { code, copied, .. } => {
+            line(screen, "YOUR GOOGLE CODE", 18.0, HINT_COLOR);
             line(screen, code, 64.0, TITLE_COLOR);
             if *copied {
-                line(screen, "THE CODE IS COPIED - PASTE IT ON THE PAGE", 18.0, HINT_COLOR);
+                line(screen, "COPIED TO THE CLIPBOARD", 16.0, HINT_COLOR);
             }
-            line(screen, "THE GAME NOTICES BY ITSELF WHEN YOU CONFIRM", 18.0, HINT_COLOR);
+            spacer(screen, 4.0);
+            let open = if touch { "1. TAP THE BLUE LINK BELOW" } else { "1. CLICK THE BLUE LINK BELOW" };
+            line(screen, open, 20.0, Color::WHITE);
+            line(screen, "2. PASTE THE CODE ON THE GOOGLE PAGE AND CONFIRM", 20.0, Color::WHITE);
+            line(screen, "3. COME BACK TO THE GAME - IT SIGNS YOU IN", 20.0, Color::WHITE);
         }
         SignIn::SignedIn(account) => {
             line(screen, "SIGNED IN AS", 18.0, HINT_COLOR);
@@ -1001,10 +1035,14 @@ fn draw_online(screen: &mut ChildSpawnerCommands, view: Online, list: &[Item]) {
     }
     spacer(screen, 4.0);
     for (row, item) in list.iter().enumerate() {
+        // Страница Google — строка-ссылка: адрес без `https://` и `www.`.
+        if let (Item::Auth(AuthRequest::OpenPage), SignIn::Waiting { url, .. }) = (item, online) {
+            spawn_link_row(screen, row, url.trim_start_matches("https://").trim_start_matches("www."));
+            continue;
+        }
         let label = match item {
             Item::Auth(AuthRequest::SignIn) if matches!(online, SignIn::Failed(_)) => "TRY AGAIN",
             Item::Auth(AuthRequest::SignIn) => "SIGN IN WITH GOOGLE",
-            Item::Auth(AuthRequest::OpenPage) => "OPEN THE PAGE AGAIN",
             Item::Auth(AuthRequest::Cancel) => "CANCEL",
             Item::Auth(AuthRequest::SignOut) => "SIGN OUT",
             Item::Room(RoomAction::Create) => "CREATE GAME",
@@ -1082,9 +1120,16 @@ fn back_hint(screen: &mut ChildSpawnerCommands, keys: &str, pad: &str, touch: &s
 /// Выделенная строка белая со стрелками, остальные серые.
 fn highlight_rows(
     menu: Res<Menu>,
-    mut texts: Query<(&RowText, &mut TextColor)>,
+    mut texts: Query<(&RowText, &mut TextColor), Without<LinkText>>,
+    mut links: Query<(&LinkText, &mut TextColor), Without<RowText>>,
     mut markers: Query<(&RowMarker, &mut Visibility)>,
 ) {
+    for (link, mut color) in &mut links {
+        let wanted = if link.0 == menu.selected { LINK_SELECTED } else { LINK_COLOR }.with_alpha(color.0.alpha());
+        if color.0 != wanted {
+            color.0 = wanted;
+        }
+    }
     for (row, mut color) in &mut texts {
         // Прозрачность не трогаем: ей управляет проявление экрана.
         let wanted = if row.0 == menu.selected { Color::WHITE } else { ROW_COLOR }.with_alpha(color.0.alpha());

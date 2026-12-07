@@ -120,7 +120,7 @@ impl SignIn {
 pub enum AuthRequest {
     /// Начать вход (и повторить после ошибки).
     SignIn,
-    /// Ещё раз скопировать код и открыть страницу Google.
+    /// Скопировать код и открыть страницу Google: строка-ссылка на экране кода.
     OpenPage,
     /// Прервать вход.
     Cancel,
@@ -410,10 +410,12 @@ fn check(state: &SignIn, worker: &mut Worker) {
 }
 
 /// Переносит новое состояние из потока входа в ресурс; код только что показан — открыть страницу.
+/// На iOS страница сама не открывается: игрок нажимает ссылку на экране ([`open_page`]).
 fn pump(worker: Res<Worker>, mut state: ResMut<SignIn>, mut page: ResMut<PageToOpen>) {
     let next = worker.slot.lock().ok().and_then(|mut slot| slot.take());
     if let Some(next) = next {
-        if let SignIn::Waiting { url, .. } = &next
+        if cfg!(not(target_os = "ios"))
+            && let SignIn::Waiting { url, .. } = &next
             && !matches!(*state, SignIn::Waiting { .. })
         {
             page.0 = Some(url.clone());
@@ -423,10 +425,26 @@ fn pump(worker: Res<Worker>, mut state: ResMut<SignIn>, mut page: ResMut<PageToO
 }
 
 /// Открывает страницу Google в браузере.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "ios")))]
 fn open_page(mut page: ResMut<PageToOpen>) {
     if let Some(url) = page.0.take() {
         open_url(&url);
+    }
+}
+
+/// iOS: страница открывается только по нажатию на ссылку экрана (`AuthRequest::OpenPage`), и тогда же код
+/// ложится в буфер обмена — UIKit доступен только из главного потока, а не из потока входа.
+#[cfg(target_os = "ios")]
+fn open_page(
+    mut page: ResMut<PageToOpen>,
+    mut state: ResMut<SignIn>,
+    _main_thread: bevy::ecs::system::NonSendMarker,
+) {
+    if let Some(url) = page.0.take() {
+        if let SignIn::Waiting { code, copied, .. } = &mut *state {
+            *copied = crate::ios::copy_text(code);
+        }
+        crate::ios::open_url(&url);
     }
 }
 
@@ -556,8 +574,9 @@ pub(crate) fn copy_text(text: &str) -> bool {
     }
 }
 
-/// Открывает адрес в браузере. На iOS и в браузере — ничего: адрес виден на экране.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+/// Открывает адрес в браузере. В браузерной сборке — ничего: адрес виден на экране. iOS открывает сам
+/// [`open_page`] из главного потока.
+#[cfg_attr(any(target_os = "linux", target_os = "ios"), allow(dead_code))]
 fn open_url(url: &str) {
     #[cfg(target_os = "android")]
     crate::android::open_url(url);
