@@ -71,6 +71,9 @@ const CRATE_SIZE: f32 = 2.0;
 const GOLDEN_SIZE: f32 = 2.2;
 /// Размер светящегося трофея, м.
 const LOOT_SIZE: f32 = 1.2;
+/// Масштаб трофея: у любого источника — погибшего танка и прочих машин, грузового вагона — один, крупный,
+/// чтобы ящик был заметен рядом с луноходом.
+pub const LOOT_SCALE: f32 = 2.0;
 /// Парашют над ящиком в долях размера ящика: высота центра купола и его размеры.
 const CANOPY_Y: f32 = 1.6;
 const CANOPY_SCALE: Vec3 = Vec3::new(1.1, 0.55, 1.1);
@@ -732,13 +735,13 @@ fn drop_loot(
             continue;
         };
         if tank && dice.range(0.0, 1.0) < GOLDEN_FROM_TANK {
-            // Рядом с трофеем, чтобы не слиплись.
-            let _ = spawn_golden(&mut commands, &mut models, &assets, transform.translation() + Vec3::new(2.5, 0.0, 0.0), false);
+            // Рядом с трофеем, чтобы не слиплись: трофей крупный (`LOOT_SCALE`).
+            let _ = spawn_golden(&mut commands, &mut models, &assets, transform.translation() + Vec3::new(3.5, 0.0, 0.0), false);
         }
         if carried.weapon == CurrentWeapon::MachineGun {
             continue;
         }
-        let _ = spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon, 1.0);
+        let _ = spawn_loot_item(&mut commands, &mut models, &assets, transform.translation(), carried.weapon, LOOT_SCALE);
     }
 }
 
@@ -747,7 +750,7 @@ fn drop_loot(
 pub struct SpawnLoot {
     pub position: Vec3,
     pub weapon: CurrentWeapon,
-    /// Во сколько раз крупнее обычного трофея: ящики из грузового вагона заметнее.
+    /// Во сколько раз крупнее единичного трофея; обычно [`LOOT_SCALE`].
     pub scale: f32,
 }
 
