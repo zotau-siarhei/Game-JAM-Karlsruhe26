@@ -2,7 +2,7 @@
 # в сборку игры и APK не входит, свой `target/`. Пока здесь только проверка игрока — аккаунта Google.
 [package]
 name = "space_guard_server"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 
