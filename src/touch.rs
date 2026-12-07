@@ -265,6 +265,9 @@ struct Finger {
     moved: bool,
     /// Палец подхватил стик после обрыва прежнего касания (центр прежний).
     regrabbed: bool,
+    /// Где палец был в прошлом кадре: отметку авиаудара двигает сдвиг от неё. `Touch::previous_position`
+    /// Bevy обновляет только в кадрах с событиями касаний, и под неподвижным пальцем отметка ехала бы.
+    last: Vec2,
 }
 
 /// Состояние сенсорного управления: пальцы и то, что они держат.
@@ -401,9 +404,28 @@ pub fn points_at(weapon: CurrentWeapon) -> bool {
     )
 }
 
+/// Что уже держат пальцы на экране: у стика езды, стика прицела и точки попадания по одному пальцу.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Taken {
+    drive: bool,
+    aim: bool,
+    point: bool,
+}
+
+impl Taken {
+    fn of<'a>(fingers: impl Iterator<Item = &'a Finger>) -> Self {
+        fingers.fold(Self::default(), |taken, finger| Self {
+            drive: taken.drive || finger.control == Control::Drive,
+            aim: taken.aim || finger.control == Control::Aim,
+            point: taken.point || finger.control == Control::Point,
+        })
+    }
+}
+
 /// Чему достаётся новый палец: кнопка под ним, иначе стик своей области, в наведении авиаудара —
 /// отметка. У оружия с точкой попадания (`pointing`) всё, кроме стика езды, — точка; второй палец
-/// в области езды при уже взятом стике (`driving`) — тоже. Вне забега стиков нет.
+/// в области езды при уже взятом стике — тоже. Стик и точку, уже взятые другим пальцем (`taken`),
+/// второй палец не перехватывает: он «ничей». Вне забега стиков нет.
 fn hit(
     point: Vec2,
     layout: &Layout,
@@ -411,7 +433,7 @@ fn hit(
     playing: bool,
     targeting: bool,
     pointing: bool,
-    driving: bool,
+    taken: Taken,
 ) -> Control {
     if let Some(action) = button {
         return Control::Button(action);
@@ -422,11 +444,11 @@ fn hit(
     if targeting {
         return Control::Strike;
     }
-    if layout.in_drive_zone(point) && !(pointing && driving) {
+    if layout.in_drive_zone(point) && !taken.drive {
         Control::Drive
     } else if pointing {
-        Control::Point
-    } else if layout.in_aim_zone(point) {
+        if taken.point { Control::Free } else { Control::Point }
+    } else if layout.in_aim_zone(point) && !taken.aim {
         Control::Aim
     } else {
         Control::Free
@@ -662,15 +684,39 @@ fn read_touches(
         last.0 = Some(now);
     }
 
+    // Точка на рельефе под пальцем (x, z): мортира и ракеты бьют туда.
+    let ground_at = |point: Vec2| -> Option<Vec2> {
+        let (camera, transform) = camera.iter().next()?;
+        let ray = camera.viewport_to_world(&GlobalTransform::from(*transform), point).ok()?;
+        let hit = crate::aim::raycast_terrain(&terrain, ray.origin, *ray.direction)?;
+        Some(Vec2::new(hit.x, hit.z))
+    };
+
+    // Отпущенные пальцы. Касание, начатое в этом же кадре, кончается после новых пальцев, остальные —
+    // до них: Android отдаёт новому пальцу номер только что отпущенного (сенсор на миг потерял палец),
+    // и конец прежнего касания не должен снять со стика новый палец, а новый берёт стик с прежним центром.
+    let ended: Vec<(u64, Vec2, bool)> = touches
+        .iter_just_released()
+        .map(|t| (t.id(), t.position(), true))
+        .chain(
+            touches
+                .iter_just_canceled()
+                .map(|t| (t.id(), t.position(), false)),
+        )
+        .collect();
+    let started_now = |id: u64| touches.just_pressed(id) && touches.get_pressed(id).is_none();
+    for &end in ended.iter().filter(|(id, ..)| !started_now(*id)) {
+        end_finger(
+            controls, end, now, playing, &layout, &ground_at, &mut keys, &mut mouse, &mut input, &mut tap,
+            &mut swipe,
+        );
+    }
+
     // Новые пальцы.
     for touch in touches.iter_just_pressed() {
         let point = touch.position();
         let button = button_at(point, window.scale_factor(), &buttons);
         // Касание, которое обрывает вступление, больше ничего не нажимает.
-        let driving = controls
-            .fingers
-            .values()
-            .any(|finger| finger.control == Control::Drive);
         let control = if intro.as_ref().is_some_and(|intro| intro.active()) {
             Control::Spent
         } else {
@@ -681,7 +727,7 @@ fn read_touches(
                 playing,
                 targeting_open,
                 pointing,
-                driving,
+                Taken::of(controls.fingers.values()),
             )
         };
         let mut regrabbed = false;
@@ -694,9 +740,11 @@ fn read_touches(
                 }
                 _ => layout.stick_base(point, layout.drive_radius()),
             },
+            // Центр стика прицела — под пальцем и у края экрана: в миг касания наклона нет, и короткое
+            // касание не стреляет к краю. На экране стик сдвинут внутрь (`aim_stick`).
             Control::Aim => match controls.aim_slipped.take() {
                 Some((base, at)) if now - at <= f64::from(REGRAB_SECONDS) => base,
-                _ => layout.stick_base(point, layout.aim_radius()),
+                _ => point,
             },
             _ => point,
         };
@@ -713,66 +761,16 @@ fn read_touches(
                 base,
                 moved: false,
                 regrabbed,
+                last: point,
             },
         );
     }
 
-    // Отпущенные пальцы: кнопки отпускаются, короткое касание — выстрел или `TouchTap`.
-    let ended: Vec<(u64, Vec2, bool)> = touches
-        .iter_just_released()
-        .map(|t| (t.id(), t.position(), true))
-        .chain(
-            touches
-                .iter_just_canceled()
-                .map(|t| (t.id(), t.position(), false)),
-        )
-        .collect();
-    for (id, point, released) in ended {
-        controls.held.retain(|&(finger, action)| {
-            if finger == id {
-                release(action, &mut keys, &mut mouse);
-            }
-            finger != id
-        });
-        let Some(finger) = controls.fingers.remove(&id) else {
-            continue;
-        };
-        // Короткое касание без сдвига (палец задел экран, пока вставал на место) центр стика не задаёт.
-        let held = finger.regrabbed || finger.moved || now - finger.started > f64::from(TAP_SECONDS);
-        if finger.control == Control::Drive && playing && held {
-            let tilt = deadzone(stick_tilt(finger.base, point, layout.drive_radius()), DRIVE_DEADZONE);
-            let slipped = !released || layout.at_edge(point);
-            let hold = if slipped { REGRAB_SECONDS } else { DROPOUT_HOLD };
-            controls.slipped = Some((finger.base, tilt, now, hold));
-            if slipped {
-                info!(
-                    "Касания: палец стика езды {} у ({:.0}, {:.0}) — стик ждёт его {REGRAB_SECONDS} с",
-                    if released { "соскользнул с экрана" } else { "отменён системой" },
-                    point.x,
-                    point.y
-                );
-            }
-        }
-        let short = released && now - finger.started <= f64::from(TAP_SECONDS) && !finger.moved;
-        if finger.control == Control::Aim && playing && !short {
-            controls.aim_slipped = Some((finger.base, now));
-        }
-        match finger.control {
-            Control::Aim if short && playing => {
-                input.snap = true;
-                controls.tap_fire = TAP_FIRE_SECONDS;
-            }
-            // Короткое касание точки: огонь держится ещё немного, если оружие перезаряжалось.
-            Control::Point if short && playing => controls.tap_fire = TAP_FIRE_SECONDS,
-            Control::Free if short => tap.0 = Some(point),
-            Control::Free if released => {
-                let shift = point - finger.start;
-                if shift.x.abs() >= SWIPE * layout.unit && shift.x.abs() > shift.y.abs() * 1.5 {
-                    swipe.0 = shift.x.signum() as i32;
-                }
-            }
-            _ => {}
-        }
+    for &end in ended.iter().filter(|(id, ..)| started_now(*id)) {
+        end_finger(
+            controls, end, now, playing, &layout, &ground_at, &mut keys, &mut mouse, &mut input, &mut tap,
+            &mut swipe,
+        );
     }
 
     // Пальцы, которые остались: стики и отметка.
@@ -783,16 +781,17 @@ fn read_touches(
         .unwrap_or((Vec2::X, Vec2::NEG_Y));
     let mut aim_fire = false;
     let mut point_fire = false;
-    let mut strike_fingers: Vec<(Vec2, Vec2)> = Vec::new();
+    // Пальцы отметки авиаудара: прошлое и нынешнее место; поворот серии — по первым двум.
+    let mut strike_fingers = [(Vec2::ZERO, Vec2::ZERO); 2];
+    let mut strikes = 0;
     controls.drive_stick = None;
     controls.aim_stick = None;
-    let ids: Vec<u64> = controls.fingers.keys().copied().collect();
-    for id in ids {
+    for (&id, finger) in controls.fingers.iter_mut() {
         let Some(touch) = touches.get_pressed(id) else {
             continue;
         };
         let point = touch.position();
-        let finger = controls.fingers.get_mut(&id).expect("палец есть в списке");
+        let last = std::mem::replace(&mut finger.last, point);
         if point.distance(finger.start) > TAP_SLOP * layout.aim_radius() {
             finger.moved = true;
         }
@@ -821,25 +820,21 @@ fn read_touches(
                     input.aim_range = Some(range_fraction(tilt.length()));
                     aim_fire = true;
                 }
-                controls.aim_stick = Some((
-                    finger.base,
-                    finger.base + (point - finger.base).clamp_length_max(radius),
-                ));
+                // На экране стик целиком: центр отодвинут от края, рукоять — на сдвиге пальца от касания.
+                let shown = layout.stick_base(finger.base, radius);
+                controls.aim_stick = Some((shown, shown + (point - finger.base).clamp_length_max(radius)));
             }
             Control::Point if playing => {
                 point_fire = true;
-                if let Some((camera, transform)) = camera.iter().next() {
-                    let transform = GlobalTransform::from(*transform);
-                    if let Ok(ray) = camera.viewport_to_world(&transform, point)
-                        && let Some(hit) =
-                            crate::aim::raycast_terrain(&terrain, ray.origin, *ray.direction)
-                    {
-                        controls.point = Some(Vec2::new(hit.x, hit.z));
-                    }
+                if let Some(at) = ground_at(point) {
+                    controls.point = Some(at);
                 }
             }
             Control::Strike if targeting_open => {
-                strike_fingers.push((touch.previous_position(), point))
+                if let Some(slot) = strike_fingers.get_mut(strikes) {
+                    *slot = (last, point);
+                }
+                strikes += 1;
             }
             _ => {}
         }
@@ -879,7 +874,7 @@ fn read_touches(
     controls.aim_fire = fire;
 
     // Отметка авиаудара: один палец двигает её на свой сдвиг по земле, два — поворачивают серию.
-    match strike_fingers.as_slice() {
+    match &strike_fingers[..strikes.min(strike_fingers.len())] {
         [(previous, now_point)] => {
             controls.twist = None;
             if let (Some((camera, transform)), Some(rover)) =
@@ -907,6 +902,77 @@ fn read_touches(
             }
         }
         [] => controls.twist = None,
+    }
+}
+
+/// Палец отпущен (`released`) или отменён системой в точке `point`: кнопка отпускается, стик езды ждёт
+/// палец, короткое касание — выстрел или [`TouchTap`], свайп — [`TouchSwipe`].
+#[allow(clippy::too_many_arguments)]
+fn end_finger(
+    controls: &mut TouchControls,
+    (id, point, released): (u64, Vec2, bool),
+    now: f64,
+    playing: bool,
+    layout: &Layout,
+    ground_at: &impl Fn(Vec2) -> Option<Vec2>,
+    keys: &mut ButtonInput<KeyCode>,
+    mouse: &mut ButtonInput<MouseButton>,
+    input: &mut PadInput,
+    tap: &mut TouchTap,
+    swipe: &mut TouchSwipe,
+) {
+    controls.held.retain(|&(finger, action)| {
+        if finger == id {
+            release(action, keys, mouse);
+        }
+        finger != id
+    });
+    let Some(finger) = controls.fingers.remove(&id) else {
+        return;
+    };
+    // Сдвиг, пришедший в одном кадре с отпусканием, тоже считается: быстрый свайп — не касание.
+    let moved = finger.moved || point.distance(finger.start) > TAP_SLOP * layout.aim_radius();
+    // Короткое касание без сдвига (палец задел экран, пока вставал на место) центр стика не задаёт.
+    let held = finger.regrabbed || moved || now - finger.started > f64::from(TAP_SECONDS);
+    if finger.control == Control::Drive && playing && held {
+        let tilt = deadzone(stick_tilt(finger.base, point, layout.drive_radius()), DRIVE_DEADZONE);
+        let slipped = !released || layout.at_edge(point);
+        let hold = if slipped { REGRAB_SECONDS } else { DROPOUT_HOLD };
+        controls.slipped = Some((finger.base, tilt, now, hold));
+        if slipped {
+            info!(
+                "Касания: палец стика езды {} у ({:.0}, {:.0}) — стик ждёт его {REGRAB_SECONDS} с",
+                if released { "соскользнул с экрана" } else { "отменён системой" },
+                point.x,
+                point.y
+            );
+        }
+    }
+    let short = released && now - finger.started <= f64::from(TAP_SECONDS) && !moved;
+    if finger.control == Control::Aim && playing && !short {
+        controls.aim_slipped = Some((finger.base, now));
+    }
+    match finger.control {
+        Control::Aim if short && playing => {
+            input.snap = true;
+            controls.tap_fire = TAP_FIRE_SECONDS;
+        }
+        // Короткое касание точки: огонь держится ещё немного, если оружие перезаряжалось. Точка — под
+        // пальцем при отпускании: касание могло начаться и кончиться между двумя кадрами.
+        Control::Point if short && playing => {
+            if let Some(at) = ground_at(point) {
+                controls.point = Some(at);
+                controls.tap_fire = TAP_FIRE_SECONDS;
+            }
+        }
+        Control::Free if short => tap.0 = Some(point),
+        Control::Free if released => {
+            let shift = point - finger.start;
+            if shift.x.abs() >= SWIPE * layout.unit && shift.x.abs() > shift.y.abs() * 1.5 {
+                swipe.0 = shift.x.signum() as i32;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1069,7 +1135,9 @@ enum StrikeButton {
 }
 
 /// Ставит узел в точку `center` (логические точки) размером `size`, с учётом масштаба интерфейса.
-fn place(node: &mut Node, center: Vec2, size: Vec2, ui_scale: f32) {
+/// Узел помечается изменённым, только если место и правда другое: иначе раскладка интерфейса
+/// пересчитывалась бы каждый кадр.
+fn place(node: &mut Mut<Node>, center: Vec2, size: Vec2, ui_scale: f32) {
     let s = ui_scale.max(f32::EPSILON);
     let (left, top) = ((center.x - size.x * 0.5) / s, (center.y - size.y * 0.5) / s);
     let (width, height) = (size.x / s, size.y / s);
@@ -1271,7 +1339,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Button(pause.unwrap())
         );
@@ -1283,7 +1351,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Drive
         );
@@ -1295,7 +1363,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Aim
         );
@@ -1307,7 +1375,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Free
         );
@@ -1320,7 +1388,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Free
         );
@@ -1333,7 +1401,7 @@ mod tests {
                 false,
                 false,
                 false,
-                false
+                Taken::default()
             ),
             Control::Free
         );
@@ -1345,7 +1413,7 @@ mod tests {
                 true,
                 true,
                 false,
-                false
+                Taken::default()
             ),
             Control::Strike
         );
@@ -1357,32 +1425,49 @@ mod tests {
         // Правая область, середина и верх — точка попадания.
         for at in [(700.0, 300.0), (400.0, 300.0), (600.0, 40.0)] {
             assert_eq!(
-                hit(Vec2::from(at), &layout, None, true, false, true, false),
+                hit(Vec2::from(at), &layout, None, true, false, true, Taken::default()),
                 Control::Point
             );
         }
         // Первый палец слева — стик езды, второй слева при взятом стике — точка.
         let left = Vec2::new(100.0, 300.0);
+        let driving = Taken { drive: true, ..default() };
         assert_eq!(
-            hit(left, &layout, None, true, false, true, false),
+            hit(left, &layout, None, true, false, true, Taken::default()),
             Control::Drive
         );
         assert_eq!(
-            hit(left, &layout, None, true, false, true, true),
+            hit(left, &layout, None, true, false, true, driving),
             Control::Point
         );
         // Кнопки и наведение авиаудара важнее.
         let pause = Some(TapAction::Key(KeyCode::Escape));
         assert_eq!(
-            hit(left, &layout, pause, true, false, true, true),
+            hit(left, &layout, pause, true, false, true, driving),
             Control::Button(pause.unwrap())
         );
         assert_eq!(
-            hit(left, &layout, None, true, true, true, true),
+            hit(left, &layout, None, true, true, true, driving),
             Control::Strike
         );
+        // Точку держит один палец: следующий — ничей.
+        let pointed = Taken { drive: true, point: true, ..default() };
+        assert_eq!(hit(left, &layout, None, true, false, true, pointed), Control::Free);
         assert!(points_at(CurrentWeapon::Mortar) && points_at(CurrentWeapon::HomingRockets));
         assert!(!points_at(CurrentWeapon::MachineGun) && !points_at(CurrentWeapon::Laser));
+    }
+
+    #[test]
+    fn второй_палец_не_перехватывает_стик() {
+        let layout = phone();
+        let left = Vec2::new(100.0, 300.0);
+        let right = Vec2::new(700.0, 300.0);
+        let taken = Taken { drive: true, aim: true, point: false };
+        assert_eq!(hit(left, &layout, None, true, false, false, taken), Control::Free);
+        assert_eq!(hit(right, &layout, None, true, false, false, taken), Control::Free);
+        // Кнопка под вторым пальцем нажимается.
+        let pause = Some(TapAction::Key(KeyCode::Escape));
+        assert_eq!(hit(right, &layout, pause, true, false, false, taken), Control::Button(pause.unwrap()));
     }
 
     #[test]
