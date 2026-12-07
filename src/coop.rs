@@ -105,7 +105,7 @@ impl Plugin for CoopPlugin {
                     reset_downed.in_set(GameSet::Reset),
                     drive_bots.after(crate::player::write_local_input).in_set(InputWrite),
                     leash.after(crate::rover::drive_rover).in_set(GameSet::Input),
-                    (stand_up, down_rovers)
+                    (finish_downed_team, stand_up, down_rovers)
                         .chain()
                         .before(crate::run::watch_rover_death)
                         .in_set(GameSet::Death),
@@ -172,6 +172,34 @@ pub fn down_rovers(
             commands.entity(death.entity).try_insert(Downed::default());
         }
     }
+}
+
+/// Подбиты все оставшиеся луноходы: поднять некому. Так бывает, когда последний неподбитый
+/// напарник ушёл из сетевой игры (`net::rejoin` убирает его луноход через 30 с без связи). Один
+/// из подбитых погибает старым путём: `Died` без подбития — взрыв и экран конца забега
+/// (`run::watch_rover_death`), подбитие с него снимается, чтобы прозвучала реплика гибели.
+/// Луноход без связи (`netplay::Absent`) не подбит: пока его место ждёт владельца, забег идёт.
+fn finish_downed_team(
+    mut commands: Commands,
+    rovers: Query<(Entity, &Transform, Has<Downed>, Has<LocalPlayer>), With<Rover>>,
+    mut died: MessageWriter<Died>,
+) {
+    if rovers.is_empty() || !rovers.iter().all(|(_, _, downed, _)| downed) {
+        return;
+    }
+    // Свой луноход — первым: экран конца забега показывает место его гибели.
+    let Some((entity, transform, ..)) = rovers.iter().max_by_key(|(entity, .., local)| (*local, std::cmp::Reverse(*entity)))
+    else {
+        return;
+    };
+    info!("Команда: подбиты все, поднять некому — конец забега");
+    commands.entity(entity).try_remove::<Downed>();
+    died.write(Died {
+        entity,
+        position: transform.translation,
+        killer: crate::combat::Team::Enemy,
+        by: None,
+    });
 }
 
 /// Подбитый луноход, которому ремонт вернул здоровье, снова в строю.
@@ -376,7 +404,8 @@ mod tests {
             .add_message::<crate::explosion::Explosion>()
             .add_systems(
                 Update,
-                (crate::combat::apply_damage, stand_up, down_rovers, crate::run::watch_rover_death).chain(),
+                (crate::combat::apply_damage, finish_downed_team, stand_up, down_rovers, crate::run::watch_rover_death)
+                    .chain(),
             );
         app.world_mut().resource_mut::<NextState<GameState>>().set(GameState::Playing);
         app.update();
@@ -417,6 +446,22 @@ mod tests {
         assert!(app.world().get::<Downed>(second).is_none());
         assert_eq!(state(&app), GameState::Playing);
         for _ in 0..3 {
+            step(&mut app);
+        }
+        assert_eq!(state(&app), GameState::GameOver);
+    }
+
+    #[test]
+    fn подбитый_без_напарников_не_ждёт_вечно() {
+        let mut app = death_app();
+        let first = app.world_mut().spawn((Rover, Health::new(ROVER_MAX_HEALTH), Visibility::default(), Transform::default())).id();
+        let second = app.world_mut().spawn((Rover, Health::new(ROVER_MAX_HEALTH), Visibility::default(), Transform::default())).id();
+        kill(&mut app, first);
+        step(&mut app);
+        assert!(app.world().get::<Downed>(first).is_some());
+        // Напарник ушёл из игры: его луноход убран, поднять подбитого некому.
+        app.world_mut().despawn(second);
+        for _ in 0..4 {
             step(&mut app);
         }
         assert_eq!(state(&app), GameState::GameOver);

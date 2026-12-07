@@ -48,7 +48,8 @@ const SPARK_LIFE: f32 = 0.45;
 /// Как часто появляется аптечка, с; на тяжёлой реже (`Difficulty::healing`).
 const MEDKIT_INTERVAL: f32 = 20.0;
 
-/// Аптечки ближе этого к луноходу входят в предел (`Healing::max_medkits`), м.
+/// Аптечки ближе этого к луноходу или к месту появления (центру группы) входят в предел
+/// (`Healing::max_medkits`), м.
 const MEDKIT_COUNT_RADIUS: f32 = 70.0;
 
 /// Аптечка дальше этого от лунохода убирается, м.
@@ -230,17 +231,26 @@ fn repair_target(
 ///
 /// Здоровье прибавляет сообщение [`Heal`] позже в этом кадре, поэтому конец ремонта
 /// считается по здоровью после лечения.
-/// На тяжёлой во время ремонта стрелять нельзя: спуск гасится до систем оружия.
+/// На тяжёлой во время ремонта стрелять нельзя: спуск гасится до систем оружия. Кого чинить, решается
+/// здесь по положениям этого кадра, как решит [`repair`]: `Repairing` прошлого кадра пропустил бы
+/// выстрел в первый кадр ремонта напарника.
 pub(crate) fn block_fire_while_repairing(
     difficulty: Res<crate::difficulty::RunDifficulty>,
-    mut rovers: Query<(&mut PlayerInput, &Health, Has<Repairing>), (With<Rover>, Without<Downed>)>,
+    mut rovers: Query<(Entity, &Transform, &mut PlayerInput, &Health, Has<Downed>), With<Rover>>,
 ) {
     if difficulty.0.healing().fire_while_repairing {
         return;
     }
-    for (mut input, health, repairing) in &mut rovers {
+    let all: Vec<(Entity, Vec3, Health, bool)> =
+        rovers.iter().map(|(entity, transform, _, health, downed)| (entity, transform.translation, *health, downed)).collect();
+    for (entity, transform, mut input, health, downed) in &mut rovers {
+        if downed || !input.repair || health.is_dead() {
+            continue;
+        }
         // Свой ремонт гасит спуск, как прежде; ремонт напарника тоже занимает руки.
-        if input.repair && (can_repair(health) || repairing) {
+        let at = transform.translation;
+        let mates = all.iter().map(|(e, p, h, d)| (*e, p.xz().distance(at.xz()), *h, *d));
+        if repair_target(entity, health, true, mates).is_some() {
             input.hold_fire();
         }
     }
@@ -429,16 +439,16 @@ fn spawn_medkits(
         return;
     }
     let center = alive.iter().sum::<Vec3>() / alive.len() as f32;
-    // Далёкие аптечки убираются, в предел входят только ближние.
+    // Далёкие аптечки убираются, в предел входят только ближние. Ближние и к центру группы: когда
+    // луноходы разъехались, кольцо появления лежит дальше предела от каждого, но ближе уборки, и
+    // без этого аптечки копились бы там без счёта.
     let mut near = 0;
     for (entity, medkit) in &medkits {
-        let distance = alive
-            .iter()
-            .map(|p| medkit.translation.with_y(0.0).distance(p.with_y(0.0)))
-            .fold(f32::INFINITY, f32::min);
+        let flat = medkit.translation.with_y(0.0);
+        let distance = alive.iter().map(|p| flat.distance(p.with_y(0.0))).fold(f32::INFINITY, f32::min);
         if distance > MEDKIT_FORGET_RADIUS {
             commands.entity(entity).despawn();
-        } else if distance <= MEDKIT_COUNT_RADIUS {
+        } else if distance <= MEDKIT_COUNT_RADIUS || flat.distance(center.with_y(0.0)) <= MEDKIT_COUNT_RADIUS {
             near += 1;
         }
     }
