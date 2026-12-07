@@ -42,6 +42,10 @@ const CAPSULE_SIZE: (f32, f32) = (0.9, 2.2);
 /// Кольцо отметки: внутренний и внешний радиус, м.
 const RING: (f32, f32) = (1.7, 2.1);
 
+/// Капсул в полёте не больше: у хоста они входят в предел живых врагов (`waves::balance::MAX_ALIVE`),
+/// а у клиента отметки приходят по сети.
+const MAX_CAPSULES: usize = 128;
+
 /// Подключает десантные капсулы.
 pub struct CapsulePlugin;
 
@@ -158,8 +162,23 @@ fn mark_landings(
 }
 
 /// Отметка на земле и капсула над ней.
-fn spawn_capsules(mut commands: Commands, mut marked: MessageReader<CapsuleMarked>, assets: Res<CapsuleAssets>) {
+fn spawn_capsules(
+    mut commands: Commands,
+    mut marked: MessageReader<CapsuleMarked>,
+    assets: Res<CapsuleAssets>,
+    flying: Query<(), With<Capsule>>,
+) {
+    let mut count = flying.iter().count();
     for &CapsuleMarked { target, kind } in marked.read() {
+        // Место из сети: конечное и в пределах мира, иначе рельеф под ним считался бы с переполнением.
+        if !target.is_finite() || target.abs().max_element() >= 1.0e6 {
+            continue;
+        }
+        if count >= MAX_CAPSULES {
+            warn_once!("Капсул в полёте больше {MAX_CAPSULES}: новые отметки пропускаются");
+            continue;
+        }
+        count += 1;
         let ring = commands
             .spawn((
                 Mesh3d(assets.ring.clone()),

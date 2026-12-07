@@ -30,7 +30,7 @@ use crate::mortar::{self, FireShell};
 use crate::pickups::CarriedWeapon;
 use crate::rng::GameRng;
 use crate::rockets::FireRocket;
-use crate::coop::{Downed, TargetRovers, nearest_target};
+use crate::coop::{TargetRovers, nearest_target};
 use crate::rover::{Rover, RoverMotion};
 use crate::run::RunScoped;
 use crate::sound_list::Dice;
@@ -85,6 +85,14 @@ const BURST_GAP: f32 = 0.12;
 
 /// Пауза между очередями, с.
 const RELOAD: f32 = 1.5;
+
+/// Цель в дальности, но закрыта: видимость проверяется снова не раньше чем через столько секунд.
+/// Трассировка дорогая (рельеф каждые полметра и препятствия), а за укрытием она не нужна каждый кадр.
+const LOS_RETRY: f32 = 0.2;
+
+/// Реплик врагов у клиента не больше: у хоста живых не бывает и сотни (`waves::balance::MAX_ALIVE`).
+#[cfg(not(target_arch = "wasm32"))]
+const REPLICA_LIMIT: usize = 256;
 
 /// Разброс пуль по горизонтали в каждую сторону, рад.
 const SPREAD: f32 = 4.0 * std::f32::consts::PI / 180.0;
@@ -628,9 +636,13 @@ fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Opt
         _ => return None,
     };
     let gadfly = spawn.kind == R::Gadfly as u8;
+    let at = spawn.checked_position()?;
+    if world.query_filtered::<(), With<Enemy>>().iter(world).count() >= REPLICA_LIMIT {
+        warn_once!("Сеть: реплик врагов больше {REPLICA_LIMIT}, новые не ставятся");
+        return None;
+    }
     let players = world.resource::<crate::player::PlayerCount>().0;
     let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players);
-    let at = spawn.position();
     let target = at + Quat::from_rotation_y(spawn.heading) * Vec3::NEG_Z;
     let entity = crate::net::snapshot::with_params::<(Commands, ResMut<GameRng>, Res<EnemyAssets>, Models, Res<Terrain>), _>(
         world,
@@ -785,10 +797,16 @@ fn drive_tanks(
                 let to_goal = (goal - me).with_y(0.0);
                 let in_range = to_rover.length() < TANK_FIRE_RANGE;
                 let muzzle = me + Vec3::Y * 1.2;
-                if in_range
-                    && tank.reload <= 0.0
-                    && steering::has_los(&terrain, obstacles.along(muzzle, target + Vec3::Y * 0.5), muzzle, target + Vec3::Y * 0.5)
-                {
+                let mut sees = false;
+                if in_range && tank.reload <= 0.0 {
+                    let eye = target + Vec3::Y * 0.5;
+                    sees = steering::has_los(&terrain, obstacles.along(muzzle, eye), muzzle, eye);
+                    if !sees {
+                        // Луноход за укрытием: следующая проверка — чуть погодя, не каждый кадр.
+                        tank.reload = LOS_RETRY;
+                    }
+                }
+                if sees {
                     tank.state = TankState::Aiming(match tank.arm {
                         TankArm::Laser => TANK_AIM_TIME,
                         TankArm::Rockets => ROCKET_AIM_TIME,
@@ -888,24 +906,31 @@ fn lead_target(rover: Vec3, velocity: Vec3) -> Vec3 {
     rover + velocity * mortar::FLIGHT_TIME
 }
 
-/// Стоящий мортирщик раз в несколько секунд стреляет с упреждением и разбросом.
+/// Скорость лунохода для упреждения, м/с: не быстрее его хода с запасом. Скорость чужого лунохода
+/// приходит по сети, а слишком дальняя точка упреждения — лишняя работа трассировки снаряда.
+fn lead_speed(speed: f32) -> f32 {
+    let top = 3.0 * crate::rover::MAX_FORWARD_SPEED;
+    if speed.is_finite() { speed.clamp(-top, top) } else { 0.0 }
+}
+
+/// Стоящий мортирщик раз в несколько секунд стреляет с упреждением и разбросом. Цель — та же, к
+/// которой он едет (`drive_mortarmen`): ближайший живой неподбитый луноход игрока на связи.
 fn fire_mortarmen(
     time: Res<Time>,
     mut dice: ResMut<GameRng>,
-    rovers: Query<(&Transform, &RoverMotion, &Health), (With<Rover>, Without<Enemy>, Without<Downed>)>,
+    rovers: TargetRovers,
+    motions: Query<&RoverMotion>,
     mut enemies: Query<(&Transform, &GroundVehicle, &mut Mortarman)>,
     mut shots: MessageWriter<FireShell>,
 ) {
     for (transform, vehicle, mut mortarman) in &mut enemies {
-        let me = transform.translation.xz();
-        let Some((rover, motion, _)) = rovers
-            .iter()
-            .filter(|(_, _, health)| !health.is_dead())
-            .min_by(|a, b| a.0.translation.xz().distance(me).total_cmp(&b.0.translation.xz().distance(me)))
-        else {
+        let Some((rover_entity, rover, _, _)) = nearest_target(transform.translation, &rovers) else {
             continue;
         };
-        let velocity = vehicle::forward_of(motion.heading) * motion.speed;
+        let Ok(motion) = motions.get(rover_entity) else {
+            continue;
+        };
+        let velocity = vehicle::forward_of(motion.heading) * lead_speed(motion.speed);
         mortarman.reload -= time.delta_secs();
         if mortarman.reload > 0.0 || vehicle.speed != 0.0 {
             continue;
@@ -933,6 +958,11 @@ fn fire_mortarmen(
 fn overlap_push(first: Vec3, second: Vec3, radius_sum: f32) -> Option<Vec3> {
     let mut away = first - second;
     away.y = 0.0;
+    // Пары перебираются все: дальние отсеиваются без корня. Нечисловое положение тоже не толкает
+    // (сравнение с `NaN` ложно): иначе `NaN` перешёл бы к соседу.
+    if !(away.length_squared() < radius_sum * radius_sum) {
+        return None;
+    }
     let distance = away.length();
     if distance >= radius_sum {
         return None;
@@ -1008,11 +1038,12 @@ enum GunAction {
 }
 
 impl EnemyWeapons {
-    /// Ведёт перезарядку и очередь. `can_start` — цель в дальности и видна.
-    fn tick_gun(&mut self, dt: f32, can_start: bool) -> GunAction {
+    /// Ведёт перезарядку и очередь. `can_start` — цель в дальности и видна: спрашивается, только
+    /// когда очередь может начаться (проверка видимости дорогая).
+    fn tick_gun(&mut self, dt: f32, can_start: impl FnOnce() -> bool) -> GunAction {
         self.reload = (self.reload - dt).max(0.0);
         if self.burst_left == 0 {
-            if !can_start || self.reload > 0.0 {
+            if self.reload > 0.0 || !can_start() {
                 return GunAction::Wait;
             }
             self.burst_left = BURST_SIZE;
@@ -1046,9 +1077,20 @@ fn shoot_rover(
             continue;
         };
         let muzzle = transform.translation + Vec3::Y * MUZZLE_HEIGHT;
-        let can_start = muzzle.distance(target) <= FIRE_RANGE
-            && steering::has_los(&terrain, obstacles.along(muzzle, target), muzzle, target);
-        if weapons.tick_gun(dt, can_start) == GunAction::Fire {
+        let mut hidden = false;
+        let can_start = || {
+            if muzzle.distance(target) > FIRE_RANGE {
+                return false;
+            }
+            hidden = !steering::has_los(&terrain, obstacles.along(muzzle, target), muzzle, target);
+            !hidden
+        };
+        let action = weapons.tick_gun(dt, can_start);
+        if hidden {
+            // Цель в дальности за укрытием: следующая проверка видимости — чуть погодя.
+            weapons.reload = LOS_RETRY;
+        }
+        if action == GunAction::Fire {
             let spread = Quat::from_rotation_y(dice.range(-SPREAD, SPREAD));
             bullets.write(FireBullet {
                 origin: muzzle,
@@ -1153,7 +1195,7 @@ mod tests {
         let dt = 0.02;
         let mut shots = Vec::new();
         for frame in 0..200 {
-            if gun.tick_gun(dt, true) == GunAction::Fire {
+            if gun.tick_gun(dt, || true) == GunAction::Fire {
                 shots.push(frame as f32 * dt);
             }
         }
@@ -1167,11 +1209,11 @@ mod tests {
     fn gun_does_not_fire_without_sight_but_finishes_a_burst() {
         let mut gun = weapons(0.0);
         for _ in 0..100 {
-            assert_eq!(gun.tick_gun(0.02, false), GunAction::Wait);
+            assert_eq!(gun.tick_gun(0.02, || false), GunAction::Wait);
         }
         // Очередь началась, цель скрылась: оставшиеся пули всё равно вылетают.
-        assert_eq!(gun.tick_gun(0.02, true), GunAction::Fire);
-        let rest = (0..50).filter(|_| gun.tick_gun(0.02, false) == GunAction::Fire).count();
+        assert_eq!(gun.tick_gun(0.02, || true), GunAction::Fire);
+        let rest = (0..50).filter(|_| gun.tick_gun(0.02, || false) == GunAction::Fire).count();
         assert_eq!(rest, usize::from(BURST_SIZE) - 1);
     }
 

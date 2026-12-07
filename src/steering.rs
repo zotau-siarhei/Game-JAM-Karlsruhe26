@@ -96,14 +96,15 @@ fn clearance(origin: Vec2, heading: f32, blocked: &impl Fn(Vec2) -> bool) -> f32
 ///
 /// `heading` — нынешний курс машины, `desired` — куда она хочет, `side` — запомненная сторона.
 fn avoid(origin: Vec2, heading: f32, desired: f32, side: f32, blocked: &impl Fn(Vec2) -> bool) -> (f32, f32) {
+    // Боковые лучи — только когда они решают: каждый луч — дюжина проб по всем препятствиям рядом.
+    let left = || clearance(origin, heading + RAY_ANGLE, blocked);
+    let right = || clearance(origin, heading - RAY_ANGLE, blocked);
     let ahead = clearance(origin, heading, blocked);
-    let left = clearance(origin, heading + RAY_ANGLE, blocked);
-    let right = clearance(origin, heading - RAY_ANGLE, blocked);
     if ahead < LOOK {
         // Впереди препятствие: отворачиваем тем круче, чем оно ближе.
         let side = if side != 0.0 {
             side
-        } else if left >= right {
+        } else if left() >= right() {
             1.0
         } else {
             -1.0
@@ -113,9 +114,11 @@ fn avoid(origin: Vec2, heading: f32, desired: f32, side: f32, blocked: &impl Fn(
     }
     // Впереди свободно. Если цель сбоку, а луч в её сторону упирается в стену, едем вдоль стены.
     let turn = wrap(desired - heading);
-    let toward = if turn > 0.0 { left } else { right };
-    if turn.abs() > 0.05 && turn.abs() < FRAC_PI_2 * 1.5 && toward < LOOK {
-        return (heading, side);
+    if turn.abs() > 0.05 && turn.abs() < FRAC_PI_2 * 1.5 {
+        let toward = if turn > 0.0 { left() } else { right() };
+        if toward < LOOK {
+            return (heading, side);
+        }
     }
     (desired, side)
 }
@@ -133,12 +136,12 @@ pub fn steer_vehicles(
     time: Res<Time>,
     obstacles: obstacles::NearObstacles,
     mut vehicles: Query<(&Transform, &mut Steering, &mut GroundVehicle, Option<&Collider>)>,
+    mut near: Local<Vec<Shape>>,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
-    let mut near: Vec<Shape> = Vec::new();
     for (transform, mut steering, mut vehicle, collider) in &mut vehicles {
         let origin = Vec2::new(transform.translation.x, transform.translation.z);
         let radius = collider.map_or(1.0, |c| c.radius);

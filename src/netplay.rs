@@ -204,6 +204,15 @@ impl SpawnReplica {
     pub fn position(&self) -> Vec3 {
         Vec3::from_array(self.pos)
     }
+
+    /// Точка появления, если запись можно ставить в мир: координаты конечные и не дальше миллиона
+    /// метров, курс конечный. Иначе высота рельефа и поиск путей под точкой считали бы с переполнением,
+    /// а `NaN` в повороте разошёлся бы расталкиванием по соседним машинам.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn checked_position(&self) -> Option<Vec3> {
+        let p = self.position();
+        (p.is_finite() && p.abs().max_element() < 1.0e6 && self.heading.is_finite()).then_some(p)
+    }
 }
 
 /// Функция, которая ставит у клиента сущность вида по [`SpawnReplica`] теми же функциями спавна,

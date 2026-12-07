@@ -40,8 +40,8 @@ impl Plugin for ShockPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ShockClock>()
             .add_systems(Startup, create_shock_assets)
-            .add_systems(PostStartup, attach_arcs)
-            .add_systems(Update, draw_arcs.in_set(GameSet::Presentation));
+            // Каждому новому луноходу: и созданному при запуске, и сетевому лобби, и командному забегу.
+            .add_systems(Update, (attach_arcs, draw_arcs).chain().in_set(GameSet::Presentation));
     }
 }
 
@@ -84,8 +84,8 @@ fn create_shock_assets(
     });
 }
 
-/// Ставит луноходу спрятанные отрезки молний.
-fn attach_arcs(mut commands: Commands, assets: Res<ShockAssets>, rovers: Query<Entity, With<Rover>>) {
+/// Ставит новому луноходу спрятанные отрезки молний.
+fn attach_arcs(mut commands: Commands, assets: Res<ShockAssets>, rovers: Query<Entity, Added<Rover>>) {
     for rover in &rovers {
         commands.entity(rover).with_children(|parent| {
             for arc in 0..ARCS {

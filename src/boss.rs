@@ -18,7 +18,7 @@ use crate::explosion::Explosion;
 use crate::frame::{GameSet, RunMessages};
 use crate::models::Models;
 use crate::mortar::FireShell;
-use crate::obstacles::Obstacle;
+use crate::obstacles::{Obstacle, ObstacleGrid, Shape};
 use crate::pickups::{SpawnCrate, SpawnUpgrade};
 use crate::rng::GameRng;
 use crate::rockets::FireRocket;
@@ -59,6 +59,15 @@ const MODEL_CORE: (f32, f32) = (3.4, 3.35);
 const MODEL_HIPS: Vec3 = Vec3::new(1.7, -0.4, 1.7);
 /// Радиус коллайдера, м.
 const RADIUS: f32 = 4.2;
+/// Стену дома босс сносит, подойдя к ней ближе радиуса с этим запасом, м: выталкивание держит его
+/// ровно на радиусе от стены.
+const CRUSH_MARGIN: f32 = 0.5;
+/// Клиент: падающий босс через столько секунд после конца падения у хоста считается стоящим, даже если
+/// по высоте над центром кажется висящим (ноги держат его на краю воронки высадки), с.
+const LAND_GRACE: f32 = 0.5;
+/// Реплик босса у клиента не больше: у хоста босс на поле один.
+#[cfg(not(target_arch = "wasm32"))]
+const REPLICA_LIMIT: usize = 2;
 
 /// Броня босса: ракеты и суббоеприпасы (мощность меньше снаряда мортиры) — 0,6 урона, на босса
 /// с 1500 здоровья около 30 обычных ракет. Мортира, бомбы и термобарическая ракета — полный урон.
@@ -137,7 +146,7 @@ impl Plugin for BossPlugin {
             .add_systems(
                 Update,
                 (
-                    (start_warning, run_warning, fall, fight, crush_obstacles, run_dying)
+                    (start_warning, run_warning, adopt_bosses, fall, fight, crush_obstacles, run_dying)
                         .chain()
                         .before(vehicle::move_ground_vehicles)
                         .in_set(GameSet::Simulation),
@@ -496,10 +505,14 @@ pub fn spawn_portrait(parent: &mut ChildSpawnerCommands, models: &mut Models) {
 /// Клиент сетевой игры: босс по событию появления, уже идущий (падение и бой считает хост).
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
+    let at = spawn.checked_position()?;
+    if world.query_filtered::<(), With<Boss>>().iter(world).count() >= REPLICA_LIMIT {
+        warn_once!("Сеть: реплик босса больше {REPLICA_LIMIT}, новые не ставятся");
+        return None;
+    }
     let players = world.resource::<crate::player::PlayerCount>().0;
     let scale = crate::waves::balance::per_players(crate::waves::balance::PLAYER_HEALTH, players);
     let threat = world.resource::<Threat>().value();
-    let at = spawn.position();
     let ground = world.resource::<crate::terrain::Terrain>().height_at(at.x, at.z) + RIDE_HEIGHT;
     let falling = at.y > ground + 1.0;
     Some(crate::net::snapshot::with_params::<(Commands, Res<BossAssets>, Models), _>(world, |(mut commands, assets, mut models)| {
@@ -514,14 +527,26 @@ fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Opt
     }))
 }
 
-/// Клиент сетевой игры: падающий босс встал на землю (по снимкам) — ноги разгибаются, он идёт.
+/// Клиент сетевой игры: падающий босс встал на землю (по снимкам) — ноги разгибаются, он идёт. Время
+/// падения идёт и у клиента: воронка высадки под центром глубже, чем под ступнями, и по высоте над
+/// центром стоящий на ногах босс казался бы падающим весь бой.
 #[cfg(not(target_arch = "wasm32"))]
-fn land_on_client(terrain: Res<Terrain>, mut bosses: Query<(&Transform, &mut Boss), With<crate::netplay::NetDriven>>) {
+fn land_on_client(
+    time: Res<Time>,
+    terrain: Res<Terrain>,
+    mut bosses: Query<(&Transform, &mut Boss), With<crate::netplay::NetDriven>>,
+) {
     for (transform, mut boss) in &mut bosses {
+        let BossPhase::Falling(t) = boss.phase else {
+            continue;
+        };
+        let t = t + time.delta_secs();
         let ground = terrain.height_at(transform.translation.x, transform.translation.z) + RIDE_HEIGHT;
-        if matches!(boss.phase, BossPhase::Falling(_)) && transform.translation.y <= ground + 0.3 {
-            boss.phase = BossPhase::Walking(f32::MAX);
-        }
+        boss.phase = if transform.translation.y <= ground + 0.3 || t >= FALL_TIME + LAND_GRACE {
+            BossPhase::Walking(f32::MAX)
+        } else {
+            BossPhase::Falling(t)
+        };
     }
 }
 
@@ -555,6 +580,29 @@ fn spawn_health_bar(commands: &mut Commands) {
                 BackgroundColor(Color::srgb(0.85, 0.12, 0.1)),
             ));
         });
+}
+
+/// Новый хост после смены: босс, которого вели снимки, стоит без опоры, а его ходьба у клиента
+/// бесконечна (`land_on_client`). Он получает опору и идёт к следующей атаке — без взрыва высадки.
+/// Падающий дольше [`FALL_TIME`] у прежнего хоста уже сел: он тоже просто идёт. У своего хоста
+/// падающий босс так долго не висит: `fall` сажает его в кадре, где время вышло.
+fn adopt_bosses(
+    mut commands: Commands,
+    mut bosses: Query<(Entity, &Transform, &mut Boss), (Without<GroundVehicle>, Without<crate::netplay::NetDriven>)>,
+) {
+    for (entity, transform, mut boss) in &mut bosses {
+        match boss.phase {
+            BossPhase::Falling(t) if t >= FALL_TIME => boss.phase = BossPhase::Walking(WALK_TIME),
+            BossPhase::Falling(_) | BossPhase::Dying(..) => continue,
+            BossPhase::Walking(left) => boss.phase = BossPhase::Walking(left.min(WALK_TIME)),
+            BossPhase::Preparing(_) | BossPhase::Ramming(_) => {}
+        }
+        let heading = transform.rotation.to_euler(EulerRot::YXZ).0;
+        commands.entity(entity).try_insert((
+            GroundVehicle::new(heading, RIDE_HEIGHT, Vec2::new(BODY.x, BODY.z) * 0.4),
+            STANCE,
+        ));
+    }
 }
 
 /// Падение с неба: на земле — взрыв высадки с кратером, затем бой.
@@ -710,9 +758,11 @@ fn fight(
     }
 }
 
-/// Босс сносит дома и объекты, на которые наступает: на таране — шире.
+/// Босс сносит дома и объекты, на которые наступает: на таране — шире. Кандидаты — из сетки
+/// препятствий, а не все загруженные.
 fn crush_obstacles(
     mut commands: Commands,
+    grid: Res<ObstacleGrid>,
     bosses: Query<(&Transform, &Boss)>,
     obstacles: Query<(Entity, &Obstacle, &Health), Without<Boss>>,
     mut damage: MessageWriter<Damage>,
@@ -723,12 +773,16 @@ fn crush_obstacles(
         }
         let reach = if matches!(boss.phase, BossPhase::Ramming(_)) { RADIUS + 2.0 } else { RADIUS };
         let p = Vec2::new(transform.translation.x, transform.translation.z);
-        for (entity, obstacle, health) in &obstacles {
+        for (entity, obstacle, health) in grid.near(p, reach + CRUSH_MARGIN).filter_map(|e| obstacles.get(e).ok()) {
             if health.is_dead() {
                 continue;
             }
-            let (center, r) = obstacle.shape.bounds();
-            if center.distance(p) > r + reach {
+            let touches = match obstacle.shape {
+                // Дом — по стенам: описанная окружность вытянутого барака на метры шире его стен.
+                Shape::Rect(rect) => rect.distance(p) <= reach + CRUSH_MARGIN,
+                Shape::Circle { center, radius } => center.distance(p) <= radius + reach,
+            };
+            if !touches {
                 continue;
             }
             commands
