@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode,
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::protocol::play::{Channel, Header, MAX_DATAGRAM, MAX_FRAME, PLAY_ALPN, Packet, decode_body, stream_frame};
+use super::protocol::play::{Channel, Header, Kind, MAX_DATAGRAM, MAX_FRAME, PLAY_ALPN, Packet, decode_body, stream_frame};
 use super::protocol::{
     DeviceClass, FromService, PROTOCOL, ROOMS_ALPN, ServiceDatagram, ServiceError, ToService, encode_frame,
 };
@@ -54,6 +54,18 @@ const SERVICE_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const ALIVE_EVERY: Duration = Duration::from_millis(500);
 /// Путь соединений и RTT — в лог.
 const PATH_LOG_EVERY: Duration = Duration::from_secs(10);
+/// Пакетов, ждущих игру (`NetLink::poll`), не больше этого веса (байты тела и 64 на пакет): пока игра
+/// стоит (перестройка мира) или не успевает, датаграммы сверх него отбрасываются, а потоки ждут —
+/// собеседник упирается в окно QUIC.
+const QUEUE_WEIGHT: usize = 4 << 20;
+/// Кадров потока, прочитанных и ждущих выдачи игре (имитация задержки), не больше.
+const STREAM_BACKLOG: usize = 8;
+/// Входящих соединений, ещё открывающих потоки, не больше: лишние отклоняются сразу.
+const MAX_ACCEPTING: usize = 8;
+/// Открытых игровых соединений не больше: игроков четверо, остальное — возвраты и смены хоста.
+const MAX_PEERS: usize = 16;
+/// Отключение ждёт дописанное не дольше, потом соединение закрывается без него.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// Номер собеседника в этом `NetLink` (не номер игрока): с 1, не повторяется.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -153,9 +165,35 @@ enum Command {
 struct Shared {
     epoch: AtomicU16,
     sim: Mutex<(NetSim, SimRng)>,
+    /// Вес пакетов в очереди к игре ([`QUEUE_WEIGHT`]).
+    queued: AtomicUsize,
+}
+
+/// Вес пакета в очереди к игре.
+fn weight(packet: &Received) -> usize {
+    packet.body.len() + 64
 }
 
 impl Shared {
+    /// Датаграмма встаёт в очередь к игре, если там есть место; иначе — отброшена.
+    fn admit(&self, packet: &Received) -> bool {
+        let weight = weight(packet);
+        if self.queued.load(Ordering::Relaxed) + weight > QUEUE_WEIGHT {
+            return false;
+        }
+        self.queued.fetch_add(weight, Ordering::Relaxed);
+        true
+    }
+
+    /// Пакет потока ждёт места в очереди к игре: чтение потока при этом стоит.
+    async fn wait_room(&self, packet: &Received, events: &mpsc::UnboundedSender<LinkEvent>) {
+        let weight = weight(packet);
+        while self.queued.load(Ordering::Relaxed) + weight > QUEUE_WEIGHT && !events.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.queued.fetch_add(weight, Ordering::Relaxed);
+    }
+
     fn datagram_delay(&self) -> Option<Duration> {
         let mut sim = self.sim.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (settings, rng) = &mut *sim;
@@ -191,7 +229,11 @@ impl NetLink {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (events, outbox) = mpsc::unbounded_channel();
         let (service_events, service_outbox) = mpsc::unbounded_channel();
-        let shared = Arc::new(Shared { epoch: AtomicU16::new(0), sim: Mutex::new((config.sim, SimRng::from_clock())) });
+        let shared = Arc::new(Shared {
+            epoch: AtomicU16::new(0),
+            sim: Mutex::new((config.sim, SimRng::from_clock())),
+            queued: AtomicUsize::new(0),
+        });
         let thread_shared = shared.clone();
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -281,7 +323,13 @@ impl NetLink {
 
     /// Следующее событие сети или `None`.
     pub fn poll(&self) -> Option<LinkEvent> {
-        self.events.lock().ok()?.try_recv().ok()
+        let event = self.events.lock().ok()?.try_recv().ok()?;
+        if let LinkEvent::Packet(packet) = &event {
+            // Убавляет только этот поток (прибавляет сетевой): ниже нуля не уйдёт.
+            let queued = &self.shared.queued;
+            queued.fetch_sub(weight(packet).min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+        Some(event)
     }
 
     /// Эпоха исходящих пакетов; входящие старше неё отбрасываются.
@@ -347,9 +395,12 @@ const TAG_CONTROL: u8 = 0;
 const TAG_EVENTS: u8 = 1;
 
 async fn bind(config: &LinkConfig) -> Result<Endpoint, String> {
+    // Собеседник открывает только два двунаправленных потока («Управление» и «События»).
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
         .max_idle_timeout(IDLE_TIMEOUT.try_into().ok())
+        .max_concurrent_bidi_streams(2u32.into())
+        .max_concurrent_uni_streams(0u32.into())
         .build();
     // `Minimal` — только криптография ring: без обнаружения n0 и без публичных ретрансляторов.
     let mut builder = Endpoint::builder(presets::Minimal).transport_config(transport);
@@ -442,11 +493,20 @@ async fn run(
     if config.accept {
         let accepting = endpoint.clone();
         let opened_tx = opened_tx.clone();
+        let opening = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
+                if opening.load(Ordering::Relaxed) >= MAX_ACCEPTING {
+                    incoming.refuse();
+                    continue;
+                }
+                opening.fetch_add(1, Ordering::Relaxed);
+                let opening = opening.clone();
                 let opened_tx = opened_tx.clone();
                 tokio::spawn(async move {
-                    match tokio::time::timeout(CONNECT_TIMEOUT, accept_streams(incoming)).await {
+                    let result = tokio::time::timeout(CONNECT_TIMEOUT, accept_streams(incoming)).await;
+                    opening.fetch_sub(1, Ordering::Relaxed);
+                    match result {
                         Ok(Ok(opened)) => {
                             let _ = opened_tx.send(opened);
                         }
@@ -528,6 +588,11 @@ async fn run(
                                 send_datagram(&shared, open.connection.clone(), packet);
                             }
                             Channel::Control | Channel::Events => {
+                                // Больше кадра собеседник не прочтёт и перестанет читать поток.
+                                if packet.len() > MAX_FRAME {
+                                    warn!("Сеть: пакет {} байт больше кадра потока — не отправлен", packet.len());
+                                    continue;
+                                }
                                 let Some(delay) = shared.stream_delay() else { continue };
                                 let writer = if channel == Channel::Control { &open.control } else { &open.events };
                                 let _ = writer.send(Write::Frame { at: Instant::now() + delay, frame: stream_frame(&packet) });
@@ -536,6 +601,13 @@ async fn run(
                     }
                     Command::Disconnect { peer, reason } => {
                         if let Some(open) = peers.get(&peer) {
+                            // Закрытие ждёт дописанное, но не дольше `CLOSE_WAIT`: собеседник мог перестать читать.
+                            let connection = open.connection.clone();
+                            let bytes = reason.clone().into_bytes();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(CLOSE_WAIT).await;
+                                connection.close(0u32.into(), &bytes);
+                            });
                             let _ = open.control.send(Write::Close(reason));
                         }
                     }
@@ -548,6 +620,10 @@ async fn run(
                 }
             }
             Some(opened) = opened_rx.recv() => {
+                if peers.len() >= MAX_PEERS {
+                    opened.connection.close(0u32.into(), b"busy");
+                    continue;
+                }
                 let peer = PeerId(next_peer);
                 next_peer += 1;
                 let remote = opened.connection.remote_id();
@@ -627,7 +703,9 @@ async fn open_service(
     match reply {
         Some(FromService::Welcome) => Ok((connection, send, recv)),
         Some(FromService::Refused(error)) => Err(ServiceEvent::Refused(error)),
-        other => Err(unreachable(format!("ответ на Hello: {other:?}"))),
+        // Сам ответ в лог не идёт: в нём может быть ключ места в комнате.
+        Some(_) => Err(unreachable("ответ на Hello — не Welcome".into())),
+        None => Err(unreachable("ответ на Hello не разобран".into())),
     }
 }
 
@@ -665,6 +743,8 @@ fn start_service(
                 return;
             }
         }
+        // Поток кончился или кадр не разобран: соединение больше не годится, игра узнает сразу.
+        watched.close(0u32.into(), b"stream");
         let reason = watched.closed().await.to_string();
         let _ = events.send(ServiceEvent::Closed(reason));
     });
@@ -711,10 +791,10 @@ fn start_peer(
     gone: mpsc::UnboundedSender<PeerId>,
 ) -> Peer {
     let Opened { connection, control: (control_send, control_recv), events: (events_send, events_recv), .. } = opened;
-    let control = spawn_writer(control_send, Some(connection.clone()));
-    let events_writer = spawn_writer(events_send, None);
-    spawn_stream_reader(peer, Channel::Control, control_recv, events.clone(), shared.clone());
-    spawn_stream_reader(peer, Channel::Events, events_recv, events.clone(), shared.clone());
+    let control = spawn_writer(control_send, connection.clone(), true);
+    let events_writer = spawn_writer(events_send, connection.clone(), false);
+    spawn_stream_reader(peer, Channel::Control, control_recv, connection.clone(), events.clone(), shared.clone());
+    spawn_stream_reader(peer, Channel::Events, events_recv, connection.clone(), events.clone(), shared.clone());
     spawn_datagram_reader(peer, connection.clone(), events.clone(), shared.clone());
     let watched = connection.clone();
     let closed_events = events.clone();
@@ -758,22 +838,25 @@ fn spawn_path_log(peer: PeerId, connection: Connection) {
 }
 
 /// Писатель потока: кадры по порядку, каждый не раньше своего `at` (имитация задержки) и не раньше
-/// предыдущего. `Close` закрывает соединение, когда записанное дошло (до 1 с).
-fn spawn_writer(mut send: SendStream, connection: Option<Connection>) -> mpsc::UnboundedSender<Write> {
+/// предыдущего. `Close` закрывает соединение, когда записанное дошло (до 1 с), — только у
+/// «Управления» (`closes`). Запись, стоящая дольше [`IDLE_TIMEOUT`] (собеседник не читает), и ошибка
+/// записи закрывают соединение: без надёжного потока забег не идёт.
+fn spawn_writer(mut send: SendStream, connection: Connection, closes: bool) -> mpsc::UnboundedSender<Write> {
     let (writes, mut queue) = mpsc::unbounded_channel::<Write>();
     tokio::spawn(async move {
         while let Some(write) = queue.recv().await {
             match write {
                 Write::Frame { at, frame } => {
                     tokio::time::sleep_until(at).await;
-                    if send.write_all(&frame).await.is_err() {
+                    if !matches!(tokio::time::timeout(IDLE_TIMEOUT, send.write_all(&frame)).await, Ok(Ok(()))) {
+                        connection.close(0u32.into(), b"stream");
                         break;
                     }
                 }
                 Write::Close(reason) => {
                     let _ = send.finish();
                     let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
-                    if let Some(connection) = &connection {
+                    if closes {
                         connection.close(0u32.into(), reason.as_bytes());
                     }
                     break;
@@ -798,36 +881,44 @@ async fn read_frame(recv: &mut RecvStream) -> Option<Vec<u8>> {
     Some(packet)
 }
 
-/// Пакет из байт, если он текущей эпохи.
+/// Пакет из байт, если он текущей эпохи и его вид ходит этим каналом.
 fn received(peer: PeerId, channel: Channel, bytes: &[u8], shared: &Shared) -> Option<Received> {
     let (header, body) = Header::split(bytes)?;
-    shared.current(&header).then(|| Received { peer, channel, header, body: body.to_vec() })
+    let fits = Kind::from_u8(header.kind).is_some_and(|kind| kind.channel() == channel);
+    (fits && shared.current(&header)).then(|| Received { peer, channel, header, body: body.to_vec() })
 }
 
 /// Читатель потока. Пакеты читаются сразу, а отдаются игре по одному в порядке потока, каждый не
-/// раньше своей задержки имитации: иначе в пачке задержки складывались бы.
+/// раньше своей задержки имитации: иначе в пачке задержки складывались бы. Прочитанное ждёт игру
+/// не больше [`STREAM_BACKLOG`] кадров и [`QUEUE_WEIGHT`] в очереди, дальше чтение стоит. Поток
+/// кончился или кадр больше предела — соединение закрывается: без него забег не идёт.
 fn spawn_stream_reader(
     peer: PeerId,
     channel: Channel,
     mut recv: RecvStream,
+    connection: Connection,
     events: mpsc::UnboundedSender<LinkEvent>,
     shared: Arc<Shared>,
 ) {
-    let (delayed, mut queue) = mpsc::unbounded_channel::<(Instant, Received)>();
+    let (delayed, mut queue) = mpsc::channel::<(Instant, Received)>(STREAM_BACKLOG);
     let deliver_events = events.clone();
+    let deliver_shared = shared.clone();
     tokio::spawn(async move {
         while let Some((at, packet)) = queue.recv().await {
             tokio::time::sleep_until(at).await;
+            deliver_shared.wait_room(&packet, &deliver_events).await;
             if deliver_events.send(LinkEvent::Packet(packet)).is_err() {
                 break;
             }
         }
+        // Прочитанное отдано игре (отказ хоста дойдёт раньше закрытия) — теперь закрыть.
+        connection.close(0u32.into(), b"stream");
     });
     tokio::spawn(async move {
         while let Some(bytes) = read_frame(&mut recv).await {
             let Some(packet) = received(peer, channel, &bytes, &shared) else { continue };
             let Some(delay) = shared.stream_delay() else { continue };
-            if delayed.send((Instant::now() + delay, packet)).is_err() {
+            if delayed.send((Instant::now() + delay, packet)).await.is_err() {
                 break;
             }
         }
@@ -843,20 +934,21 @@ fn spawn_datagram_reader(
     tokio::spawn(async move {
         while let Ok(bytes) = connection.read_datagram().await {
             let Some(packet) = received(peer, Channel::Datagram, &bytes, &shared) else { continue };
-            match shared.datagram_delay() {
-                None => {}
-                Some(Duration::ZERO) => {
-                    if events.send(LinkEvent::Packet(packet)).is_err() {
-                        break;
-                    }
+            let Some(delay) = shared.datagram_delay() else { continue };
+            // Игра не успевает разбирать: снимки и состояния устаревают, лишние отбрасываются.
+            if !shared.admit(&packet) {
+                continue;
+            }
+            if delay.is_zero() {
+                if events.send(LinkEvent::Packet(packet)).is_err() {
+                    break;
                 }
-                Some(delay) => {
-                    let events = events.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = events.send(LinkEvent::Packet(packet));
-                    });
-                }
+            } else {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = events.send(LinkEvent::Packet(packet));
+                });
             }
         }
     });
@@ -993,6 +1085,15 @@ mod tests {
         let got = packet(&host);
         assert_eq!(got.header.epoch, 2);
         assert_eq!(got.decode::<Control>(), Some(Control::Rejoin { player: 1, session_token: 0, last_event_id: 2 }));
+    }
+
+    #[test]
+    fn вид_не_своего_канала_отбрасывается() {
+        let (host, _, client, to_host) = pair();
+        let state = postcard::to_stdvec(&RoverState::default()).unwrap();
+        client.send_raw(to_host, Channel::Control, Kind::RoverState as u8, state);
+        client.send(to_host, &Control::Ready);
+        assert_eq!(packet(&host).decode::<Control>(), Some(Control::Ready));
     }
 
     #[test]

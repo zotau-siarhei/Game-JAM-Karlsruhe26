@@ -11,6 +11,11 @@
 
 use std::time::Duration;
 
+/// RTT и джиттер имитации не больше, мс.
+const MAX_DELAY_MS: f32 = 10_000.0;
+/// Повторов пакета потока в имитации не больше.
+const MAX_RETRIES: u32 = 100;
+
 /// Параметры имитации.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct NetSim {
@@ -44,8 +49,9 @@ impl NetSim {
         else {
             return None;
         };
-        let valid = |value: f32| value.is_finite() && value >= 0.0;
-        (valid(rtt) && valid(jitter) && valid(loss) && loss <= 100.0)
+        // Задержки — до 10 с: огромное число уронило бы сетевой поток в `Duration::from_secs_f32`.
+        let valid = |value: f32| value.is_finite() && (0.0..=MAX_DELAY_MS).contains(&value);
+        (valid(rtt) && valid(jitter) && loss.is_finite() && (0.0..=100.0).contains(&loss))
             .then_some(NetSim { rtt_ms: rtt, jitter_ms: jitter, loss: loss / 100.0 })
     }
 
@@ -78,7 +84,7 @@ impl NetSim {
     /// Задержка в одну сторону без потерь.
     fn one_way(&self, rng: &mut SimRng) -> Duration {
         let spread = (rng.unit() * 2.0 - 1.0) * self.jitter_ms;
-        Duration::from_secs_f32((self.rtt_ms * 0.5 + spread).max(0.0) / 1000.0)
+        Duration::from_secs_f32((self.rtt_ms * 0.5 + spread).clamp(0.0, MAX_DELAY_MS) / 1000.0)
     }
 
     /// Датаграмма: задержка или `None` — потеряна.
@@ -99,8 +105,11 @@ impl NetSim {
             return None;
         }
         let mut delay = self.one_way(rng);
-        let retry = Duration::from_secs_f32(self.rtt_ms.max(20.0) / 1000.0);
-        while rng.unit() < self.loss {
+        let retry = Duration::from_secs_f32(self.rtt_ms.clamp(20.0, MAX_DELAY_MS) / 1000.0);
+        for _ in 0..MAX_RETRIES {
+            if rng.unit() >= self.loss {
+                break;
+            }
             delay += retry;
         }
         Some(delay)
@@ -147,7 +156,7 @@ mod tests {
         assert_eq!(NetSim::parse("off"), Some(NetSim::OFF));
         assert_eq!(NetSim::parse("120,30,1"), Some(NetSim { rtt_ms: 120.0, jitter_ms: 30.0, loss: 0.01 }));
         assert_eq!(NetSim::parse("0,0,100").map(|sim| sim.loss), Some(1.0));
-        for bad in ["fast", "1,2", "1,2,3,4", "-1,0,0", "10,0,101", "a,b,c"] {
+        for bad in ["fast", "1,2", "1,2,3,4", "-1,0,0", "10,0,101", "a,b,c", "1e30,0,0", "0,1e30,0"] {
             assert_eq!(NetSim::parse(bad), None, "{bad}");
         }
     }
