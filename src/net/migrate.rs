@@ -23,7 +23,7 @@ use iroh::EndpointAddr;
 use super::checkpoint::{self, Roster};
 use super::direct::{NetControl, NetPoll, NetStatus, RemotePlayer, Session};
 use super::events::{self, EventLog, Journal};
-use super::link::NetLink;
+use super::link::{NetLink, PeerId};
 use super::protocol::ToService;
 use super::protocol::play::{Checkpoint, Control};
 use super::rejoin::Presence;
@@ -68,6 +68,9 @@ pub struct Migration {
     yielded: bool,
     /// Новый хост: последнее событие прежней эпохи, которое он видел сам.
     inherited: u32,
+    /// Новый хост: у кого попросил хвост журнала (`NeedTail`) и после какого события. Хвост
+    /// принимается только от них и один раз.
+    asked: Vec<(PeerId, u32)>,
 }
 
 impl Migration {
@@ -79,6 +82,17 @@ impl Migration {
     /// Последнее событие прежнего хоста, которое новый видел сам: у кого больше — шлёт хвост.
     pub fn inherited(&self) -> u32 {
         self.inherited
+    }
+
+    /// У игрока на соединении `peer` попрошен хвост после события `after`.
+    pub fn ask_tail(&mut self, peer: PeerId, after: u32) {
+        self.asked.push((peer, after));
+    }
+
+    /// Хвост от `peer`: после какого события его просили; `None` — не просили (или уже прислал).
+    fn take_tail(&mut self, peer: PeerId) -> Option<u32> {
+        let index = self.asked.iter().position(|(asked, _)| *asked == peer)?;
+        Some(self.asked.swap_remove(index).1)
     }
 }
 
@@ -332,6 +346,7 @@ fn collect_tails(
     journal: Res<Journal>,
     mut controls: MessageReader<NetControl>,
     mut tails: ResMut<Tails>,
+    mut migration: ResMut<Migration>,
 ) {
     for message in controls.read() {
         match &message.control {
@@ -340,7 +355,14 @@ fn collect_tails(
                 info!("Смена хоста: хост просит хвост после {after} — {} событий", tail.len());
                 link.send(message.peer, &Control::Tail(tail));
             }
-            Control::Tail(events) if *role == NetRole::Host => tails.0.extend(events.iter().cloned()),
+            Control::Tail(events) if *role == NetRole::Host => {
+                // Хвост — только ответ на свою просьбу при смене хоста и только события после запрошенного.
+                let Some(after) = migration.take_tail(message.peer) else {
+                    warn!("Смена хоста: хвост журнала без просьбы — отброшен");
+                    continue;
+                };
+                tails.0.extend(events.iter().filter(|event| event.event_id > after).cloned());
+            }
             _ => {}
         }
     }

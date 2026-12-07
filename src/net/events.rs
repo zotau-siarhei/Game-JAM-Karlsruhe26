@@ -319,10 +319,18 @@ fn apply_events(world: &mut World) {
     if world.resource::<Inbox>().0.is_empty() {
         return;
     }
-    let in_run = world.get_resource::<State<crate::run::GameState>>().is_none_or(|state| {
-        matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver)
-    });
-    if !in_run || world.get_resource::<crate::run::Transition>().is_some_and(|t| t.busy()) {
+    let state = world.get_resource::<State<crate::run::GameState>>().map(|state| *state.get());
+    let in_run = state.is_none_or(|state| state.in_run());
+    let busy = world.get_resource::<crate::run::Transition>().is_some_and(|t| t.busy());
+    if !in_run {
+        // В лобби события — только прошлого забега, дошедшие после его конца: в следующем они легли бы
+        // на новый мир. События следующего хост шлёт, когда старт уже идёт (переход).
+        if state == Some(crate::run::GameState::Lobby) && !busy {
+            world.resource_mut::<Inbox>().0.clear();
+        }
+        return;
+    }
+    if busy {
         return;
     }
     let events = std::mem::take(&mut world.resource_mut::<Inbox>().0);

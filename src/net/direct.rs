@@ -119,6 +119,10 @@ pub struct Session {
     pub host_addr: Option<iroh::EndpointAddr>,
     /// Клиент: ключ узла хоста, с которым открыто соединение.
     pub host_id: Option<[u8; 32]>,
+    /// Хост: старт забега разослан — новых игроков до следующего лобби не принимает.
+    pub started: bool,
+    /// Клиент: когда отправлен `Hello` (`Time<Real>`, с); ответа нет дольше [`WELCOME_WAIT`] — отказ.
+    hello_at: Option<f32>,
 }
 
 /// Пакет «Управления» после рукопожатия: лобби, старт, поправки, контрольная точка.
@@ -146,6 +150,8 @@ pub struct NetPoll;
 
 /// Сколько хост ждёт `Hello`.
 const HELLO_TIMEOUT: f32 = 5.0;
+/// Сколько клиент ждёт ответа на `Hello`, с: хост может стоять на загрузке.
+const WELCOME_WAIT: f32 = 20.0;
 
 /// Плагин ролей и прямого подключения.
 pub struct DirectPlugin;
@@ -226,7 +232,7 @@ fn handshake(
     mut packets: MessageWriter<NetPacket>,
     mut left: MessageWriter<PeerLeft>,
 ) {
-    let in_lobby = *state.get() == crate::run::GameState::Lobby || *state.get() == crate::run::GameState::Loading;
+    let in_lobby = (*state.get() == crate::run::GameState::Lobby || *state.get() == crate::run::GameState::Loading) && !session.started;
     let in_run = matches!(state.get(), crate::run::GameState::Playing | crate::run::GameState::Paused | crate::run::GameState::GameOver);
     // Клиент возвращается к хосту только в самом забеге (`net::rejoin`); на экране конца забега обрыв —
     // как в лобби: «ещё раз» покажет причину.
@@ -256,6 +262,10 @@ fn handshake(
                     info!("Сеть: входящее соединение от {}", remote.fmt_short());
                     session.pending.insert(peer, (Instant::now(), remote));
                 }
+                NetRole::Client if outgoing && session.host.is_some() => {
+                    // Повторная попытка возврата открылась, когда первая уже открыта: рабочая — первая.
+                    link.disconnect(peer, "duplicate");
+                }
                 NetRole::Client if outgoing => {
                     session.host = Some(peer);
                     session.host_id = Some(*remote.as_bytes());
@@ -269,6 +279,7 @@ fn handshake(
                     let device_class = super::device_class(&crate::profile::get().name);
                     let player = session.seat;
                     link.send(peer, &Control::Hello { protocol: protocol(), name, device_class, player });
+                    session.hello_at = Some(time.elapsed_secs());
                 }
                 // Чужое соединение: клиенту никто не звонит, хост никому не звонит сам.
                 _ => link.disconnect(peer, "unexpected"),
@@ -311,13 +322,26 @@ fn handshake(
                     left.write(PeerLeft { peer, player: None });
                     session.host = None;
                     session.host_id = None;
-                    if session.status == NetStatus::Joined && !playing {
+                    // Принятый или ещё ждущий ответа на `Hello` (не возврат): связи с хостом больше нет.
+                    let joining = session.status == NetStatus::Waiting && !session.rejoin && session.hello_at.is_some();
+                    if (session.status == NetStatus::Joined || joining) && !playing {
                         warn!("Сеть: связь с хостом потеряна ({reason})");
                         session.status = NetStatus::Failed("CONNECTION TO THE HOST LOST".into());
                     }
                 }
             }
         }
+    }
+    // Хост молчит на `Hello`: соединение закрыто, на экране — причина.
+    if let (Some(host), Some(at)) = (session.host, session.hello_at)
+        && *role == NetRole::Client
+        && session.status == NetStatus::Waiting
+        && time.elapsed_secs() - at > WELCOME_WAIT
+    {
+        warn!("Сеть: хост не ответил на Hello за {WELCOME_WAIT} с");
+        link.disconnect(host, "no welcome");
+        session.status = NetStatus::Failed("NO ANSWER FROM THE HOST".into());
+        session.hello_at = None;
     }
     // Соединение без `Hello` не держит место.
     session.pending.retain(|peer, (opened, _)| {
@@ -335,11 +359,13 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
     let Some((_, remote)) = session.pending.remove(&peer) else {
         // Принятый игрок: остальные пакеты «Управления» — лобби и забег.
         let player = session.players.get_mut(&peer)?;
-        if control == Control::Ready {
-            player.ready = true;
-            return None;
+        match control {
+            Control::Ready => player.ready = true,
+            // Рукопожатие — только первым пакетом соединения: повторный `Rejoin` заново слал бы журнал и мир.
+            Control::Hello { .. } | Control::Rejoin { .. } => {}
+            control => return Some(control),
         }
-        return Some(control);
+        return None;
     };
     if let Control::Rejoin { player, session_token, last_event_id } = control {
         return rejoin(link, session, peer, remote, player, session_token, last_event_id, in_run);
@@ -417,6 +443,7 @@ fn refuse(link: &NetLink, peer: PeerId, reason: Refusal) {
 fn client_control(session: &mut Session, control: Control) -> Option<Control> {
     match control {
         Control::Welcome { player, session_token } => {
+            session.hello_at = None;
             info!("Сеть: хост принял, мы — игрок {player}");
             session.me = Some(player);
             session.session_token = session_token;
@@ -425,6 +452,7 @@ fn client_control(session: &mut Session, control: Control) -> Option<Control> {
             session.rejoin.then_some(Control::Welcome { player, session_token })
         }
         Control::Refused { reason } => {
+            session.hello_at = None;
             warn!("Сеть: хост отказал: {}", refusal_text(reason));
             session.status = NetStatus::Failed(refusal_text(reason).to_uppercase());
             None

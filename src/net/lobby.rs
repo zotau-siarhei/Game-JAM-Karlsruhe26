@@ -42,6 +42,17 @@ pub const QUICK_START: f32 = 30.0;
 /// Реванш: после сетевого забега, когда все снова в лобби, хост начинает сам через столько секунд.
 pub const REMATCH_START: f32 = 5.0;
 
+/// Время забега от хоста (`RunOver`) больше прошедшего у себя с начала забега не бывает: запас на
+/// задержку старта и сети, с.
+const RUN_OVER_SLACK: f32 = 30.0;
+
+/// Имя игрока в списке от хоста не длиннее, байт (позывной — до 8 знаков).
+const MAX_NAME: usize = 64;
+
+/// Когда это устройство начало сетевой забег (`Time<Real>`, с): по нему проверяется время `RunOver`.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct RunClock(Option<f32>);
+
 /// Лобби открыто после сетевого забега «ещё раз» (а не из меню): все готовы — реванш начнётся сам.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Rematch(pub bool);
@@ -110,6 +121,7 @@ impl Plugin for LobbyPlugin {
             .init_resource::<Countdown>()
             .init_resource::<Together>()
             .init_resource::<Rematch>()
+            .init_resource::<RunClock>()
             .add_systems(OnExit(GameState::GameOver), |mut rematch: ResMut<Rematch>| rematch.0 = true)
             .add_systems(OnEnter(GameState::Menu), |mut rematch: ResMut<Rematch>| rematch.0 = false)
             .add_systems(Startup, |mut commands: Commands, count: Res<PlayerCount>| commands.insert_resource(SoloPlayers(count.0)))
@@ -145,6 +157,7 @@ fn enter_lobby(
     together.0 = None;
     if let Some(mut session) = session {
         session.away.clear();
+        session.started = false;
     }
     if let Room::Failed(reason) = &*room {
         info!("Сеть: в лобби не вернуться — {reason}");
@@ -284,15 +297,20 @@ fn client_lobby(
         return;
     }
     view.me = session.me;
-    // Пока своя загрузка не кончилась, старт от хоста ждёт: забег начнётся из лобби.
+    // Пока своя загрузка не кончилась, старт от хоста ждёт: забег начнётся из лобби. Ждут только
+    // последние список и старт.
     pending.extend(controls.read().map(|message| message.control.clone()));
+    keep_latest(&mut pending);
     if *state.get() == GameState::Loading || start.world.busy() {
-        pending.retain(|control| matches!(control, Control::StartRun { .. } | Control::Lobby(_)));
         return;
     }
     for control in std::mem::take(&mut *pending) {
         match &control {
             Control::Lobby(lobby) => {
+                if !valid_players(&lobby.players, None) {
+                    warn!("Сеть: список лобби от хоста не годится — пропущен");
+                    continue;
+                }
                 if view.lobby != *lobby {
                     info!("Сеть: лобби — {} игрока, сложность {}", lobby.players.len(), lobby.difficulty);
                     view.lobby = lobby.clone();
@@ -300,6 +318,10 @@ fn client_lobby(
             }
             Control::StartRun { seed, difficulty, players } => {
                 let Some(me) = session.me else { continue };
+                if !valid_players(players, Some(me)) {
+                    warn!("Сеть: список игроков старта от хоста не годится — старт пропущен");
+                    continue;
+                }
                 if *state.get() != GameState::Lobby {
                     // Хост начинает, только когда все в лобби: старт на экране конца забега — чужой.
                     warn!("Сеть: старт забега от хоста не в лобби ({:?}) — пропущен", state.get());
@@ -311,6 +333,33 @@ fn client_lobby(
             _ => {}
         }
     }
+}
+
+/// Из пакетов лобби ждут только последние список и старт, в прежнем порядке.
+fn keep_latest(pending: &mut Vec<Control>) {
+    let (mut lobby, mut start) = (false, false);
+    let mut kept: Vec<Control> = pending
+        .drain(..)
+        .rev()
+        .filter(|control| match control {
+            Control::Lobby(_) => !std::mem::replace(&mut lobby, true),
+            Control::StartRun { .. } => !std::mem::replace(&mut start, true),
+            _ => false,
+        })
+        .collect();
+    kept.reverse();
+    *pending = kept;
+}
+
+/// Список игроков от хоста: не больше четырёх, номера мест разные и меньше четырёх, имена короткие;
+/// `me` — свой номер, если он обязан быть в списке (старт забега).
+fn valid_players(players: &[LobbyPlayer], me: Option<u8>) -> bool {
+    let max = super::protocol::MAX_PLAYERS;
+    let numbers_ok = players.iter().enumerate().all(|(i, p)| p.player < max && players[..i].iter().all(|q| q.player != p.player));
+    players.len() <= usize::from(max)
+        && numbers_ok
+        && players.iter().all(|p| p.name.len() <= MAX_NAME)
+        && me.is_none_or(|me| players.iter().any(|p| p.player == me))
 }
 
 /// Хост: забег кончился (погиб последний луноход) — у всех экран конца забега с временем хоста.
@@ -350,8 +399,11 @@ pub(crate) fn stats_line(stats: &crate::player_stats::PlayerStats) -> String {
 }
 
 /// Клиент: конец забега от хоста — время хоста и экран конца забега.
+#[allow(clippy::too_many_arguments)]
 fn client_run_over(
     role: Res<NetRole>,
+    time: Res<Time<Real>>,
+    clock: Res<RunClock>,
     mut controls: MessageReader<NetControl>,
     state: Res<State<GameState>>,
     mut survival: ResMut<crate::combat::SurvivalTime>,
@@ -360,10 +412,24 @@ fn client_run_over(
 ) {
     for message in controls.read() {
         let Control::RunOver { survival_time, stats: host_stats } = &message.control else { continue };
-        let (survival_time, host_stats) = (*survival_time, crate::player_stats::PlayerStats::from_wire(host_stats));
         if *role != NetRole::Client {
             continue;
         }
+        // Время забега пишется в рекорды: не больше прошедшего у себя с начала забега.
+        let elapsed = clock.0.map(|at| time.elapsed_secs() - at + RUN_OVER_SLACK);
+        let survival_time = match elapsed {
+            Some(limit) if survival_time.is_finite() => survival_time.clamp(0.0, limit),
+            _ => survival.0,
+        };
+        let mut host_stats = *host_stats;
+        for line in &mut host_stats {
+            for value in [&mut line.dealt, &mut line.taken, &mut line.healed, &mut line.alive] {
+                if !value.is_finite() || *value < 0.0 {
+                    *value = 0.0;
+                }
+            }
+        }
+        let host_stats = crate::player_stats::PlayerStats::from_wire(&host_stats);
         info!("Сеть: хост закончил забег, время {survival_time:.1} с; счёт {}", stats_line(&host_stats));
         survival.0 = survival_time;
         *stats = host_stats;
@@ -382,6 +448,8 @@ pub(crate) struct StartParams<'w, 's> {
     world: RunWorld<'w, 's>,
     rovers: Query<'w, 's, (Entity, &'static Player), With<Rover>>,
     names: ResMut<'w, crate::player_stats::PlayerNames>,
+    clock: ResMut<'w, RunClock>,
+    time: Res<'w, Time<Real>>,
 }
 
 /// Начинает сетевой забег у этого устройства: луноходы по списку игроков (свой — `LocalPlayer`,
@@ -411,6 +479,7 @@ pub(crate) fn begin_run(start: &mut StartParams, seed: u32, difficulty: u8, play
         rover.insert(Visibility::Hidden);
         arrange(&mut rover, *number == me);
     }
+    start.clock.0 = Some(start.time.elapsed_secs());
     start.count.set_if_neq(PlayerCount(players.len() as u8));
     let difficulty = Difficulty::ALL.get(difficulty as usize).copied().unwrap_or_default();
     start.difficulty.set_if_neq(RunDifficulty(difficulty));
@@ -502,8 +571,10 @@ fn lobby_input(
                 &Control::StartRun { seed: u64::from(seed), difficulty: lobby.difficulty, players: lobby.players.clone() },
             );
         }
-        // Комната службы больше не принимает новых игроков (без службы пакет никуда не уходит).
+        // Комната службы больше не принимает новых игроков (без службы пакет никуда не уходит), и сам
+        // хост — тоже: пришедший после старта остался бы без лунохода.
         link.send_service(super::protocol::ToService::RunStarted);
+        session.started = true;
         // Следующий забег — когда все снова в лобби: каждый вернувшийся пришлёт `Ready`.
         for player in session.players.values_mut() {
             player.ready = false;

@@ -123,7 +123,9 @@ impl Presence {
     /// Смена хоста: до первого снимка нового — надпись, свой луноход стоит.
     pub fn begin_switch(&mut self, now: f32) {
         self.switching = true;
-        self.gone_since = Some(now);
+        // Обрыв — с первого раза: повторный ответ службы с тем же недоступным хостом не продлевает
+        // ожидание, и забег кончается по [`ROOM_HOST_GONE`].
+        self.gone_since.get_or_insert(now);
         // Адрес хоста уже есть: следующая просьба к службе — только если соединение не откроется.
         self.next_try = now + ROOM_RETRY;
     }
@@ -201,7 +203,10 @@ fn watch_host(
     if *role != NetRole::Client || !running {
         packets.read().count();
         for message in controls.read() {
-            if let Control::PlayerLeft { player } = message.control {
+            // «Вышел» объявляет только хост.
+            if let Control::PlayerLeft { player } = message.control
+                && *role == NetRole::Client
+            {
                 notices.push(format!("{} LEFT", player_name(&view, player)), now);
             }
         }
@@ -332,8 +337,12 @@ fn serve_rejoins(world: &mut World) {
             })
         };
         let point = checkpoint::build(world);
+        let ask = last > mine && migrating;
+        if ask {
+            world.resource_mut::<super::migrate::Migration>().ask_tail(peer, mine);
+        }
         let link = world.resource::<NetLink>();
-        if last > mine && migrating {
+        if ask {
             info!("Сеть: у игрока {player} событий больше ({last} > {mine}) — просим хвост");
             link.send(peer, &Control::NeedTail { after: mine });
         }
