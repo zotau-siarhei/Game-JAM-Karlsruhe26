@@ -503,6 +503,11 @@ fn menu_input(
         click = true;
         match item {
             Item::Single => {
+                // Запрос комнаты, оставленный на экране мультиплеера, отменяется: поздний ответ
+                // службы за занавесом одиночного старта ещё застал бы меню и увёл бы в лобби.
+                if *room == Room::Connecting {
+                    room_requests.write(RoomRequest::Leave);
+                }
                 // Забег идёт на уровне, выбранном сейчас; рестарт возьмёт тот же.
                 run_difficulty.set_if_neq(RunDifficulty(settings.difficulty));
                 world.start_run();
@@ -788,6 +793,16 @@ fn draw_menu(
 ) {
     let pad = !gamepads.is_empty();
     let touch = *device == InputDevice::Touch;
+    // Ничего не менялось — без копий настроек, входа и комнаты для сравнения: меню стоит часами.
+    let untouched = !menu.is_changed()
+        && !settings.is_changed()
+        && !sign_in.is_changed()
+        && !room.is_changed()
+        && !code.is_changed()
+        && !records.is_changed();
+    if untouched && !old.is_empty() && shown.as_ref().is_some_and(|shown| shown.2 == pad && shown.3 == touch) {
+        return;
+    }
     let online = Online { sign_in: &sign_in, room: &room, code: &code.0 };
     let wanted = Some((menu.page, settings.clone(), pad, touch, sign_in.clone(), room.clone(), code.clone()));
     if !old.is_empty() && *shown == wanted && !records.is_changed() {

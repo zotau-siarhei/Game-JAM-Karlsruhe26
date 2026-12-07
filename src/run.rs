@@ -60,6 +60,12 @@ const GAME_OVER_APPEAR: f32 = 0.6;
 /// Скорость, с которой планета летит под камерой в меню, м/с.
 const MENU_FLIGHT: Vec3 = Vec3::new(5.0, 0.0, -2.5);
 
+/// Радиус большого круга, по которому летит фокус в меню, м. По прямой пролёт строил бы всё новые
+/// участки, а их рельеф, посёлки и объекты остаются в памяти до перестройки мира: за час простоя
+/// в меню — около 100 МБ. По кругу (11 минут на оборот) он возвращается на уже построенные;
+/// поворот — полградуса в секунду, его не видно.
+const MENU_LOOP_RADIUS: f32 = 600.0;
+
 /// Подключает состояния игры, меню, гибель и рестарт.
 pub struct RunPlugin;
 
@@ -635,20 +641,24 @@ fn announce_first_world(seed: Res<RunSeed>, mut rebuilt: MessageWriter<WorldRebu
     rebuilt.write(WorldRebuilt { seed: seed.0 });
 }
 
-/// Фон меню: фокус, за которым следят камера и подгрузка мира, медленно летит по прямой.
-/// Луноход в меню спрятан и стоит на старте: игровые системы его не видят и не двигают.
+/// Фон меню: фокус, за которым следят камера и подгрузка мира, медленно летит по большому кругу
+/// ([`MENU_LOOP_RADIUS`]). Луноход в меню спрятан и стоит на старте: игровые системы его не видят
+/// и не двигают.
 pub(crate) fn fly_over_planet(
     time: Res<Time>,
     terrain: Res<Terrain>,
     mut focus: ResMut<Focus>,
     mut rover: Query<&mut Visibility, With<Rover>>,
+    mut heading: Local<f32>,
 ) {
     for mut visibility in &mut rover {
         if *visibility != Visibility::Hidden {
             *visibility = Visibility::Hidden;
         }
     }
-    let mut position = focus.0 + MENU_FLIGHT * time.delta_secs();
+    let dt = time.delta_secs();
+    *heading = (*heading + MENU_FLIGHT.length() / MENU_LOOP_RADIUS * dt) % std::f32::consts::TAU;
+    let mut position = focus.0 + Quat::from_rotation_y(*heading) * MENU_FLIGHT * dt;
     position.y = terrain.height_at(position.x, position.z) + ROVER_RIDE_HEIGHT;
     focus.0 = position;
 }
