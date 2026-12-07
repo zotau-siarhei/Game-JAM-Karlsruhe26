@@ -314,9 +314,13 @@ fn stream_grass(
     }
     // Новые участки: пучки по сиду минус дома, объекты, лужи и колеи. Лужа ставится при появлении
     // участка, трава — через несколько кадров, так что лужа уже есть.
+    // Пока подгрузка ставит участки, отсчёт стоит: дом встаёт, когда загружены участки под всеми его
+    // углами, и трава должна его застать.
     let mut ready = Vec::new();
     for (coord, frames) in grass.settling.iter_mut() {
-        *frames = frames.saturating_sub(1);
+        if !visible.loading() {
+            *frames = frames.saturating_sub(1);
+        }
         if *frames == 0 {
             ready.push(*coord);
         }

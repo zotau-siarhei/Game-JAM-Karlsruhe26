@@ -35,8 +35,9 @@ const UNLOAD_RADIUS: i32 = LOAD_RADIUS + 1;
 /// Участки не дальше этого кольца от центра подгрузки ставятся сразу, в том же кадре.
 const NEAR_RING: i32 = 1;
 
-/// Сколько участков дальше [`NEAR_RING`] ставится за кадр. Пустая сцена (новый мир, перенос
-/// дальше кольца выгрузки) загружается целиком сразу: под занавесом, без дыр.
+/// Сколько участков дальше [`NEAR_RING`] ставится за кадр. Пустая сцена (новый мир) и скачок
+/// центра больше чем на участок (недостаёт больше двух рядов) загружаются целиком сразу, как
+/// прежде: камера не должна увидеть край подгрузки.
 const NEW_PER_FRAME: usize = 1;
 
 /// Сид для отладки: `Some(n)` даёт один и тот же рельеф при каждом запуске.
@@ -89,6 +90,11 @@ impl VisibleChunks {
     /// Участки под центрами подгрузки: под фокусом первым.
     pub fn centers(&self) -> &[IVec2] {
         &self.centers
+    }
+
+    /// Подгрузка ещё ставит участки вокруг центров: часть их появится в следующих кадрах.
+    pub fn loading(&self) -> bool {
+        self.pending
     }
 
     /// Сущность меша участка, если участок сейчас в сцене.
@@ -225,7 +231,9 @@ pub fn stream_chunks(
     // Недостающие участки по удалению от центра, фокус первым: квадрат удаления, номер центра,
     // кольцо, координаты.
     let mut missing: Vec<(i32, usize, i32, IVec2)> = Vec::new();
+    let mut jump = false;
     for (index, center) in centers.iter().enumerate() {
+        let before = missing.len();
         for dz in -LOAD_RADIUS..=LOAD_RADIUS {
             for dx in -LOAD_RADIUS..=LOAD_RADIUS {
                 let coord = *center + IVec2::new(dx, dz);
@@ -234,9 +242,11 @@ pub fn stream_chunks(
                 }
             }
         }
+        // Шаг через границу участка открывает ряд или угол из двух рядов; больше — скачок.
+        jump |= missing.len() - before > 2 * (2 * LOAD_RADIUS + 1) as usize - 1;
     }
     missing.sort_by_key(|&(distance, index, _, coord)| (distance, index, coord.x, coord.y));
-    let everything = visible.entities.is_empty();
+    let everything = visible.entities.is_empty() || jump;
     let mut budget = NEW_PER_FRAME;
     let mut pending = false;
     for (_, _, ring, coord) in missing {
@@ -302,6 +312,12 @@ mod tests {
         app.world_mut().resource_mut::<Focus>().0 = Vec3::new(x, 0.0, z);
     }
 
+    /// Число участков сцены в квадрате подгрузки вокруг `center`.
+    fn chunk_entities_near(app: &mut App, center: IVec2) -> usize {
+        let visible = app.world().resource::<VisibleChunks>();
+        visible.coords().filter(|c| (*c - center).abs().max_element() <= LOAD_RADIUS).count()
+    }
+
     /// Число сущностей мешей участков в мире.
     fn chunk_entities(app: &mut App) -> usize {
         let world = app.world_mut();
@@ -342,18 +358,14 @@ mod tests {
         app.update();
         let far = IVec2::new(8, 0);
         assert_eq!(app.world().resource::<VisibleChunks>().entity(far), None);
-        // Напарник в 260 м восточнее: участки вокруг обоих. Под ним — сразу, дальние — по одному за кадр.
+        // Напарник в 260 м восточнее: участки вокруг обоих, новый центр — целиком сразу.
         app.world_mut().resource_mut::<StreamFoci>().0 = vec![Vec3::new(far.x as f32 * CHUNK_SIZE as f32 + 5.0, 0.0, 5.0)];
         app.update();
         let side = (2 * LOAD_RADIUS + 1) as usize;
         assert!(app.world().resource::<VisibleChunks>().entity(far).is_some());
         assert!(app.world().resource::<VisibleChunks>().entity(IVec2::ZERO).is_some());
-        assert!(chunk_entities(&mut app) < 2 * side * side);
-        for _ in 0..side * side {
-            app.update();
-        }
         assert_eq!(chunk_entities(&mut app), 2 * side * side);
-        assert!(!app.world().resource::<VisibleChunks>().pending);
+        assert!(!app.world().resource::<VisibleChunks>().loading());
         // Напарника нет — его участки выгружены, свои на месте.
         app.world_mut().resource_mut::<StreamFoci>().0.clear();
         app.update();
@@ -380,7 +392,11 @@ mod tests {
             app.update();
         }
         assert_eq!(edge(&app), side);
-        assert!(!app.world().resource::<VisibleChunks>().pending);
+        assert!(!app.world().resource::<VisibleChunks>().loading());
+        // Скачок на два участка — всё сразу.
+        move_focus(&mut app, 5.0 + 3.0 * CHUNK_SIZE as f32, 5.0);
+        app.update();
+        assert_eq!(chunk_entities_near(&mut app, IVec2::new(3, 0)), side * side);
     }
 
     #[test]
