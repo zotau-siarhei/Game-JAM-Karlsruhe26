@@ -63,9 +63,14 @@ ndk=${ANDROID_NDK_HOME:-$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -1)}
 llvm=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -1)
 
 # bundletool от Google. Есть в PATH (`brew install bundletool`) — берётся оттуда и ничего не качается.
-# Нет — jar скачивается один раз в target/android/tools и сверяется по SHA-256.
+# Нет — jar скачивается в target/android/tools и сверяется по SHA-256 перед каждым запуском: каталог
+# target могли подменить (кэш сборки), а этот инструмент собирает пакет, который потом подписывается.
 bundletool_version=1.18.3
 bundletool_sha=a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29
+# SHA-256 файла строкой: у sha256sum в macOS нет ключа --quiet, как у GNU.
+sha256() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'
+}
 if command -v bundletool >/dev/null; then
     bundletool=(bundletool)
     installed=$(bundletool version 2>/dev/null | tail -1)
@@ -74,13 +79,15 @@ if command -v bundletool >/dev/null; then
     fi
 else
     jar=$target/tools/bundletool-all-$bundletool_version.jar
+    if [[ -f "$jar" && "$(sha256 "$jar")" != "$bundletool_sha" ]]; then
+        echo "bundletool: у $jar не тот SHA-256, скачивается заново" >&2
+        rm -f "$jar"
+    fi
     if [[ ! -f "$jar" ]]; then
         mkdir -p "$(dirname "$jar")"
         curl -fsSL -o "$jar.part" \
             "https://github.com/google/bundletool/releases/download/$bundletool_version/bundletool-all-$bundletool_version.jar"
-        # Хэш сравнивается строкой: у sha256sum в macOS нет ключа --quiet, как у GNU.
-        if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
-        actual=$("${sum[@]}" "$jar.part" | awk '{ print $1 }')
+        actual=$(sha256 "$jar.part")
         if [[ "$actual" != "$bundletool_sha" ]]; then
             rm -f "$jar.part"
             echo "bundletool: SHA-256 $actual, а ожидался $bundletool_sha" >&2
@@ -149,6 +156,11 @@ if [[ "$config" != *PAGE_ALIGNMENT_16K* ]]; then
     exit 1
 fi
 
+# Пароли не должны попасть в трассировку (`bash -x`): на время работы с ними она выключена, после
+# подписи пароли убираются из окружения и трассировка возвращается.
+xtrace=0
+if [[ $- == *x* ]]; then xtrace=1; fi
+{ set +x; } 2>/dev/null
 upload_default=$HOME/.android/spaceguard-upload
 if [[ -z "${SPACE_GUARD_UPLOAD_KEYSTORE:-}" && -f "$upload_default.keystore" ]]; then
     SPACE_GUARD_UPLOAD_KEYSTORE=$upload_default.keystore
@@ -171,6 +183,7 @@ if [[ -n "${SPACE_GUARD_UPLOAD_KEYSTORE:-}" ]]; then
     jarsigner -keystore "$SPACE_GUARD_UPLOAD_KEYSTORE" -storepass:env SPACE_GUARD_UPLOAD_PASSWORD \
         -keypass:env SPACE_GUARD_UPLOAD_KEY_PASSWORD -digestalg SHA-256 \
         "$aab" "$SPACE_GUARD_UPLOAD_ALIAS" >/dev/null
+    unset SPACE_GUARD_UPLOAD_PASSWORD SPACE_GUARD_UPLOAD_KEY_PASSWORD
     # Подпись проверяется сразу: битый пакет Play отклонил бы уже после загрузки.
     if ! jarsigner -verify "$aab" >/dev/null; then
         echo "подпись $aab не проверилась" >&2
@@ -184,6 +197,7 @@ else
         -sigalg SHA256withRSA -digestalg SHA-256 "$aab" androiddebugkey >/dev/null
     echo "подписан отладочным ключом: для Play задайте SPACE_GUARD_UPLOAD_KEYSTORE (см. начало скрипта)"
 fi
+if (( xtrace )); then set -x; fi
 ls -lh "$aab"
 
 if (( install )); then
