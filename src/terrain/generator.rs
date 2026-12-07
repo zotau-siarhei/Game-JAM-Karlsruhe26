@@ -33,6 +33,24 @@ const MOUNTAINS_SEED_OFFSET: u32 = 1_000;
 /// Сдвиг сида для пятен оттенка.
 const TINT_SEED_OFFSET: u32 = 2_000;
 
+/// Дальше этого по любой оси от начала мира шум не считается: высота там 0, оттенок 0, м.
+/// Шум Перлина паникует на `NaN` и на координатах, которые не влезают в `isize`, а такие могут
+/// прийти по сети или из вырожденного расчёта; честная игра так далеко не уезжает.
+const NOISE_LIMIT: f32 = 1.0e7;
+
+/// Можно ли считать шум в точке: обе координаты конечны и не дальше [`NOISE_LIMIT`].
+fn in_world(x: f32, z: f32) -> bool {
+    x.abs() < NOISE_LIMIT && z.abs() < NOISE_LIMIT
+}
+
+/// Фрактальный шум с октавами `seed`, `seed + 1`, … по кругу `u32`. `Fbm::new` складывает сиды
+/// обычным сложением и в отладочной сборке паникует на сидах у `u32::MAX`; в выпуске сложение
+/// циклическое, поэтому рельеф тот же.
+fn fbm(seed: u32, octaves: usize) -> Fbm<Perlin> {
+    let sources = (0..octaves).map(|i| Perlin::new(seed.wrapping_add(i as u32))).collect();
+    Fbm::<Perlin>::new(0).set_octaves(octaves).set_sources(sources)
+}
+
 /// Шумы, из которых складывается рельеф одного забега.
 pub struct HeightGenerator {
     /// Холмы: фрактальный шум Перлина.
@@ -49,13 +67,10 @@ impl HeightGenerator {
     /// Создаёт генератор для сида забега.
     pub fn new(seed: u32) -> Self {
         Self {
-            hills: Fbm::<Perlin>::new(seed)
-                .set_octaves(HILLS_OCTAVES)
+            hills: fbm(seed, HILLS_OCTAVES)
                 .set_frequency(HILLS_FREQUENCY)
                 .set_persistence(HILLS_PERSISTENCE),
-            mountains: Fbm::<Perlin>::new(seed.wrapping_add(MOUNTAINS_SEED_OFFSET))
-                .set_octaves(2)
-                .set_frequency(MOUNTAINS_FREQUENCY),
+            mountains: fbm(seed.wrapping_add(MOUNTAINS_SEED_OFFSET), 2).set_frequency(MOUNTAINS_FREQUENCY),
             tint: Perlin::new(seed.wrapping_add(TINT_SEED_OFFSET)),
             lines: crate::railway::Lines::new(seed),
         }
@@ -65,12 +80,18 @@ impl HeightGenerator {
     ///
     /// У железной дороги рельеф выровнен до уровня путей: насыпи и выемки, под горами туннели.
     pub fn height(&self, x: f32, z: f32) -> f32 {
+        if !in_world(x, z) {
+            return 0.0;
+        }
         self.lines
             .corrected_height(x, z, |x, z| self.raw_height(x, z), |x, z| self.hills_height(x, z))
     }
 
     /// Нетронутая поверхность без путей, м.
     pub fn raw_height(&self, x: f32, z: f32) -> f32 {
+        if !in_world(x, z) {
+            return 0.0;
+        }
         let p = [x as f64, z as f64];
         // Горы: только положительная часть шума, возведённая в квадрат, чтобы между горами была равнина.
         let m = (self.mountains.get(p) as f32).max(0.0);
@@ -79,6 +100,9 @@ impl HeightGenerator {
 
     /// Холмистая часть рельефа без гор, м: по ней строится уровень путей.
     pub fn hills_height(&self, x: f32, z: f32) -> f32 {
+        if !in_world(x, z) {
+            return 0.0;
+        }
         self.hills.get([x as f64, z as f64]) as f32 * HILLS_AMPLITUDE
     }
 
@@ -89,6 +113,9 @@ impl HeightGenerator {
 
     /// Доля щебня насыпи в точке мира: 0 вдали от путей и в туннеле под горой, 1 на насыпи.
     pub fn ballast(&self, x: f32, z: f32) -> f32 {
+        if !in_world(x, z) {
+            return 0.0;
+        }
         let near = self.lines.nearest(Vec2::new(x, z));
         if near.distance >= crate::railway::BALLAST_EDGE {
             return 0.0;
@@ -103,6 +130,9 @@ impl HeightGenerator {
 
     /// Оттенок травы в точке мира, примерно от -1 до 1.
     pub fn tint(&self, x: f32, z: f32) -> f32 {
+        if !in_world(x, z) {
+            return 0.0;
+        }
         self.tint
             .get([x as f64 * TINT_FREQUENCY, z as f64 * TINT_FREQUENCY]) as f32
     }
@@ -134,6 +164,22 @@ mod tests {
             .map(|(x, z)| (a.height(x, z) - b.height(x, z)).abs())
             .sum();
         assert!(diff > 5.0, "рельеф почти совпал: суммарная разница {diff}");
+    }
+
+    #[test]
+    fn сиды_у_края_u32_и_точки_вне_мира_не_роняют() {
+        for seed in [u32::MAX, u32::MAX - 3, u32::MAX - MOUNTAINS_SEED_OFFSET] {
+            let g = HeightGenerator::new(seed);
+            assert!(g.height(3.5, -7.25).is_finite());
+        }
+        // Октавы — сиды подряд по кругу, как у `Fbm::new` в выпуске.
+        let g = HeightGenerator::new(7);
+        let hills = Fbm::<Perlin>::new(7).set_octaves(HILLS_OCTAVES).set_frequency(HILLS_FREQUENCY).set_persistence(HILLS_PERSISTENCE);
+        assert_eq!(g.hills.get([12.5, -40.0]), hills.get([12.5, -40.0]));
+        for (x, z) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (1.0e30, -1.0e30)] {
+            assert_eq!(g.height(x, z), 0.0);
+            assert_eq!(g.tint(x, z), 0.0);
+        }
     }
 
     #[test]

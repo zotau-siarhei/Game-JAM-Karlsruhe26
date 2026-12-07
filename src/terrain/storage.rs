@@ -45,6 +45,11 @@ pub const CRATER_EXTENT: f32 = 1.0 + CRATER_RIM_HALF_WIDTH;
 /// Насколько пятна шума сдвигают границу коричневой земли, в долях полуширины вала.
 const CRATER_EDGE_JITTER: f32 = 0.35;
 
+/// Больше этого радиуса кратер не роется, м: самые большие взрывы игры — около 9 м. Обход чаши
+/// растёт как квадрат радиуса, поэтому радиус, испорченный по дороге (сеть, вырожденный расчёт),
+/// обрезается, а не останавливает кадр.
+const MAX_CRATER_RADIUS: f32 = 40.0;
+
 /// Цвет разрушенной земли в кратере.
 const CRATER_BROWN: Color = Color::srgb(0.36, 0.23, 0.12);
 
@@ -302,9 +307,10 @@ impl Terrain {
     /// во все участки, где они хранятся.
     pub fn apply_crater(&mut self, center: Vec3, radius: f32, depth: f32, rim: f32) -> Vec<IVec2> {
         let mut changed = Vec::new();
-        if radius <= 0.0 {
+        if !(radius > 0.0 && center.is_finite() && depth.is_finite() && rim.is_finite()) {
             return changed;
         }
+        let radius = radius.min(MAX_CRATER_RADIUS);
         let outer = radius * (1.0 + CRATER_RIM_HALF_WIDTH);
         let (x0, x1) = ((center.x - outer).floor() as i32, (center.x + outer).ceil() as i32);
         let (z0, z1) = ((center.z - outer).floor() as i32, (center.z + outer).ceil() as i32);
