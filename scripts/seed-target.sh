@@ -46,6 +46,8 @@ if [[ -z "$source" ]]; then
     while IFS= read -r dir; do
         [[ "$dir" == "$root" ]] && continue
         [[ -f "$dir/Cargo.toml" ]] || continue
+        # target-ссылка (на общий кэш) не годится: копия ссылки писала бы в чужой каталог.
+        [[ -L "$dir/target" ]] && continue
         bin=$(built_binary "$dir")
         [[ -x "$bin" ]] || continue
         t=$(mtime "$bin")
@@ -61,17 +63,36 @@ if [[ -z "$source" || ! -x "$(built_binary "$source")" ]]; then
     exit 1
 fi
 
+if [[ "$(cd "$source" && pwd -P)" == "$(pwd -P)" ]]; then
+    echo "$source — этот же worktree: засевать нечем" >&2
+    exit 1
+fi
+if [[ -L "$source/target" ]]; then
+    echo "$source/target — ссылка: копия писала бы в тот же каталог, возьми другой источник" >&2
+    exit 1
+fi
+
 if ! cmp -s "$source/Cargo.lock" Cargo.lock; then
     echo "внимание: Cargo.lock отличается от $source, часть зависимостей пересоберётся" >&2
 fi
 
 echo "засев target из $source"
-rm -rf target
+# Копия — рядом, прежний target заменяется только после удачного копирования.
+fresh=target.seeding
+rm -rf "$fresh"
+trap 'rm -rf "$fresh"' EXIT
 if [[ "$(uname)" == "Darwin" ]]; then
     # Клон APFS; на другой файловой системе — обычная копия.
-    cp -c -R "$source/target" target 2>/dev/null || { rm -rf target; cp -R "$source/target" target; }
+    cp -c -R "$source/target" "$fresh" 2>/dev/null || { rm -rf "$fresh"; cp -R "$source/target" "$fresh"; }
 else
     # С временами файлов: по ним cargo решает, что собрано; без `-a` он пересобирал все зависимости.
-    cp -a --reflink=auto "$source/target" target
+    cp -a --reflink=auto "$source/target" "$fresh"
 fi
+if [[ -L "$fresh" || ! -d "$fresh" ]]; then
+    echo "копия target — не самостоятельный каталог, засев отменён" >&2
+    exit 1
+fi
+rm -rf target
+mv "$fresh" target
+trap - EXIT
 echo "готово: теперь cargo build пересоберёт только сам крейт игры"

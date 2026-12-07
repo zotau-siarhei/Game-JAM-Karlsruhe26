@@ -2,6 +2,8 @@
 # Путь со слешем cargo считает от корня проекта, поэтому обёртка находится в любом worktree.
 # Крейт игры собирается инкрементально и в кэш не попадает; кэшируются зависимости, общие
 # для всех worktree. Статистика: `sccache --show-stats`.
+# Нативный cargo на Windows скрипт .sh не запустит: там обёртку заменяет ключ
+# `cargo --config 'build.rustc-wrapper=""' build` (без кэша) или `--config 'build.rustc-wrapper="sccache"'`.
 [build]
 rustc-wrapper = "scripts/rustc-wrapper.sh"
 

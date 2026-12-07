@@ -67,17 +67,14 @@ def hsv_to_rgb(hue: np.ndarray, saturation: np.ndarray, value: np.ndarray) -> np
     m = value - c
     zero = np.zeros_like(h)
     sector = np.floor(h).astype(int) % 6
-    choices = [
-        np.stack([c, x, zero], -1),
-        np.stack([x, c, zero], -1),
-        np.stack([zero, c, x], -1),
-        np.stack([zero, x, c], -1),
-        np.stack([x, zero, c], -1),
-        np.stack([c, zero, x], -1),
-    ]
+    # Каналы каждого сектора — по маске в один выходной массив: шесть полных RGB-копий
+    # текстуры 2048×2048 заняли бы больше полугигабайта.
+    choices = [(c, x, zero), (x, c, zero), (zero, c, x), (zero, x, c), (x, zero, c), (c, zero, x)]
     rgb = np.zeros(h.shape + (3,))
-    for index, choice in enumerate(choices):
-        rgb[sector == index] = choice[sector == index]
+    for index, channels in enumerate(choices):
+        mask = sector == index
+        for channel, source in enumerate(channels):
+            rgb[mask, channel] = source[mask]
     return rgb + m[..., None]
 
 
