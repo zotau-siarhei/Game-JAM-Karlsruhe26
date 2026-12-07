@@ -80,6 +80,14 @@ const MAX_DISTANCE: f32 = 80.0;
 /// Частота взмахов крыльев, Гц.
 const FLAP_RATE: f32 = 8.0;
 
+/// Сидящие стаи дальше этого от фокуса не прыгают и не поправляют посадку, м: они далеко за кадром
+/// (кадр видит около 30 м от центра). Подъехав ближе, стая продолжает с прежней позы.
+const SITTING_ANIMATE: f32 = 70.0;
+
+/// Столько секунд после посадки или появления стая анимируется и вдали: птицы садятся на места и
+/// складывают крылья, иначе дальняя стая так и висела бы в полётной позе.
+const SETTLE_TIME: f32 = 2.0;
+
 /// Размер птицы: множитель общих мешей. Чуть крупнее жизни: камера далеко.
 const BIRD_SCALE: f32 = 1.3;
 
@@ -137,6 +145,8 @@ struct Flock {
     heading: f32,
     /// Генератор разброса стаи.
     rng: u32,
+    /// Сколько секунд стая сидит (до [`SETTLE_TIME`]).
+    seated: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,6 +357,7 @@ fn spawn_flock(
                 takeoff: root,
                 heading: 0.0,
                 rng,
+                seated: 0.0,
             },
             RunScoped,
             Transform::from_translation(root),
@@ -403,8 +414,10 @@ fn scare_flocks(
     mut flocks: Query<(&Transform, &mut Flock, &Children)>,
     mut flock_birds: Query<&mut Bird>,
     mut took_off: MessageWriter<BirdsTookOff>,
+    mut sources: Local<Vec<(Vec2, f32)>>,
 ) {
-    let mut sources: Vec<(Vec2, f32)> = explosions.read().map(|e| (e.position.xz(), SCARE_BLAST)).collect();
+    sources.clear();
+    sources.extend(explosions.read().map(|e| (e.position.xz(), SCARE_BLAST)));
     sources.extend(shots.read().map(|s| (s.origin.xz(), SCARE_SHOT)));
     sources.extend(vehicles.iter().map(|v| (v.translation().xz(), SCARE_VEHICLE)));
     for (transform, mut flock, children) in &mut flocks {
@@ -508,6 +521,7 @@ fn fly_flocks(
                     transform.translation = target;
                     flock.home = chunk;
                     flock.state = FlockState::Sitting;
+                    flock.seated = 0.0;
                 } else {
                     let dir = to.xz().normalize();
                     transform.translation += Vec3::new(dir.x, 0.0, dir.y) * step;
@@ -523,7 +537,8 @@ fn fly_flocks(
 fn animate_birds(
     time: Res<Time>,
     terrain: Res<Terrain>,
-    flocks: Query<(&Transform, &Flock, &Children), (Without<Bird>, Without<Wing>)>,
+    focus: Res<Focus>,
+    mut flocks: Query<(&Transform, &mut Flock, &Children), (Without<Bird>, Without<Wing>)>,
     mut flock_birds: Query<(&mut Transform, &mut Bird, &Children), Without<Wing>>,
     mut wings: Query<(&mut Transform, &Wing), (Without<Bird>, Without<Flock>)>,
 ) {
@@ -532,7 +547,15 @@ fn animate_birds(
         return;
     }
     let t = time.elapsed_secs();
-    for (root, flock, children) in &flocks {
+    for (root, mut flock, children) in &mut flocks {
+        // Дальняя севшая стая стоит: каждая птица — запрос высоты и три записи `Transform` с
+        // пересчётом мировых положений.
+        if flock.state == FlockState::Sitting {
+            if flock.seated >= SETTLE_TIME && root.translation.xz().distance(focus.0.xz()) > SITTING_ANIMATE {
+                continue;
+            }
+            flock.seated = (flock.seated + dt).min(SETTLE_TIME);
+        }
         for child in children.iter() {
             let Ok((mut transform, mut bird, bird_children)) = flock_birds.get_mut(child) else {
                 continue;
@@ -551,9 +574,14 @@ fn animate_birds(
                     let world = root.translation + Vec3::new(bird.seat.x, 0.0, bird.seat.y);
                     let ground = terrain.height_at(world.x, world.z) - root.translation.y;
                     let wanted = Vec3::new(bird.seat.x, ground + hop, bird.seat.y);
-                    // Мягко, чтобы севшая стая не дёргалась к местам.
-                    transform.translation = transform.translation.lerp(wanted, (6.0 * dt).min(1.0));
-                    transform.rotation = Quat::from_rotation_y(bird.yaw);
+                    // Мягко, чтобы севшая стая не дёргалась к местам. Пишется, только если поза
+                    // изменилась: иначе мировое положение птицы пересчитывалось бы каждый кадр.
+                    let translation = transform.translation.lerp(wanted, (6.0 * dt).min(1.0));
+                    let rotation = Quat::from_rotation_y(bird.yaw);
+                    if transform.translation != translation || transform.rotation != rotation {
+                        transform.translation = translation;
+                        transform.rotation = rotation;
+                    }
                     false
                 }
                 FlockState::Flying { age, .. } if age < SCATTER_TIME => {
@@ -591,12 +619,16 @@ fn animate_birds(
                 let Ok((mut wing_transform, side)) = wings.get_mut(wing) else {
                     continue;
                 };
-                wing_transform.rotation = if flying {
+                let rotation = if flying {
                     Quat::from_rotation_z(side.0 * (t * FLAP_RATE * TAU + bird.phase).sin() * 0.9)
                 } else {
                     // Сложены вдоль тела назад.
                     Quat::from_rotation_y(-side.0 * 1.3)
                 };
+                // Сложенные крылья сидящей птицы не меняются: без записи нет и пересчёта.
+                if wing_transform.rotation != rotation {
+                    wing_transform.rotation = rotation;
+                }
             }
         }
     }

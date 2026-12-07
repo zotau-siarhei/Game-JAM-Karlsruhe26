@@ -24,7 +24,6 @@ use crate::frame::{GameSet, RunMessages};
 use crate::lava::{self, LavaPools};
 use crate::models::Models;
 use crate::mortar::{self, FireShell};
-use crate::obstacles::Obstacle;
 use crate::residents::{Resident, ResidentDied};
 use crate::rng::GameRng;
 use crate::rockets::FireRocket;
@@ -117,6 +116,17 @@ const DEATH_BLAST: (f32, f32) = (2.5, 0.25);
 
 /// Скорость вращения антенны-тарелки, рад/с.
 const DISH_SPIN: f32 = 2.5;
+
+/// Луноход в дальности, но закрыт: видимость проверяется снова не раньше чем через столько секунд.
+const LOS_RETRY: f32 = 0.2;
+
+/// Уезжающая машина занимает место в пределе [`balance::MAX_VEHICLES`] не дольше этого, с: обычно
+/// она скрывается за кадром за несколько секунд.
+const LEAVE_SLOT_TIME: f32 = 15.0;
+
+/// Реплик машин Службы у клиента не больше: у хоста их не больше [`balance::MAX_VEHICLES`].
+#[cfg(not(target_arch = "wasm32"))]
+const REPLICA_LIMIT: usize = 64;
 
 /// Белый корпус.
 const WHITE: Color = Color::srgb(0.93, 0.93, 0.9);
@@ -256,6 +266,8 @@ pub struct ServiceVehicle {
     burst_timer: f32,
     /// Сколько жителей в машине.
     passengers: u8,
+    /// Сколько секунд машина уезжает.
+    leaving_for: f32,
 }
 
 impl ServiceVehicle {
@@ -380,6 +392,18 @@ fn call_service(
     let rover = &rover;
     let wanted = composition(level);
 
+    // Уезжающие тоже на месте, пока не скрылись: всего машин не больше предела. Застрявшая на выезде
+    // машина место не держит дольше [`LEAVE_SLOT_TIME`].
+    let dt = time.delta_secs();
+    let mut total = 0;
+    for (_, mut vehicle) in &mut vehicles {
+        if vehicle.leaving {
+            vehicle.leaving_for += dt;
+        }
+        if !vehicle.leaving || vehicle.leaving_for < LEAVE_SLOT_TIME {
+            total += 1;
+        }
+    }
     // Лишние машины уезжают: сначала самые дальние.
     let mut counts = [0u8; 3];
     let mut staying: Vec<(f32, Mut<ServiceVehicle>)> = vehicles
@@ -397,8 +421,9 @@ fn call_service(
         }
     }
 
-    call.refill = (call.refill - time.delta_secs()).max(0.0);
-    if level == 0 || call.refill > 0.0 {
+    call.refill = (call.refill - dt).max(0.0);
+    let room = usize::from(balance::MAX_VEHICLES).saturating_sub(total);
+    if level == 0 || call.refill > 0.0 || room == 0 {
         return;
     }
     let Some(_) = next_kind(level, counts) else {
@@ -413,7 +438,7 @@ fn call_service(
         .min_by(|a, b| a.distance_squared(rover.translation).total_cmp(&b.distance_squared(rover.translation)))
         .map(|house| angle_around(rover.translation, house))
         .unwrap_or_else(|| dice.range(0.0, TAU));
-    for _ in 0..balance::PER_REFILL {
+    for _ in 0..usize::from(balance::PER_REFILL).min(room) {
         let Some(kind) = next_kind(level, counts) else {
             break;
         };
@@ -460,7 +485,11 @@ fn spawn_service(
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
     let kind = *ServiceKind::ALL.get(spawn.aux as usize)?;
-    let at = spawn.position();
+    let at = spawn.checked_position()?;
+    if world.query_filtered::<(), With<ServiceVehicle>>().iter(world).count() >= REPLICA_LIMIT {
+        warn_once!("Сеть: реплик машин Службы больше {REPLICA_LIMIT}, новые не ставятся");
+        return None;
+    }
     let mut ground = at;
     ground.y = world.resource::<Terrain>().height_at(at.x, at.z);
     let target = at + Quat::from_rotation_y(spawn.heading) * Vec3::NEG_Z;
@@ -494,6 +523,7 @@ fn spawn_vehicle(
                 burst_left: 0,
                 burst_timer: 0.0,
                 passengers: 0,
+                leaving_for: 0.0,
             },
             RunScoped,
             Health::new(health),
@@ -743,6 +773,10 @@ fn avoid_lava(pools: Res<LavaPools>, mut vehicles: Query<(&Transform, &mut Steer
 fn overlap_push(first: Vec3, second: Vec3, radius_sum: f32) -> Option<Vec3> {
     let mut away = first - second;
     away.y = 0.0;
+    // Нечисловое положение не толкает (сравнение с `NaN` ложно): иначе `NaN` перешёл бы к соседу.
+    if !(away.length_squared() < radius_sum * radius_sum) {
+        return None;
+    }
     let distance = away.length();
     if distance >= radius_sum {
         return None;
@@ -778,23 +812,24 @@ fn separate_service(
 fn shoot_rover(
     time: Res<Time>,
     terrain: Res<Terrain>,
-    obstacles: Query<(Entity, &Obstacle)>,
+    obstacles: crate::obstacles::NearObstacles,
     mut dice: ResMut<GameRng>,
-    rovers: Query<(&Transform, &RoverMotion, &Health), (With<Rover>, Without<crate::coop::Downed>)>,
+    rovers: crate::coop::TargetRovers,
+    motions: Query<&RoverMotion>,
     mut vehicles: Query<(&Transform, &mut ServiceVehicle), Without<Rover>>,
     mut bullets: MessageWriter<FireBullet>,
     mut rockets: MessageWriter<FireRocket>,
     mut shells: MessageWriter<FireShell>,
 ) {
     let dt = time.delta_secs();
+    // Видимость по рельефу и препятствиям вдоль отрезка — только из сетки, не все загруженные.
+    let sees = |from: Vec3, to: Vec3| steering::has_los(&terrain, obstacles.along(from, to), from, to);
     for (transform, mut vehicle) in &mut vehicles {
-        // Цель — ближайший живой неподбитый луноход.
-        let here = transform.translation.xz();
-        let Some((rover, motion, _)) = rovers
-            .iter()
-            .filter(|(_, _, health)| !health.is_dead())
-            .min_by(|a, b| a.0.translation.xz().distance(here).total_cmp(&b.0.translation.xz().distance(here)))
-        else {
+        // Цель — ближайший живой неподбитый луноход игрока на связи, как у врагов.
+        let Some((rover_entity, rover, _, _)) = crate::coop::nearest_target(transform.translation, &rovers) else {
+            continue;
+        };
+        let Ok(motion) = motions.get(rover_entity) else {
             continue;
         };
         let target = rover.translation;
@@ -814,10 +849,12 @@ fn shoot_rover(
                     (balance::MORTAR_RANGE, false)
                 };
                 if vehicle.burst_left == 0 {
-                    let ready = vehicle.reload <= 0.0
-                        && distance <= range
-                        && (!needs_sight || steering::has_los(&terrain, &obstacles, muzzle, target));
-                    if !ready {
+                    if vehicle.reload > 0.0 || distance > range {
+                        continue;
+                    }
+                    if needs_sight && !sees(muzzle, target) {
+                        // Луноход за укрытием: следующая проверка — чуть погодя, не каждый кадр.
+                        vehicle.reload = LOS_RETRY;
                         continue;
                     }
                     vehicle.burst_left = if needs_sight { balance::BURST } else { balance::VOLLEY };
@@ -859,10 +896,11 @@ fn shoot_rover(
                 }
             }
             ServiceKind::Transport => {
-                if vehicle.reload > 0.0
-                    || distance > balance::ROCKET_RANGE
-                    || !steering::has_los(&terrain, &obstacles, muzzle, target)
-                {
+                if vehicle.reload > 0.0 || distance > balance::ROCKET_RANGE {
+                    continue;
+                }
+                if !sees(muzzle, target) {
+                    vehicle.reload = LOS_RETRY;
                     continue;
                 }
                 vehicle.reload = balance::ROCKET_RELOAD;
@@ -912,6 +950,7 @@ fn remove_service(
     mut commands: Commands,
     mut died: MessageReader<Died>,
     rover: Query<&Transform, With<Rover>>,
+    targets: crate::coop::TargetRovers,
     vehicles: Query<(Entity, &Transform, &ServiceVehicle)>,
 ) {
     for message in died.read() {
@@ -922,13 +961,18 @@ fn remove_service(
     if rover.is_empty() {
         return;
     }
+    // Кольцо стоит вокруг центра группы (`drive_service`): разъехавшиеся луноходы могут быть далеко
+    // от него оба, и машина на пути к кольцу не отстала. В одиночной игре центр — сам луноход.
+    let center = crate::coop::group_center(&targets);
     for (entity, transform, vehicle) in &vehicles {
         // Ближайший луноход: машина отстала ото всех.
         let distance = rover
             .iter()
             .map(|rover| transform.translation.distance(rover.translation))
             .fold(f32::INFINITY, f32::min);
-        if distance > balance::DESPAWN_DISTANCE || (vehicle.leaving && distance > balance::LEAVE_DISTANCE) {
+        let lagging = distance > balance::DESPAWN_DISTANCE
+            && center.is_none_or(|center| transform.translation.distance(center) > balance::DESPAWN_DISTANCE);
+        if lagging || (vehicle.leaving && distance > balance::LEAVE_DISTANCE) {
             commands.entity(entity).try_despawn();
         }
     }

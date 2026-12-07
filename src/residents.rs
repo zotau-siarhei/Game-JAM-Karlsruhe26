@@ -90,6 +90,9 @@ const HAIR_COLORS: [Color; 4] = [
 const RESIDENT_MODELS: [&str; 4] = ["resident_man", "resident_woman", "resident_elder", "resident_young"];
 /// Перекрашенных скинов у каждой модели: `assets/models/skins/<модель>_<1..=SKINS>.png`.
 const SKINS: usize = 7;
+/// Реплик жителей у клиента не больше: вокруг четырёх луноходов загружено около сотни жителей на каждого.
+#[cfg(not(target_arch = "wasm32"))]
+const REPLICA_LIMIT: usize = 1024;
 
 /// Плагин жителей.
 pub struct ResidentsPlugin;
@@ -337,11 +340,19 @@ fn spawn_residents(
         return;
     }
     let homes: Vec<HouseId> = houses.iter().map(|h| h.0).chain(ruins.iter().map(|r| r.0)).collect();
+    if homes.is_empty() {
+        return;
+    }
+    // Кто уже в сцене — один проход на всю пачку новых домов, а не на каждый.
+    let mut present_by_home: std::collections::HashMap<HouseId, usize> = std::collections::HashMap::new();
+    for resident in &residents {
+        *present_by_home.entry(resident.home).or_default() += 1;
+    }
     for id in homes {
         let Some(state) = settlements.house(id) else {
             continue;
         };
-        let present = residents.iter().filter(|r| r.home == id).count();
+        let present = present_by_home.get(&id).copied().unwrap_or(0);
         for _ in 0..missing_outside(state.residents as usize, state.hiding as usize, present) {
             let angle = dice.range(0.0, std::f32::consts::TAU);
             let r = state.kind.half_extents().length() + dice.range(1.0, 4.0);
@@ -361,7 +372,11 @@ fn missing_outside(alive: usize, hiding: usize, present: usize) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Option<Entity> {
     let home = crate::netplay::house_from_aux(spawn.aux);
-    let at = spawn.position().xz();
+    let at = spawn.checked_position()?.xz();
+    if world.query_filtered::<(), With<Resident>>().iter(world).count() >= REPLICA_LIMIT {
+        warn_once!("Сеть: реплик жителей больше {REPLICA_LIMIT}, новые не ставятся");
+        return None;
+    }
     Some(crate::net::snapshot::with_params::<(Commands, Res<ResidentAssets>, Models, Res<Terrain>, ResMut<GameRng>), _>(
         world,
         |(mut commands, assets, mut models, terrain, mut dice)| spawn_resident(&mut commands, &assets, &mut models, &terrain, &mut dice, home, at),
@@ -473,12 +488,12 @@ fn gather_danger(
             danger.points.push((flat(t.translation), FEAR_ROVER));
         }
     }
-    let contagious: Vec<_> = residents
-        .iter()
-        .filter(|(_, r)| r.contagious > 0.0)
-        .map(|(t, _)| (flat(t.translation), FEAR_NEIGHBOUR))
-        .collect();
-    danger.points.extend(contagious);
+    danger.points.extend(
+        residents
+            .iter()
+            .filter(|(_, r)| r.contagious > 0.0)
+            .map(|(t, _)| (flat(t.translation), FEAR_NEIGHBOUR)),
+    );
 }
 
 /// Испуганный житель паникует: бежит к ближайшему целому дому или прочь от опасности.
@@ -488,19 +503,24 @@ fn react_to_danger(
     houses: Query<(Entity, &House, &Transform), Without<Resident>>,
     mut residents: Query<(&Transform, &mut Resident)>,
     mut scared_out: MessageWriter<ResidentScared>,
+    // Целые дома кадра: сущность, дом, положение и место укрытия. Собираются раз за кадр, когда
+    // кто-то испугался, а не для каждого жителя заново.
+    mut shelters: Local<Vec<(Entity, HouseId, Vec2, Vec2)>>,
 ) {
+    shelters.clear();
     if danger.points.is_empty() {
         return;
     }
+    let mut shelters_ready = false;
     for (transform, mut resident) in &mut residents {
         let p = Vec2::new(transform.translation.x, transform.translation.z);
-        let scared: Vec<Vec2> = danger
+        // Центр опасностей рядом — без временного списка.
+        let (sum, count) = danger
             .points
             .iter()
             .filter(|(c, r)| c.distance(p) < *r && c.distance(p) > 0.01)
-            .map(|(c, _)| *c)
-            .collect();
-        if scared.is_empty() {
+            .fold((Vec2::ZERO, 0usize), |(sum, count), (c, _)| (sum + *c, count + 1));
+        if count == 0 {
             continue;
         }
         let was_calm = !matches!(resident.mood, Mood::Panic(_));
@@ -509,19 +529,25 @@ fn react_to_danger(
             resident.contagious = CONTAGION_TIME;
             scared_out.write(ResidentScared { position: transform.translation });
         }
+        if !shelters_ready {
+            shelters_ready = true;
+            shelters.extend(houses.iter().filter_map(|(e, h, t)| {
+                let state = settlements.house(h.0).filter(|s| s.status == HouseStatus::Intact)?;
+                Some((e, h.0, Vec2::new(t.translation.x, t.translation.z), state.position))
+            }));
+        }
         // Ближайший целый дом в 30 м.
-        let shelter = houses
+        let shelter = shelters
             .iter()
-            .filter(|(_, h, _)| settlements.house(h.0).is_some_and(|s| s.status == HouseStatus::Intact))
-            .map(|(e, h, t)| (e, h.0, Vec2::new(t.translation.x, t.translation.z).distance(p)))
-            .filter(|(_, _, d)| *d < HIDE_RADIUS)
+            .map(|&(e, id, at, place)| (e, id, at.distance(p), place))
+            .filter(|(_, _, d, _)| *d < HIDE_RADIUS)
             .min_by(|a, b| a.2.total_cmp(&b.2));
-        if let Some((entity, id, _)) = shelter {
+        if let Some((entity, id, _, place)) = shelter {
             resident.shelter = Some((id, entity));
-            resident.target = settlements.house(id).map_or(p, |s| s.position);
+            resident.target = place;
         } else {
             resident.shelter = None;
-            let center = scared.iter().sum::<Vec2>() / scared.len() as f32;
+            let center = sum / count as f32;
             resident.target = p + (p - center).normalize_or(Vec2::X) * FLEE_DISTANCE;
         }
     }
@@ -565,12 +591,17 @@ fn think(
     settlements: Res<Settlements>,
     paths: Res<crate::paths::VillagePaths>,
     mut residents: Query<(Entity, &Transform, &mut Resident)>,
+    // Жители в паузе на начало кадра — кандидаты в собеседники. Буфер живёт между кадрами.
+    mut idle: Local<Vec<(Entity, Vec2)>>,
 ) {
     let dt = time.delta_secs();
-    let positions: Vec<(Entity, Vec2, bool)> = residents
-        .iter()
-        .map(|(e, t, r)| (e, Vec2::new(t.translation.x, t.translation.z), r.mood == Mood::Wander && r.pause > 0.0))
-        .collect();
+    idle.clear();
+    idle.extend(
+        residents
+            .iter()
+            .filter(|(_, _, r)| r.mood == Mood::Wander && r.pause > 0.0)
+            .map(|(e, t, _)| (e, Vec2::new(t.translation.x, t.translation.z))),
+    );
     for (entity, transform, mut resident) in &mut residents {
         let p = Vec2::new(transform.translation.x, transform.translation.z);
         resident.contagious = (resident.contagious - dt).max(0.0);
@@ -584,8 +615,8 @@ fn think(
                 if resident.pause > 0.0 {
                     resident.pause -= dt;
                     // Двое в паузе рядом — болтают.
-                    let partner = positions.iter().find(|(e, q, idle)| *e != entity && *idle && q.distance(p) < 3.0);
-                    if let Some((_, q, _)) = partner
+                    let partner = idle.iter().find(|(e, q)| *e != entity && q.distance(p) < 3.0);
+                    if let Some((_, q)) = partner
                         && dice.range(0.0, 1.0) < dt * 0.8
                     {
                         resident.target = *q;
@@ -737,20 +768,24 @@ fn dodge_vehicles(
     vehicles: Query<(&Transform, &GroundVehicle, Option<&Team>), Without<Resident>>,
     mut residents: Query<(Entity, &Transform, &mut Resident)>,
     mut damage: MessageWriter<Damage>,
+    mut movers: Local<Vec<(Vec2, Vec2, f32, Team)>>,
 ) {
-    let movers: Vec<(Vec2, Vec2, f32, Team)> = rover
+    movers.clear();
+    movers.extend(rover
         .iter()
         .map(|(t, m)| (t, crate::vehicle::forward_of(m.heading) * m.speed.signum(), m.speed.abs(), Team::Player))
         .chain(vehicles.iter().map(|(t, v, team)| (t, v.forward(), v.speed.abs(), team.copied().unwrap_or(Team::Enemy))))
         .map(|(t, f, s, team)| (Vec2::new(t.translation.x, t.translation.z), Vec2::new(f.x, f.z), s, team))
-        .filter(|(_, _, s, _)| *s > DODGE_SPEED)
-        .collect();
+        .filter(|(_, _, s, _)| *s > DODGE_SPEED));
+    if movers.is_empty() {
+        return;
+    }
     for (entity, transform, mut resident) in &mut residents {
         if matches!(resident.mood, Mood::Dodge(_)) {
             continue;
         }
         let p = Vec2::new(transform.translation.x, transform.translation.z);
-        for (c, forward, speed, team) in &movers {
+        for (c, forward, speed, team) in movers.iter() {
             let d = p - *c;
             if d.length() > 4.0 || d.dot(*forward) < -1.0 {
                 continue;
@@ -964,9 +999,8 @@ fn leave_shelters(
             danger.calm.push((house.0, 0.0, 0.0));
         }
     }
-    let points = danger.points.clone();
-    let danger = &mut *danger;
-    for (id, calm, gap) in danger.calm.iter_mut() {
+    let Danger { points, calm: shelters } = &mut *danger;
+    for (id, calm, gap) in shelters.iter_mut() {
         let Some(state) = settlements.house_mut(*id) else {
             continue;
         };
@@ -1037,9 +1071,10 @@ fn remove_far_residents(
     houses: Query<&House>,
     ruins: Query<&Ruin>,
     residents: Query<(Entity, &Resident)>,
+    mut spawned: Local<std::collections::HashSet<HouseId>>,
 ) {
-    let spawned: std::collections::HashSet<HouseId> =
-        houses.iter().map(|h| h.0).chain(ruins.iter().map(|r| r.0)).collect();
+    spawned.clear();
+    spawned.extend(houses.iter().map(|h| h.0).chain(ruins.iter().map(|r| r.0)));
     for (entity, resident) in &residents {
         if !spawned.contains(&resident.home) {
             commands.entity(entity).try_despawn();

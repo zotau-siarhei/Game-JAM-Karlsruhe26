@@ -103,18 +103,19 @@ fn thin_animation(
             entity,
         )
     };
+    let dt = time.delta_secs();
     for (entity, transform, graph) in &playing {
         if !wanted(entity, transform.translation()) {
+            // Граф снимается до анимации этого кадра: кадр уже пропущен, и его время догоняется.
             commands
                 .entity(entity)
                 .try_remove::<AnimationGraphHandle>()
                 .try_insert(ParkedGraph {
                     graph: graph.0.clone(),
-                    skipped: 0.0,
+                    skipped: dt,
                 });
         }
     }
-    let dt = time.delta_secs();
     for (entity, transform, mut park, mut player) in &mut parked {
         park.skipped += dt;
         if !wanted(entity, transform.translation()) {

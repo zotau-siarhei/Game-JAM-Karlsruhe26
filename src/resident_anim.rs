@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use bevy::asset::RenderAssetUsages;
 use bevy::gltf::Gltf;
+use bevy::image::ImageLoaderSettings;
 use bevy::prelude::*;
 
 use crate::frame::GameSet;
@@ -233,8 +235,16 @@ fn attach_players(
                     // Материал модели живёт только в рендер-мире (`models::texture_in_gpu_only`),
                     // скопировать его нельзя: свойства — как у материала жителей в glTF.
                     // Иначе материал выходит односторонним и глянцевым, а его конвейер — поздним.
+                    // Данные текстуры нужны только рендеру (как скинам луноходов): в памяти
+                    // основного мира копия не держится. На телефоне её уменьшает `lod` в кадре загрузки.
+                    let texture = asset_server
+                        .load_builder()
+                        .with_settings(|settings: &mut ImageLoaderSettings| {
+                            settings.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                        })
+                        .load(format!("models/skins/{model}_{skin}.png"));
                     materials.add(StandardMaterial {
-                        base_color_texture: Some(asset_server.load(format!("models/skins/{model}_{skin}.png"))),
+                        base_color_texture: Some(texture),
                         perceptual_roughness: 1.0,
                         metallic: 0.0,
                         double_sided: true,
