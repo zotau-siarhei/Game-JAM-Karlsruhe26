@@ -182,8 +182,25 @@ const NORMAL_WEIGHT: f32 = 0.5;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ERROR: f32 = 0.05;
 
+/// Список треугольников сетки, если он годится для meshoptimizer: сетка из треугольников, индексов
+/// кратно трём и каждый — внутри `vertices`. Индекс за пределами — чтение чужой памяти в C++
+/// (проверки там выключены) и паника при построении силуэта; такую сетку не трогаем.
+#[cfg(not(target_arch = "wasm32"))]
+fn triangle_list(mesh: &Mesh, vertices: usize) -> Option<Vec<u32>> {
+    if mesh.primitive_topology() != bevy::mesh::PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let indices: Vec<u32> = match mesh.try_indices_option().ok()?? {
+        Indices::U16(list) => list.iter().map(|&i| u32::from(i)).collect(),
+        Indices::U32(list) => list.clone(),
+    };
+    let fits = indices.iter().all(|&i| (i as usize) < vertices);
+    (indices.len() >= 3 && indices.len() % 3 == 0 && fits).then_some(indices)
+}
+
 /// Упрощает сетку до доли `detail` треугольников (0 < detail < 1). Возвращает треугольники
-/// до и после; `None` — сетка без позиций или треугольников либо уже отдана видеокарте.
+/// до и после; `None` — сетка без позиций или треугольников, с негодными индексами либо уже
+/// отдана видеокарте.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn simplify(mesh: &mut Mesh, detail: f32) -> Option<(usize, usize)> {
     use meshopt::{SimplifyOptions, SimplifyVertex, VertexDataAdapter};
@@ -200,13 +217,7 @@ pub fn simplify(mesh: &mut Mesh, detail: f32) -> Option<(usize, usize)> {
         Ok(Some(VertexAttributeValues::Float32x3(normals))) if normals.len() == positions.len() => Some(normals),
         _ => None,
     };
-    let indices: Vec<u32> = match mesh.try_indices_option().ok()?? {
-        Indices::U16(list) => list.iter().map(|&i| u32::from(i)).collect(),
-        Indices::U32(list) => list.clone(),
-    };
-    if indices.len() < 3 || indices.len() % 3 != 0 {
-        return None;
-    }
+    let indices = triangle_list(mesh, positions.len())?;
     // Признаки вершины для ошибки упрощения: UV и нормаль подряд.
     const STRIDE: usize = 5;
     let mut attributes = Vec::with_capacity(positions.len() * STRIDE);
@@ -259,11 +270,9 @@ pub fn shadow_proxy(mesh: &Mesh, detail: f32) -> Option<Mesh> {
     else {
         return None;
     };
-    let indices: Vec<u32> = match mesh.try_indices_option().ok()?? {
-        Indices::U16(list) => list.iter().map(|&i| u32::from(i)).collect(),
-        Indices::U32(list) => list.clone(),
-    };
-    if indices.len() < 3 || indices.len() % 3 != 0 {
+    let indices = triangle_list(mesh, positions.len())?;
+    // Признаки копируются по номерам вершин: у всех их столько же, сколько позиций.
+    if mesh.try_attributes().ok()?.any(|(_, values)| values.len() != positions.len()) {
         return None;
     }
     let vertices = VertexDataAdapter::new(meshopt::typed_to_bytes(positions), 12, 0).ok()?;
@@ -336,6 +345,18 @@ mod tests {
         assert_eq!(ids(&proxy), ids(&mesh));
         // Вершин не больше, чем нужно оставшимся треугольникам.
         assert!(proxy.count_vertices() <= after * 3);
+    }
+
+    #[test]
+    fn сетку_с_индексом_за_пределами_не_трогаем() {
+        let mut mesh = Sphere::new(1.0).mesh().ico(4).unwrap();
+        mesh.asset_usage = RenderAssetUsages::all();
+        let vertices = mesh.count_vertices() as u32;
+        let mut indices: Vec<u32> = mesh.indices().unwrap().iter().map(|i| i as u32).collect();
+        indices[4] = vertices;
+        mesh.insert_indices(Indices::U32(indices));
+        assert!(shadow_proxy(&mesh, 0.1).is_none());
+        assert!(simplify(&mut mesh, 0.25).is_none());
     }
 
     #[test]

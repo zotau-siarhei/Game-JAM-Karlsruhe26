@@ -437,10 +437,18 @@ fn track_loading(
     if !bank.models.values().any(|model| matches!(model.state, ModelState::Loading(_))) {
         return;
     }
+    // Подготовка модели (силуэт, упрощение, нормали кроны) идёт в главном потоке. Прогрев просит весь
+    // каталог сразу, и готовые в одном кадре модели иначе остановили бы его целиком: за кадр — сколько
+    // успеется за `PREPARE_BUDGET`, хотя бы одна, остальные ждут следующего.
+    let started = bevy::platform::time::Instant::now();
+    let mut prepared = false;
     for model in bank.models.values_mut() {
         let ModelState::Loading(gltf_handle) = &model.state else {
             continue;
         };
+        if prepared && started.elapsed() > PREPARE_BUDGET {
+            break;
+        }
         let id = &model.entry.id;
         let failure = match (
             asset_server.load_state(gltf_handle),
@@ -538,8 +546,12 @@ fn track_loading(
         }
         crate::trail::mark(format!("model {id}: ready"));
         model.state = ModelState::Ready(handles);
+        prepared = true;
     }
 }
+
+/// Сколько времени кадра отдаётся подготовке загруженных моделей.
+const PREPARE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Поворачивает нормали кроны к нормалям эллипсоида вокруг неё на долю `share`; ствол — у оси
 /// и ниже центра кроны — остаётся как был. Центр — середина рамки меша по горизонтали и 0,62 высоты.
@@ -625,15 +637,62 @@ pub struct ShadowProxy;
 
 /// Меш модели с силуэтом (`mobile_shadow`) перестаёт отбрасывать тень сам: под ним встаёт силуэт
 /// с тем же материалом. Меши сцены появляются, когда модель разложилась, поэтому их ловит `Added`.
+/// На «Низкой» теней солнца нет (`quality::apply_quality`), и силуэтов нет: сущности под каждым
+/// деревом леса лишь занимали бы память и обход видимости. Смена ступени их убирает или ставит
+/// заново всем мешам моделей; сами сетки силуэтов остаются в [`Handles`].
+#[allow(clippy::too_many_arguments)]
 fn attach_shadow_proxies(
     mut commands: Commands,
     bank: Res<ModelBank>,
-    added: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), (Added<Mesh3d>, Without<ShadowProxy>)>,
+    quality: Res<crate::quality::Quality>,
+    mut shadows_were: Local<Option<bool>>,
+    added: Query<Entity, (Added<Mesh3d>, Without<ShadowProxy>)>,
+    meshes: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>, Option<&Children>), Without<ShadowProxy>>,
+    proxies: Query<Entity, With<ShadowProxy>>,
     parents: Query<&ChildOf>,
     visuals: Query<&ModelVisual>,
     no_shadow: Query<(), With<NoShadow>>,
 ) {
-    for (entity, mesh, material) in &added {
+    let shadows = *quality != crate::quality::Quality::Low && !crate::perf::off("shadows");
+    let was = shadows_were.replace(shadows);
+    if !shadows {
+        if was == Some(true) {
+            for proxy in &proxies {
+                commands.entity(proxy).try_despawn();
+            }
+        }
+        return;
+    }
+    // Тени только что включились: силуэт получают все меши, у которых он есть в модели.
+    let all = was == Some(false);
+    let with_proxy: std::collections::HashSet<AssetId<Mesh>> = if all {
+        bank.models
+            .values()
+            .filter_map(|model| match &model.state {
+                ModelState::Ready(handles) => Some(handles.shadow_proxies.keys().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    } else {
+        Default::default()
+    };
+    let candidates: Vec<Entity> = if all {
+        meshes
+            .iter()
+            .filter(|(_, mesh, _, children)| {
+                with_proxy.contains(&mesh.0.id())
+                    && !children.is_some_and(|children| children.iter().any(|child| proxies.contains(child)))
+            })
+            .map(|(entity, ..)| entity)
+            .collect()
+    } else {
+        added.iter().collect()
+    };
+    for entity in candidates {
+        let Ok((_, mesh, material, _)) = meshes.get(entity) else {
+            continue;
+        };
         let Some(visual) = parents.iter_ancestors(entity).find_map(|a| visuals.get(a).ok()) else {
             continue;
         };
