@@ -51,9 +51,18 @@ impl AssetLoader for AudioLoader {
     ) -> Result<AudioSource, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        Ok(AudioSource {
+        let source = AudioSource {
             bytes: bytes.into(),
-        })
+        };
+        // Space Guard: the format is checked here, not on the first play: `decoder()` unwraps, and a
+        // broken or truncated file would end the game in the middle of a run. Such a file fails to
+        // load and stays silent.
+        rodio::Decoder::builder()
+            .with_byte_len(source.bytes.len() as u64)
+            .with_data(Cursor::new(source.clone()))
+            .build()
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+        Ok(source)
     }
 
     fn extensions(&self) -> &[&str] {

@@ -106,6 +106,9 @@ impl ErrorLog {
 }
 
 /// Opens the default output device; the error callback raises `lost` when the stream is broken.
+///
+/// Space Guard: the returned id is the system default device, also when a fallback opened: a change
+/// of the default is what `follow_output_device` watches for.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_default(lost: &Arc<AtomicBool>) -> (Option<MixerDeviceSink>, Option<rodio::cpal::DeviceId>) {
     use rodio::cpal::traits::{DeviceTrait, HostTrait};
@@ -116,28 +119,67 @@ fn open_default(lost: &Arc<AtomicBool>) -> (Option<MixerDeviceSink>, Option<rodi
     };
     let id = device.id().ok();
     let flag = lost.clone();
-    let mut errors = ErrorLog::default();
-    let stream = DeviceSinkBuilder::from_device(device)
-        .and_then(|builder| {
-            builder
-                .with_error_callback(move |err| {
-                    // Any error but an underrun means a broken stream: `follow_output_device`
-                    // reopens it. ALSA never recovers from `POLLERR` by itself: the sound was gone
-                    // until a restart, and the error loop kept a core busy.
-                    if !matches!(err, rodio::cpal::StreamError::BufferUnderrun) {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                    errors.report(&err);
-                })
-                .open_stream()
-        })
-        .or_else(|_| DeviceSinkBuilder::open_default_sink())
-        .map(|mut s| {
-            s.log_on_drop(false);
-            s
-        })
-        .ok();
+    // One log for the stream whichever attempt opens it: the callback is cloned into every attempt.
+    let log = Arc::new(std::sync::Mutex::new(ErrorLog::default()));
+    let on_error = move |err: rodio::cpal::StreamError| {
+        // Any error but an underrun means a broken stream: `follow_output_device`
+        // reopens it. ALSA never recovers from `POLLERR` by itself: the sound was gone
+        // until a restart, and the error loop kept a core busy.
+        if !matches!(err, rodio::cpal::StreamError::BufferUnderrun) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut log) = log.lock() {
+            log.report(&err);
+        }
+    };
+    let open = move || {
+        DeviceSinkBuilder::from_device(device)
+            .and_then(|builder| builder.with_error_callback(on_error.clone()).open_stream())
+            .or_else(|first| {
+                // As rodio's `open_default_sink`, but with our callback: rodio's default one
+                // neither raises `lost` nor limits the log, and a broken fallback stream would
+                // stay silent and flood the log.
+                let Ok(devices) = rodio::cpal::default_host().output_devices() else {
+                    return Err(first);
+                };
+                devices
+                    .filter(|device| {
+                        device
+                            .description()
+                            .is_ok_and(|description| description.driver().is_some_and(|driver| driver != "null"))
+                    })
+                    .find_map(|device| {
+                        DeviceSinkBuilder::from_device(device)
+                            .ok()?
+                            .with_error_callback(on_error.clone())
+                            .open_sink_or_fallback()
+                            .ok()
+                    })
+                    .ok_or(first)
+            })
+    };
+    // A stream that fails to start is closed inside rodio, and on Android `ndk` 0.9 panics if that
+    // close fails too (see `close_stream`): the open is guarded the same way.
+    let stream = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)) {
+        Ok(stream) => stream.ok(),
+        Err(_) => {
+            warn!("Audio output failed to open: the stream panicked on close.");
+            None
+        }
+    }
+    .map(|mut s| {
+        s.log_on_drop(false);
+        s
+    });
     (stream, id)
+}
+
+/// Space Guard: the stream is closed through `close_stream` also when the resource goes (app exit).
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        close_stream(self.stream.take());
+    }
 }
 
 /// Space Guard: while `true`, the output stream is closed. A mobile game sets it when it goes to the
