@@ -102,6 +102,11 @@ const DROP_RADIUS: f32 = 1.5;
 const BREACH_THREAT: f32 = 15.0;
 /// Сколько горячих точек дымит одновременно.
 const MAX_HOT_SPOTS: usize = 12;
+/// Прорыв от хоста не дальше этого от начала мира по каждой оси, м: квадрат расстояния между
+/// ячейками двух озёр (до `2·BREACH_LIMIT` по осям) ещё помещается в `i32`.
+const BREACH_LIMIT: f32 = 16_000.0;
+/// Озёр от хоста не больше: каждое — шесть выстрелов мортиры в одну точку.
+const MAX_REMOTE_POOLS: usize = 64;
 
 /// Плагин лавы.
 pub struct LavaPlugin;
@@ -679,10 +684,18 @@ pub fn breacher(blasts: &[Explosion], at: Vec3) -> Team {
 
 /// Клиент сетевой игры: прорыв коры у хоста — новое озеро в той же ячейке. Течение дальше своё
 /// (`lava_flow`), жжёт только хост.
+///
+/// Место прорыва из пакета проверяется: конечное и не дальше [`BREACH_LIMIT`] от начала мира (ячейки
+/// и квадраты расстояний между ними считаются в `i32`), озёр не больше [`MAX_REMOTE_POOLS`].
 fn breach_from_host(mut breached: MessageReader<CrustBreached>, terrain: Res<Terrain>, mut pools: ResMut<LavaPools>) {
     for breach in breached.read() {
-        let cell = IVec2::new(breach.position.x.round() as i32, breach.position.z.round() as i32);
-        if pools.pools.iter().any(|p| p.origin == cell) {
+        let at = breach.position;
+        if !(at.is_finite() && at.x.abs() < BREACH_LIMIT && at.z.abs() < BREACH_LIMIT) {
+            warn!("Лава: прорыв от хоста вне мира отброшен");
+            continue;
+        }
+        let cell = IVec2::new(at.x.round() as i32, at.z.round() as i32);
+        if pools.pools.iter().any(|p| p.origin == cell) || pools.pools.len() >= MAX_REMOTE_POOLS {
             continue;
         }
         info!("Лава: прорыв коры от хоста");
@@ -708,11 +721,11 @@ fn watch_crust(
     let authority = role.is_none_or(|role| role.authority());
     let areas: Vec<(Vec3, f32)> = changes.read().map(|c| (c.center, c.radius)).collect();
     let blasts: Vec<Explosion> = blasts.read().copied().collect();
-    let mut dirty: HashSet<IVec2> = HashSet::new();
     for (center, radius) in areas {
         let r = radius.ceil() as i32;
         let (cx, cz) = (center.x.round() as i32, center.z.round() as i32);
         let mut deepest = (0.0f32, IVec2::new(cx, cz));
+        let mut painted = false;
         for vz in cz - r..=cz + r {
             for vx in cx - r..=cx + r {
                 let d = depth(&terrain, vx, vz);
@@ -725,16 +738,19 @@ fn watch_crust(
                 // Чем глубже, тем ярче трещины: у самой коры линии светятся.
                 let k = ((d / CRUST - CRACKS_FROM) / (1.0 - CRACKS_FROM)).clamp(0.0, 1.0);
                 let line = crack(vx as f32, vz as f32) * k;
-                for c in terrain.edit_vertex(vx, vz, |_, color| {
+                terrain.edit_vertex(vx, vz, |_, color| {
                     let base = [0.08, 0.06, 0.05];
                     let glow = [3.0, 0.9, 0.15];
                     for i in 0..3 {
                         color[i] = base[i] + (glow[i] - base[i]) * line;
                     }
-                }) {
-                    dirty.insert(c);
-                }
+                });
+                painted = true;
             }
+        }
+        // Перекрашены вершины квадрата: пересобираются участки, чей меш на них опирается.
+        if painted {
+            visible.mark_area(&mut commands, IVec2::new(cx - r, cz - r), IVec2::new(cx + r, cz + r));
         }
         let (d, cell) = deepest;
         let bottom = Vec3::new(cell.x as f32, terrain.vertex_height(cell.x, cell.y), cell.y as f32);
@@ -784,7 +800,6 @@ fn watch_crust(
             ));
         }
     }
-    visible.mark_dirty(&mut commands, dirty);
 }
 
 /// Заливка: связная область ячеек ниже уровня, не дальше `reach` от начала.
@@ -1136,13 +1151,21 @@ fn fly_drops(
     mut drops: Query<(Entity, &mut Transform, &mut Drop)>,
     targets: Query<(Entity, &GlobalTransform, &Health, Option<&Prop>, Has<House>), Without<Drop>>,
     mut damage: MessageWriter<Damage>,
+    role: Option<Res<crate::netplay::NetRole>>,
 ) {
+    // Урон и поджог решает хост: у клиента капля только долетает. Его огонь от капли не гас бы —
+    // гасит `burn_in_lava`, а она у клиента не идёт.
+    let authority = role.is_none_or(|role| role.authority());
     let dt = time.delta_secs();
     for (entity, mut transform, mut drop) in &mut drops {
         drop.velocity.y -= 25.0 * dt;
         transform.translation += drop.velocity * dt;
         let ground = terrain.height_at(transform.translation.x, transform.translation.z);
         if transform.translation.y > ground || drop.velocity.y > 0.0 {
+            continue;
+        }
+        if !authority {
+            commands.entity(entity).despawn();
             continue;
         }
         for (target, t, health, prop, house) in &targets {

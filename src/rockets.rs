@@ -722,7 +722,7 @@ fn spawn_fire(
     for (offset, size) in fire_patch(radius) {
         let p = ground + Vec3::new(offset.x, 0.0, offset.y);
         commands.spawn((
-            crate::fire::Fire::new(size, 0.9).for_seconds(upgrades::FIRE_SECONDS).then_smoke(4.0),
+            crate::fire::Fire::new(size, 0.9).for_seconds(upgrades::FIRE_SECONDS).then_smoke(4.0).alone(),
             RunScoped,
             Transform::from_translation(p.with_y(terrain.height_at(p.x, p.z) - 0.1)),
         ));

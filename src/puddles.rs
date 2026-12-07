@@ -987,14 +987,20 @@ fn soak_blasts(
             }
         }
         let bowl = r / CRATER_EXTENT;
-        if let Some(crater) = puddles.craters.iter_mut().find(|k| k.center.distance(c) < k.radius + bowl) {
-            crater.radius = crater.radius.max(crater.center.distance(c) + bowl).min(MAX_CRATER);
+        // Вода уходит из всех задетых чаш: их берега изменились. Новая чаша входит в первую из них.
+        let mut merged = false;
+        for crater in puddles.craters.iter_mut().filter(|k| k.center.distance(c) < k.radius + bowl) {
+            if !merged {
+                crater.radius = crater.radius.max(crater.center.distance(c) + bowl).min(MAX_CRATER);
+                merged = true;
+            }
             crater.quiet = 0.0;
             crater.checked = false;
             if let Some(entity) = crater.water.take().and_then(|w| w.entity) {
                 commands.entity(entity).try_despawn();
             }
-        } else if bowl >= MIN_CRATER {
+        }
+        if !merged && bowl >= MIN_CRATER {
             if puddles.craters.len() >= MAX_CRATERS {
                 let old = puddles.craters.iter().position(|k| k.water.is_none()).unwrap_or(0);
                 if let Some(entity) = puddles.craters.remove(old).water.and_then(|w| w.entity) {
@@ -1101,8 +1107,8 @@ fn fill_craters(
             transform.translation.y = water.level;
         }
     }
-    // Лужи у лавы испаряются.
-    if check {
+    // Лужи у лавы испаряются. Без горячей лавы обходить все лужи забега незачем.
+    if check && !pools.is_empty() {
         for (coord, slot) in puddles.chunks.iter_mut() {
             if let Some(p) = slot
                 && pools.near(p.center, p.reach())

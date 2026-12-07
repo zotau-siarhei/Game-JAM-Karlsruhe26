@@ -7,7 +7,7 @@
 //! только несколько ближайших к камере огней из общего пула. Дальние огни без искр и дыма.
 //!
 //! Огонь с `lifetime` гаснет к концу жизни и снимается; если задан `smoke_after`, место дымит
-//! ещё столько секунд.
+//! ещё столько секунд. Носитель, который только держит огонь (`Fire::alone`), удаляется вместе с ним.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
@@ -78,6 +78,8 @@ pub struct Fire {
     pub lifetime: Option<f32>,
     /// Сколько секунд место дымит после огня.
     pub smoke_after: f32,
+    /// Носитель — только точка огня: догоревший огонь удаляет его, а не снимается с него.
+    alone: bool,
     age: f32,
 }
 
@@ -89,8 +91,16 @@ impl Fire {
             intensity: intensity.clamp(0.0, 1.0),
             lifetime: None,
             smoke_after: 0.0,
+            alone: false,
             age: 0.0,
         }
+    }
+
+    /// Носитель ничего, кроме огня, не несёт: догорев, огонь удаляет его. Иначе пустые носители
+    /// копились бы до конца забега.
+    pub fn alone(mut self) -> Self {
+        self.alone = true;
+        self
     }
 
     /// Огонь горит `seconds` секунд и гаснет к концу.
@@ -430,7 +440,11 @@ fn age_fires(
         if !fire.is_out() {
             continue;
         }
-        commands.entity(entity).try_remove::<Fire>();
+        if fire.alone {
+            commands.entity(entity).try_despawn();
+        } else {
+            commands.entity(entity).try_remove::<Fire>();
+        }
         if fire.smoke_after > 0.0
             && let Some(assets) = assets.as_deref()
         {
