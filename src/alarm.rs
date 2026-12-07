@@ -284,6 +284,14 @@ mod tests {
     }
 
     #[test]
+    fn состояние_из_сети_не_зацикливает_спад() {
+        let mut alarm = Alarm::default();
+        alarm.set_net_state([1.0e30, f32::NAN, f32::INFINITY]);
+        alarm.tick(0.1);
+        assert!(alarm.points <= balance::MAX_POINTS && alarm.quiet.is_finite());
+    }
+
+    #[test]
     fn destroyed_house_raises_alarm() {
         let mut alarm = Alarm::default();
         assert_eq!(alarm.level(), 0);

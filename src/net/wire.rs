@@ -69,8 +69,35 @@ use crate::weapons::CurrentWeapon;
 
 type V = [f32; 3];
 
-fn v(a: V) -> Vec3 {
-    Vec3::from_array(a)
+/// Координаты мира по модулю меньше, м: всё дальше — не точка забега.
+const WORLD_LIMIT: f32 = 1.0e6;
+/// Радиус взрыва и мощность не больше: у самого большого в игре (гибель лунохода) 9 м и 2,5.
+const MAX_BLAST: (f32, f32) = (40.0, 20.0);
+/// Луч лазера не длиннее и траншея не шире, м: у верхнего уровня 60 и 3,6.
+const MAX_BEAM: (f32, f32) = (200.0, 10.0);
+/// Бомб авиаудара не больше (у верхнего уровня 8) и ожидание до него не дольше, с.
+const MAX_BOMBS: u32 = 32;
+const MAX_STRIKE_DELAY: f32 = 30.0;
+/// Домов в регионе не больше: посёлок — до 9.
+const MAX_REGION_HOUSES: usize = 64;
+/// Кассетных снарядов мортиры не больше.
+const MAX_CLUSTER: u8 = 16;
+
+/// Точка из пакета: `None`, если координаты не числа или за пределами мира. Иначе `NaN` или огромное
+/// число дошли бы до `Transform` и до обхода вершин рельефа.
+fn point(a: V) -> Option<Vec3> {
+    let p = Vec3::from_array(a);
+    (p.is_finite() && p.abs().max_element() < WORLD_LIMIT).then_some(p)
+}
+
+/// Неотрицательное число из пакета не больше `max`.
+fn amount(x: f32, max: f32) -> Option<f32> {
+    (x.is_finite() && (0.0..=max).contains(&x)).then_some(x)
+}
+
+/// Конечное число из пакета (высота, урон).
+fn number(x: f32) -> Option<f32> {
+    (x.is_finite() && x.abs() < WORLD_LIMIT).then_some(x)
 }
 
 fn weapon_u8(weapon: CurrentWeapon) -> u8 {
@@ -130,7 +157,7 @@ macro_rules! at_position {
                 Some(self.position.to_array())
             }
             fn from_wire(form: V, _: &dyn EntityIds) -> Option<Self> {
-                Some(Self { position: v(form) })
+                Some(Self { position: point(form)? })
             }
         }
     };
@@ -152,7 +179,13 @@ impl Wire for Explosion {
         Some(ExplosionForm(self.position.to_array(), self.radius, self.power, team_u8(self.source_team)))
     }
     fn from_wire(f: ExplosionForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(Explosion { position: v(f.0), radius: f.1, power: f.2, source_team: team_from(f.3), by: None })
+        Some(Explosion {
+            position: point(f.0)?,
+            radius: amount(f.1, MAX_BLAST.0)?,
+            power: amount(f.2, MAX_BLAST.1)?,
+            source_team: team_from(f.3),
+            by: None,
+        })
     }
 }
 
@@ -165,7 +198,7 @@ impl Wire for Died {
         Some(DiedForm(ids.net_id(self.entity)?.0, self.position.to_array(), team_u8(self.killer)))
     }
     fn from_wire(f: DiedForm, ids: &dyn EntityIds) -> Option<Self> {
-        Some(Died { entity: ids.entity(NetId(f.0))?, position: v(f.1), killer: team_from(f.2), by: None })
+        Some(Died { entity: ids.entity(NetId(f.0))?, position: point(f.1)?, killer: team_from(f.2), by: None })
     }
 }
 
@@ -180,7 +213,15 @@ impl Wire for FireShell {
         })
     }
     fn from_wire(f: ShellForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireShell { origin: v(f.0), target: v(f.1), team: team_from(f.2), power: f.3, radius: f.4, cluster: f.5, by: None })
+        Some(FireShell {
+            origin: point(f.0)?,
+            target: point(f.1)?,
+            team: team_from(f.2),
+            power: amount(f.3, MAX_BLAST.1)?,
+            radius: amount(f.4, MAX_BLAST.0)?,
+            cluster: f.5.min(MAX_CLUSTER),
+            by: None,
+        })
     }
 }
 
@@ -193,7 +234,7 @@ impl Wire for FireRocket {
         (self.team != Team::Player).then(|| RocketForm(self.origin.to_array(), self.target.to_array(), team_u8(self.team)))
     }
     fn from_wire(f: RocketForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireRocket { origin: v(f.0), target: v(f.1), team: team_from(f.2), by: None })
+        Some(FireRocket { origin: point(f.0)?, target: point(f.1)?, team: team_from(f.2), by: None })
     }
 }
 
@@ -216,14 +257,18 @@ impl Wire for FireLaser {
         })
     }
     fn from_wire(f: LaserForm, _: &dyn EntityIds) -> Option<Self> {
+        let end_blast = match f.6 {
+            Some((radius, power)) => Some((amount(radius, MAX_BLAST.0)?, amount(power, MAX_BLAST.1)?)),
+            None => None,
+        };
         Some(FireLaser {
-            origin: v(f.0),
-            direction: v(f.1),
+            origin: point(f.0)?,
+            direction: point(f.1)?,
             team: team_from(f.2),
-            damage: f.3,
-            length: f.4,
-            half_width: f.5,
-            end_blast: f.6,
+            damage: number(f.3)?,
+            length: amount(f.4, MAX_BEAM.0)?,
+            half_width: amount(f.5, MAX_BEAM.1)?,
+            end_blast,
             by: None,
         })
     }
@@ -239,7 +284,7 @@ impl Wire for FireBullet {
             .then(|| BulletForm(self.origin.to_array(), self.direction.to_array(), team_u8(self.team), self.damage, self.heavy))
     }
     fn from_wire(f: BulletForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(FireBullet { origin: v(f.0), direction: v(f.1), team: team_from(f.2), damage: f.3, heavy: f.4, by: None })
+        Some(FireBullet { origin: point(f.0)?, direction: point(f.1)?, team: team_from(f.2), damage: number(f.3)?, heavy: f.4, by: None })
     }
 }
 
@@ -252,7 +297,13 @@ impl Wire for LaserCut {
         Some(LaserCutForm(self.from.to_array(), self.to.to_array(), self.beam_y, self.half_width))
     }
     fn from_wire(f: LaserCutForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(LaserCut { from: Vec2::from_array(f.0), to: Vec2::from_array(f.1), beam_y: f.2, half_width: f.3 })
+        // Траншея обходит прямоугольник вершин вокруг отрезка: длина и ширина — в пределах луча.
+        let from = point([f.0[0], 0.0, f.0[1]])?.xz();
+        let to = point([f.1[0], 0.0, f.1[1]])?.xz();
+        if from.distance(to) > MAX_BEAM.0 {
+            return None;
+        }
+        Some(LaserCut { from, to, beam_y: number(f.2)?, half_width: amount(f.3, MAX_BEAM.1)? })
     }
 }
 
@@ -295,7 +346,11 @@ impl Wire for HouseRuined {
     }
     fn from_wire(f: RuinedForm, _: &dyn EntityIds) -> Option<Self> {
         let id = crate::settlements::HouseId { region: IVec2::new(f.0, f.1), index: f.2 as usize };
-        Some(HouseRuined { id, blast: f.3.map(v) })
+        let blast = match f.3 {
+            Some(blast) => Some(point(blast)?),
+            None => None,
+        };
+        Some(HouseRuined { id, blast })
     }
 }
 
@@ -322,21 +377,30 @@ impl Wire for RegionHouses {
     }
     fn from_wire(f: RegionForm, _: &dyn EntityIds) -> Option<Self> {
         use crate::settlements::HouseKind::*;
+        use crate::settlements::{ROOF_COLORS, WALL_COLORS};
+        if f.2.len() > MAX_REGION_HOUSES {
+            return None;
+        }
+        // Цвета — номера в палитрах `buildings`: номер за палитрой уронил бы спавн дома.
         let houses = f
             .2
             .into_iter()
-            .map(|(kind, position, yaw, wall, roof)| crate::settlements::HouseLayout {
-                kind: match kind {
-                    0 => Hut,
-                    1 => TwoStory,
-                    _ => Barrack,
-                },
-                position: Vec2::from_array(position),
-                yaw,
-                wall_color: wall as usize,
-                roof_color: roof as usize,
+            .map(|(kind, position, yaw, wall, roof)| {
+                let fits = usize::from(wall) < WALL_COLORS && usize::from(roof) < ROOF_COLORS && yaw.is_finite();
+                fits.then_some(())?;
+                Some(crate::settlements::HouseLayout {
+                    kind: match kind {
+                        0 => Hut,
+                        1 => TwoStory,
+                        _ => Barrack,
+                    },
+                    position: point([position[0], 0.0, position[1]])?.xz(),
+                    yaw,
+                    wall_color: usize::from(wall),
+                    roof_color: usize::from(roof),
+                })
             })
-            .collect();
+            .collect::<Option<Vec<_>>>()?;
         Some(RegionHouses { region: IVec2::new(f.0, f.1), houses })
     }
 }
@@ -353,7 +417,7 @@ impl Wire for CapsuleMarked {
         Some(CapsuleForm(self.target.to_array(), ENEMY_KINDS.iter().position(|k| *k == self.kind)? as u8))
     }
     fn from_wire(f: CapsuleForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(CapsuleMarked { target: v(f.0), kind: *ENEMY_KINDS.get(f.1 as usize)? })
+        Some(CapsuleMarked { target: point(f.0)?, kind: *ENEMY_KINDS.get(f.1 as usize)? })
     }
 }
 
@@ -366,7 +430,14 @@ impl Wire for AirstrikeCalled {
         Some(StrikeForm(self.center.to_array(), self.dir.to_array(), self.bombs, self.delay))
     }
     fn from_wire(f: StrikeForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(AirstrikeCalled { center: v(f.0), dir: v(f.1), bombs: f.2, delay: f.3, by: None })
+        // Число бомб — число отметок и бомб у клиента.
+        if f.2 > MAX_BOMBS {
+            return None;
+        }
+        // Курс пролёта — единичный и горизонтальный: по нему поворачиваются отметки и самолёт.
+        let dir = point(f.1)?;
+        let dir = if (dir.length() - 1.0).abs() < 1e-3 && dir.y.abs() < 1e-3 { dir } else { dir.with_y(0.0).try_normalize()? };
+        Some(AirstrikeCalled { center: point(f.0)?, dir, bombs: f.2, delay: amount(f.3, MAX_STRIKE_DELAY)?, by: None })
     }
 }
 
@@ -436,7 +507,7 @@ impl Wire for TrainDerailed {
         Some(DerailForm(self.position.to_array(), team_u8(self.cause)))
     }
     fn from_wire(f: DerailForm, _: &dyn EntityIds) -> Option<Self> {
-        Some(TrainDerailed { position: v(f.0), cause: team_from(f.1) })
+        Some(TrainDerailed { position: point(f.0)?, cause: team_from(f.1) })
     }
 }
 
@@ -459,7 +530,7 @@ impl Wire for BuildingDestroyed {
             1 => DestroyCause::Enemy,
             _ => DestroyCause::Collapse,
         };
-        Some(BuildingDestroyed { position: v(f.0), cause })
+        Some(BuildingDestroyed { position: point(f.0)?, cause })
     }
 }
 
@@ -472,7 +543,7 @@ impl Wire for InterceptorHit {
         Some(ZapForm(self.position.to_array(), self.prongs.map(|p| p.to_array()), ids.net_id(self.drone)?.0))
     }
     fn from_wire(f: ZapForm, ids: &dyn EntityIds) -> Option<Self> {
-        Some(InterceptorHit { position: v(f.0), prongs: f.1.map(v), drone: ids.entity(NetId(f.2))? })
+        Some(InterceptorHit { position: point(f.0)?, prongs: [point(f.1[0])?, point(f.1[1])?], drone: ids.entity(NetId(f.2))? })
     }
 }
 
@@ -498,7 +569,7 @@ impl Wire for UpgradePicked {
         Some(UpgradeForm(self.position.to_array(), ids.net_id(self.rover)?.0))
     }
     fn from_wire(f: UpgradeForm, ids: &dyn EntityIds) -> Option<Self> {
-        Some(UpgradePicked { position: v(f.0), rover: ids.entity(NetId(f.1))? })
+        Some(UpgradePicked { position: point(f.0)?, rover: ids.entity(NetId(f.1))? })
     }
 }
 
@@ -552,6 +623,19 @@ mod tests {
             .add_message::<TerrainChanged>()
             .add_systems(Update, crate::craters::dig_craters);
         app
+    }
+
+    #[test]
+    fn недопустимые_числа_из_сети_не_принимаются() {
+        // Цвет дома — номер в палитре: за ней спавн дома упал бы.
+        assert!(RegionHouses::from_wire(RegionForm(0, 0, vec![(0, [1.0, 2.0], 0.3, 6, 0)]), &NoIds).is_none());
+        assert!(RegionHouses::from_wire(RegionForm(0, 0, vec![(0, [1.0, 2.0], 0.3, 5, 4)]), &NoIds).is_some());
+        assert!(Explosion::from_wire(ExplosionForm([0.0; 3], f32::INFINITY, 1.0, 0), &NoIds).is_none());
+        assert!(Explosion::from_wire(ExplosionForm([f32::NAN, 0.0, 0.0], 5.0, 1.0, 0), &NoIds).is_none());
+        assert!(LaserCut::from_wire(LaserCutForm([0.0; 2], [1.0e5, 0.0], 0.0, 1.0), &NoIds).is_none());
+        assert!(AirstrikeCalled::from_wire(StrikeForm([0.0; 3], [0.0, 0.0, -1.0], 1_000_000, 0.0), &NoIds).is_none());
+        let strike = AirstrikeCalled::from_wire(StrikeForm([0.0; 3], [0.0, 0.0, -1.0], 8, 0.5), &NoIds).unwrap();
+        assert_eq!(strike.dir, Vec3::NEG_Z);
     }
 
     #[test]

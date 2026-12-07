@@ -58,6 +58,15 @@ const TELEPORT: f32 = 4.0;
 const SPREAD_DECAY: f32 = 0.5;
 /// Часы хоста оцениваются по снимкам за столько последних секунд своего времени, с.
 const CLOCK_WINDOW: f64 = 2.0;
+/// Приходов в окне часов не больше: 2 с × 20 снимков × частей с запасом.
+const CLOCK_SAMPLES: usize = 512;
+/// Реплицируемых у клиента не больше: врагов, жителей и ящиков в забеге — сотни.
+const MAX_REPLICAS: usize = 4096;
+/// Координаты из пакета по модулю меньше, м: дальше мира нет.
+const WORLD_LIMIT: f32 = 1.0e6;
+/// Снимок с часами хоста дальше оценки вперёд — ошибочный, с: иначе его тик навсегда стал бы
+/// «последним» у сущностей, и здоровье с флагами больше не менялись бы.
+const CLOCK_AHEAD: f64 = 30.0;
 
 /// Плагин снимков и реплицируемых.
 pub struct SnapshotPlugin;
@@ -148,7 +157,14 @@ impl RawEvent for Appear {
     fn apply(self, world: &mut World) {
         let spawn = self.0;
         let id = NetId(spawn.id);
-        if world.resource::<Ids>().entity(id).is_some() {
+        // Номера луноходов — по игрокам: их ставит лобби, не событие.
+        let rover = spawn.id & 0x00FF_FFFF < super::replica::FIRST_COUNTER;
+        let place = spawn.pos.iter().all(|x| x.is_finite() && x.abs() < WORLD_LIMIT) && spawn.heading.is_finite();
+        if rover || !place || world.resource::<Ids>().entity(id).is_some() {
+            return;
+        }
+        if world.resource::<Ids>().len() >= MAX_REPLICAS {
+            warn!("Сеть: реплицируемых уже {MAX_REPLICAS} — новая не ставится");
             return;
         }
         let Some(kind) = ReplicaKind::from_u8(spawn.kind) else { return };
@@ -167,6 +183,11 @@ impl RawEvent for Appear {
 impl RawEvent for Gone {
     fn apply(self, world: &mut World) {
         let id = NetId(self.0);
+        // Свой луноход ведёт это устройство: его не убирает и хост.
+        let local = world.resource::<Ids>().entity(id).is_some_and(|entity| world.get::<crate::player::LocalPlayer>(entity).is_some());
+        if local {
+            return;
+        }
         let Some(entity) = world.resource_mut::<Ids>().unbind(id) else { return };
         world.resource_mut::<Tracks>().0.remove(&id);
         if let Ok(mut e) = world.get_entity_mut(entity) {
@@ -492,12 +513,17 @@ impl HostClock {
     pub fn observe(&mut self, host: f64, local: f64) {
         let d = host - local;
         self.recent.push_back((local, d));
-        while self.recent.front().is_some_and(|(at, _)| *at < local - CLOCK_WINDOW) {
+        while self.recent.front().is_some_and(|(at, _)| *at < local - CLOCK_WINDOW) || self.recent.len() > CLOCK_SAMPLES {
             self.recent.pop_front();
         }
         let offset = self.recent.iter().map(|(_, d)| *d).fold(d, f64::max);
         self.offset = Some(offset);
         self.spread = self.spread.max((offset - d) as f32);
+    }
+
+    /// Время хоста `host` намного впереди оценки часов ([`CLOCK_AHEAD`]).
+    pub fn far_ahead(&self, host: f64, local: f64) -> bool {
+        self.offset.is_some_and(|offset| host - local - offset > CLOCK_AHEAD)
     }
 
     /// Разброс забывается.
@@ -536,6 +562,8 @@ pub struct Track {
     pub health: u8,
     pub flags: u8,
     pub rover: Option<RoverExtra>,
+    /// Прицел лунохода из последнего снимка, в координатах мира.
+    pub aim: Vec3,
     latest: f64,
     /// Сколько раз расхождение оказалось больше [`TELEPORT`].
     pub teleports: u32,
@@ -626,8 +654,15 @@ fn receive_snapshots(
             continue;
         }
         let Some(snapshot) = packet.decode::<Snapshot>() else { continue };
-        stats.received += 1;
+        // Центр квантования — число в пределах мира: иначе положения всех сущностей части — `NaN`.
+        if !snapshot.center.iter().all(|x| x.is_finite() && x.abs() < WORLD_LIMIT) {
+            continue;
+        }
         let host = f64::from(snapshot.tick) / 1000.0;
+        if clock.far_ahead(host, local) {
+            continue;
+        }
+        stats.received += 1;
         clock.observe(host, local);
         let shown_at = clock.render_time(local);
         apply_snapshot(&snapshot, host, shown_at, &ids, &mut tracks);
@@ -655,10 +690,10 @@ pub fn apply_snapshot(snapshot: &Snapshot, host: f64, shown_at: Option<f64>, ids
             track.latest = host;
             track.health = state.health;
             track.flags = state.flags;
-            track.rover = state.rover.map(|mut rover| {
-                rover.aim = quantize_pos(dequantize_pos(rover.aim, snapshot.center), [0.0; 3]);
-                rover
-            });
+            track.rover = state.rover;
+            if let Some(rover) = &state.rover {
+                track.aim = Vec3::from_array(dequantize_pos(rover.aim, snapshot.center));
+            }
         }
     }
 }
@@ -754,7 +789,7 @@ fn follow_snapshots(
         }
         if let (Some(mut input), Some(rover)) = (input, track.rover) {
             input.firing = track.flags & flags::FIRING != 0;
-            input.aim = Vec3::from_array(dequantize_pos(rover.aim, [0.0; 3]));
+            input.aim = track.aim;
             if super::rover_sync::newer(rover.shot_seq, input.shot_seq) {
                 input.shot_seq = rover.shot_seq;
             }

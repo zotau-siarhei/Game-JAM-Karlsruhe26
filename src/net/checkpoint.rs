@@ -161,8 +161,23 @@ fn apply_incoming(world: &mut World) {
     apply(world, point);
 }
 
+/// Все числа точки — конечные, время, угроза, тревога и счёт — неотрицательные, игроков не больше
+/// четырёх с номерами мест. Иначе точка не применяется: бесконечный таймер тревоги зациклил бы её спад.
+fn sane(point: &Checkpoint) -> bool {
+    let fine = |x: &f32| x.is_finite() && *x >= 0.0;
+    let stats = point.stats.iter().all(|line| [line.dealt, line.taken, line.healed, line.alive].iter().all(fine));
+    let max = super::protocol::MAX_PLAYERS;
+    let players = point.players.len() <= usize::from(max) && point.players.iter().all(|entry| entry.player < max);
+    let timers = point.lull.iter().chain(&point.train).all(|x| x.is_finite());
+    [point.survival_time].iter().chain(&point.threat).chain(&point.alarm).all(fine) && timers && stats && players
+}
+
 /// Точка хоста — в мир этого устройства: время, угроза, волны, тревога, поезд; список игроков.
 pub fn apply(world: &mut World, point: Checkpoint) {
+    if !sane(&point) {
+        warn!("Сеть: контрольная точка с недопустимыми числами — пропущена");
+        return;
+    }
     if let Some(mut survival) = world.get_resource_mut::<crate::combat::SurvivalTime>() {
         survival.0 = point.survival_time;
     }
@@ -174,6 +189,23 @@ pub fn apply(world: &mut World, point: Checkpoint) {
     if let Some(mut stats) = world.get_resource_mut::<crate::player_stats::PlayerStats>() {
         *stats = crate::player_stats::PlayerStats::from_wire(&point.stats);
     }
+    forget_left_rovers(world, &point.players);
     world.resource_mut::<Roster>().0 = point.players.clone();
     world.resource_mut::<LastCheckpoint>().0 = Some(point);
+}
+
+/// Луноходы игроков, которых нет в составе хоста, убираются: их уход (`Gone`) мог прийти, пока этого
+/// устройства не было на связи, а состав мира при возврате (`snapshot::Resync`) луноходов не касается.
+/// Только если свой номер в составе есть: пустой или чужой список ничего не убирает.
+fn forget_left_rovers(world: &mut World, players: &[RosterEntry]) {
+    let me = world.resource::<Session>().me;
+    if !players.iter().any(|entry| Some(entry.player) == me) {
+        return;
+    }
+    let mut query = world.query_filtered::<&crate::player::Player, (With<crate::rover::Rover>, With<NetId>)>();
+    let left: Vec<u8> = query.iter(world).map(|player| player.0).filter(|p| Some(*p) != me && players.iter().all(|e| e.player != *p)).collect();
+    for player in left {
+        info!("Сеть: игрока {player} нет в составе хоста — его луноход убран");
+        super::events::RawEvent::apply(super::snapshot::Gone(super::snapshot::rover_id(crate::player::Player(player)).0), world);
+    }
 }
