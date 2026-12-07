@@ -8,11 +8,10 @@
 //! (`GroundPressed`) убирает, взрыв и лава выжигают, кратер убирает. На участке, который появился
 //! после проезда, в продавленной колее трава не растёт. Изменённые участки пересобираются не больше [`REBUILDS_PER_FRAME`] за кадр.
 
-use std::collections::{HashMap, HashSet};
-
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use noise::{NoiseFn, Perlin};
 

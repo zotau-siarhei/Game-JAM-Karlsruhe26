@@ -15,8 +15,7 @@ mod generator;
 mod mesh;
 mod storage;
 
-use std::collections::HashMap;
-
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 use crate::camera::Focus;

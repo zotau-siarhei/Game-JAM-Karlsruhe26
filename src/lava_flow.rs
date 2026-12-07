@@ -17,10 +17,9 @@
 //! останавливается языком сам. Иначе толстая лужа, медленно ползущая по пологому склону, не застыла бы.
 //! Застывшая целиком ячейка выходит из шага ([`Field::cooled`]): для соседей она — рельеф с коркой.
 
-use std::collections::{HashMap, HashSet};
-
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 
 /// Шаг течения, с.
@@ -278,7 +277,7 @@ impl Field {
             }
             flows.push((at, out));
         }
-        let mut delta: HashMap<IVec2, f32> = HashMap::new();
+        let mut delta: HashMap<IVec2, f32> = HashMap::with_capacity(flows.len() * 2);
         for (at, out) in &flows {
             for (i, o) in NEIGHBOURS.iter().enumerate() {
                 if out[i] > 0.0 {

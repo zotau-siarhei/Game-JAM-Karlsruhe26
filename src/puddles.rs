@@ -20,12 +20,12 @@
 //! `lava::flood` от дна, не дальше радиуса чаши плюс [`CRATER_SPREAD`]. Новый взрыв в кратере
 //! выплёскивает воду и начинает отсчёт заново. `Puddles::at` отвечает и за эту воду.
 
-use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy_hanabi::prelude::*;
 

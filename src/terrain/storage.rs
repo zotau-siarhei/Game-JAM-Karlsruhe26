@@ -1,7 +1,6 @@
 //! Хранилище участков рельефа на весь забег и запросы высоты и нормали в точке мира.
 
-use std::collections::HashMap;
-
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 use super::generator::HeightGenerator;
