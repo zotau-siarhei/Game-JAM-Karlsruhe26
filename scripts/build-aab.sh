@@ -56,6 +56,16 @@ tools=$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -1)
 platform=$sdk/platforms/android-$target_sdk/android.jar
 target=$root/target/android
 
+# Пароли ключа загрузки — только процессу подписи: сборка (build.rs зависимостей) и bundletool их из
+# окружения не получают. Трассировка (`bash -x`) на время работы с ними выключается.
+xtrace=0
+if [[ $- == *x* ]]; then xtrace=1; fi
+{ set +x; } 2>/dev/null
+upload_password=${SPACE_GUARD_UPLOAD_PASSWORD:-}
+upload_key_password=${SPACE_GUARD_UPLOAD_KEY_PASSWORD:-}
+unset SPACE_GUARD_UPLOAD_PASSWORD SPACE_GUARD_UPLOAD_KEY_PASSWORD
+if (( xtrace )); then set -x; fi
+
 # Библиотека, ресурсы и ассеты с уменьшенными текстурами — как у APK; библиотека с таблицей символов.
 SPACE_GUARD_SYMBOLS=1 SPACE_GUARD_VERSION_NAME=$version_name SPACE_GUARD_VERSION_CODE=$version_code \
     scripts/build-android.sh
@@ -156,19 +166,14 @@ if [[ "$config" != *PAGE_ALIGNMENT_16K* ]]; then
     exit 1
 fi
 
-# Пароли не должны попасть в трассировку (`bash -x`): на время работы с ними она выключена, после
-# подписи пароли убираются из окружения и трассировка возвращается.
-xtrace=0
-if [[ $- == *x* ]]; then xtrace=1; fi
 { set +x; } 2>/dev/null
 upload_default=$HOME/.android/spaceguard-upload
 if [[ -z "${SPACE_GUARD_UPLOAD_KEYSTORE:-}" && -f "$upload_default.keystore" ]]; then
     SPACE_GUARD_UPLOAD_KEYSTORE=$upload_default.keystore
     SPACE_GUARD_UPLOAD_ALIAS=${SPACE_GUARD_UPLOAD_ALIAS:-upload}
-    if [[ -z "${SPACE_GUARD_UPLOAD_PASSWORD:-}" ]]; then
-        SPACE_GUARD_UPLOAD_PASSWORD=$(<"$upload_default.pass")
+    if [[ -z "$upload_password" ]]; then
+        upload_password=$(<"$upload_default.pass")
     fi
-    export SPACE_GUARD_UPLOAD_PASSWORD
 fi
 if [[ -n "${SPACE_GUARD_UPLOAD_KEYSTORE:-}" ]]; then
     if [[ ! -f "$SPACE_GUARD_UPLOAD_KEYSTORE" ]]; then
@@ -176,14 +181,18 @@ if [[ -n "${SPACE_GUARD_UPLOAD_KEYSTORE:-}" ]]; then
         exit 1
     fi
     : "${SPACE_GUARD_UPLOAD_ALIAS:?нужно имя ключа: SPACE_GUARD_UPLOAD_ALIAS}"
-    : "${SPACE_GUARD_UPLOAD_PASSWORD:?нужен пароль: SPACE_GUARD_UPLOAD_PASSWORD}"
-    export SPACE_GUARD_UPLOAD_KEY_PASSWORD=${SPACE_GUARD_UPLOAD_KEY_PASSWORD:-$SPACE_GUARD_UPLOAD_PASSWORD}
-    # Пароли — из окружения: в командной строке и логе их нет. Алгоритм подписи jarsigner выбирает
-    # по типу ключа (RSA, EC).
-    jarsigner -keystore "$SPACE_GUARD_UPLOAD_KEYSTORE" -storepass:env SPACE_GUARD_UPLOAD_PASSWORD \
+    if [[ -z "$upload_password" ]]; then
+        echo "нужен пароль: SPACE_GUARD_UPLOAD_PASSWORD" >&2
+        exit 1
+    fi
+    # Пароли — в окружении одного jarsigner: в командной строке и логе их нет. Алгоритм подписи
+    # jarsigner выбирает по типу ключа (RSA, EC).
+    SPACE_GUARD_UPLOAD_PASSWORD=$upload_password \
+        SPACE_GUARD_UPLOAD_KEY_PASSWORD=${upload_key_password:-$upload_password} \
+        jarsigner -keystore "$SPACE_GUARD_UPLOAD_KEYSTORE" -storepass:env SPACE_GUARD_UPLOAD_PASSWORD \
         -keypass:env SPACE_GUARD_UPLOAD_KEY_PASSWORD -digestalg SHA-256 \
         "$aab" "$SPACE_GUARD_UPLOAD_ALIAS" >/dev/null
-    unset SPACE_GUARD_UPLOAD_PASSWORD SPACE_GUARD_UPLOAD_KEY_PASSWORD
+    unset upload_password upload_key_password
     # Подпись проверяется сразу: битый пакет Play отклонил бы уже после загрузки.
     if ! jarsigner -verify "$aab" >/dev/null; then
         echo "подпись $aab не проверилась" >&2
