@@ -55,6 +55,9 @@ const OBSTACLE_CLEAR: f32 = 0.4;
 const SETTLE_FRAMES: u8 = 8;
 /// Участков, пересобираемых за кадр.
 const REBUILDS_PER_FRAME: usize = 2;
+/// Участков, на которых трава ставится за кадр, ближние первыми: новый мир приносит их десятки
+/// разом, а каждый — сотни запросов рельефа и препятствий.
+const PLANTS_PER_FRAME: usize = 3;
 /// Выгорание от взрыва — в радиусе взрыва, умноженном на это.
 const BURN_REACH: f32 = 1.8;
 /// Рельеф под пучком опустился глубже — пучок исчез в кратере, м.
@@ -115,8 +118,9 @@ struct Tuft {
 
 /// Трава одного участка.
 struct Patch {
-    /// Пучки по ячейкам `CELLS × CELLS`.
-    cells: Vec<Option<Tuft>>,
+    /// Пучки по возрастанию номера ячейки `iz * CELLS + ix` сетки `CELLS × CELLS`: только ячейки с
+    /// пучком. Трава хранится до конца забега, а в горах, на дорогах и вне полян ячейки пустые.
+    cells: Vec<(u16, Tuft)>,
     entity: Option<Entity>,
     dirty: bool,
 }
@@ -164,9 +168,10 @@ impl Grass {
             let Some(patch) = self.patches.get_mut(&coord) else {
                 continue;
             };
-            let Some(tuft) = patch.cells[index].as_mut() else {
+            let Ok(at) = patch.cells.binary_search_by_key(&(index as u16), |(i, _)| *i) else {
                 continue;
             };
+            let tuft = &mut patch.cells[at].1;
             if let Some(new) = change(tuft)
                 && new != *tuft
             {
@@ -284,16 +289,19 @@ fn stream_grass(
             patch.dirty = true;
         }
     }
-    // Выгруженные участки: меш удаляется, состояние остаётся.
-    for (coord, patch) in grass.patches.iter_mut() {
-        if visible.entity(*coord).is_none()
-            && let Some(entity) = patch.entity.take()
-        {
-            commands.entity(entity).try_despawn();
+    // Выгруженные участки: меш удаляется, состояние остаётся. Меши есть только у участков в сцене,
+    // поэтому вся история забега обходится, лишь когда сцена изменилась.
+    if visible.is_changed() {
+        for (coord, patch) in grass.patches.iter_mut() {
+            if visible.entity(*coord).is_none()
+                && let Some(entity) = patch.entity.take()
+            {
+                commands.entity(entity).try_despawn();
+            }
         }
+        grass.known.retain(|coord| visible.entity(*coord).is_some());
+        grass.settling.retain(|coord, _| visible.entity(*coord).is_some());
     }
-    grass.known.retain(|coord| visible.entity(*coord).is_some());
-    grass.settling.retain(|coord, _| visible.entity(*coord).is_some());
     if visible.is_changed() || grass.known.is_empty() {
         for patch_coord in visible_coords(&visible) {
             if grass.known.insert(patch_coord) {
@@ -315,6 +323,9 @@ fn stream_grass(
         }
     }
     if !ready.is_empty() {
+        let here = visible.centers().first().copied().unwrap_or_default();
+        ready.sort_by_key(|c| ((*c - here).length_squared(), c.x, c.y));
+        ready.truncate(PLANTS_PER_FRAME);
         let mask = mask_for(&terrain);
         for coord in ready {
             grass.settling.remove(&coord);
@@ -332,17 +343,23 @@ fn stream_grass(
                     *cell = None;
                 }
             }
+            let mut cells: Vec<(u16, Tuft)> =
+                cells.into_iter().enumerate().filter_map(|(i, cell)| cell.map(|tuft| (i as u16, tuft))).collect();
+            cells.shrink_to_fit();
             grass.patches.insert(coord, Patch { cells, entity: None, dirty: true });
         }
     }
-    // Пересборка: не больше двух участков за кадр.
+    // Пересборка: не больше двух участков за кадр, только участки в сцене.
     let step = if *quality == Quality::Low { 2 } else { 1 };
     let mut budget = REBUILDS_PER_FRAME;
-    for (coord, patch) in grass.patches.iter_mut() {
+    for coord in visible.coords() {
         if budget == 0 {
             break;
         }
-        if !patch.dirty || visible.entity(*coord).is_none() {
+        let Some(patch) = grass.patches.get_mut(&coord) else {
+            continue;
+        };
+        if !patch.dirty {
             continue;
         }
         budget -= 1;
@@ -382,10 +399,10 @@ fn visible_coords(visible: &VisibleChunks) -> Vec<IVec2> {
 
 /// Меш травы участка: травинки — треугольники с вершинными цветами. `step` — каждый какой
 /// пучок рисовать. `None`, если пучков нет.
-fn build_mesh(cells: &[Option<Tuft>], step: usize) -> Option<Mesh> {
+fn build_mesh(cells: &[(u16, Tuft)], step: usize) -> Option<Mesh> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut colors: Vec<[f32; 4]> = Vec::new();
-    for tuft in cells.iter().flatten().step_by(step) {
+    for (_, tuft) in cells.iter().step_by(step) {
         let base = Vec3::new(tuft.position.x, tuft.y - 0.02, tuft.position.y);
         let (height, lean, color_tip, color_base, fan) = match tuft.state {
             State::Gone => continue,
@@ -525,7 +542,7 @@ fn burn_by_lava(
         if !pools.touches(lo, lo + Vec2::splat(CHUNK_SIZE as f32 + 3.0)) {
             continue;
         }
-        for tuft in patch.cells.iter_mut().flatten() {
+        for (_, tuft) in patch.cells.iter_mut() {
             if matches!(tuft.state, State::Burnt | State::Gone) {
                 continue;
             }
@@ -581,7 +598,7 @@ mod tests {
     #[test]
     fn меш_без_исчезнувших_пучков() {
         let tuft = |state| {
-            Some(Tuft {
+            (0, Tuft {
                 position: Vec2::ZERO,
                 y: 0.0,
                 height: 0.4,
@@ -591,7 +608,7 @@ mod tests {
                 state,
             })
         };
-        assert!(build_mesh(&[tuft(State::Gone), None], 1).is_none());
+        assert!(build_mesh(&[tuft(State::Gone)], 1).is_none());
         let mesh = build_mesh(&[tuft(State::Fresh), tuft(State::Crushed(1.0)), tuft(State::Burnt)], 1).unwrap();
         assert_eq!(mesh.count_vertices(), 3 * BLADES * 3);
     }
