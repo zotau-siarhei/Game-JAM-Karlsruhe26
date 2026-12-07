@@ -84,6 +84,9 @@ pub struct LoadedSound {
 pub struct SoundList {
     entries: HashMap<String, LoadedSound>,
     order: Vec<String>,
+    /// Озвученные записи по основе идентификатора ([`base_id`]), в порядке файла: группа
+    /// выбирается на каждый выстрел, без прохода по всему списку.
+    groups: HashMap<String, Vec<String>>,
 }
 
 impl SoundList {
@@ -127,6 +130,12 @@ impl SoundList {
             }
         }
 
+        for id in &list.order {
+            if list.entries.get(id).is_some_and(|loaded| loaded.sound.is_some()) {
+                list.groups.entry(base_id(id).to_string()).or_default().push(id.clone());
+            }
+        }
+
         info!(
             "{label}: записей {}, со звуком {}",
             list.order.len(),
@@ -163,10 +172,19 @@ impl SoundList {
     }
 
     /// Озвученные записи группы: сама основа и её варианты с суффиксами. Полный идентификатор
-    /// записи (`mg_fire_2`) выбирает только её.
+    /// записи (`mg_fire_2`) выбирает только её (и её варианты, если они есть).
     pub fn group<'a>(&'a self, base: &'a str) -> impl Iterator<Item = &'a LoadedSound> + 'a {
-        self.iter()
-            .filter(move |loaded| loaded.sound.is_some() && in_group(&loaded.entry.id, base))
+        // Запись с этим полным идентификатором, если её основа другая: в группе `base` её нет.
+        let exact = (base_id(base) != base)
+            .then(|| self.entries.get(base))
+            .flatten()
+            .filter(|loaded| loaded.sound.is_some());
+        self.groups
+            .get(base)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.entries.get(id))
+            .chain(exact)
     }
 
     /// Есть ли в списке записи группы, пусть даже без звуковых файлов.
@@ -280,6 +298,34 @@ mod tests {
         assert!(in_group("mg_fire_2", "mg_fire_2"));
         assert!(!in_group("mg_fire_1", "mg_fire_2"));
         assert!(!in_group("explosion_big_1", "explosion"));
+    }
+
+    #[test]
+    fn группа_по_индексу_как_по_списку() {
+        for json in [include_str!("../assets/sfx/sounds.json"), include_str!("../assets/voice/lines.json")] {
+            let mut list = SoundList::default();
+            for entry in parse_list(json).unwrap() {
+                list.order.push(entry.id.clone());
+                list.entries.insert(entry.id.clone(), LoadedSound { entry, sound: Some(Handle::default()) });
+            }
+            for id in &list.order {
+                list.groups.entry(base_id(id).to_string()).or_default().push(id.clone());
+            }
+            let mut wanted: Vec<&str> = list.order.iter().map(String::as_str).collect();
+            wanted.extend(list.order.iter().map(|id| base_id(id)));
+            wanted.push("нет_такого");
+            for base in wanted {
+                let mut by_index: Vec<_> = list.group(base).map(|loaded| loaded.entry.id.as_str()).collect();
+                let mut by_scan: Vec<_> = list
+                    .iter()
+                    .filter(|loaded| in_group(&loaded.entry.id, base))
+                    .map(|loaded| loaded.entry.id.as_str())
+                    .collect();
+                by_index.sort_unstable();
+                by_scan.sort_unstable();
+                assert_eq!(by_index, by_scan, "группа «{base}»");
+            }
+        }
     }
 
     #[test]

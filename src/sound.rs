@@ -63,6 +63,11 @@ const DEFAULT_LIMIT: usize = 4;
 /// экземпляры никто не удаляет, кроме этого срока.
 const MAX_SOUND_AGE: f32 = 20.0;
 
+/// Сколько секунд реального времени звук ждёт начала, пока нет вывода звука (устройство пропало
+/// и не нашлось другого): потом он уже опоздал. Без этого срока вернувшийся вывод разом сыграл бы
+/// выстрелы и взрывы прошлых секунд.
+const MAX_SOUND_WAIT: f32 = 0.5;
+
 /// Свои пределы одновременных экземпляров по началу идентификатора группы.
 const LIMITS: &[(&str, usize)] = &[
     ("mg_", 6),
@@ -402,6 +407,8 @@ struct SoundInstance {
     pitch: f32,
     /// Сколько секунд звучит: для звуков мира по игровому времени, для интерфейса по реальному.
     age: f32,
+    /// Сколько секунд реального времени звук ждёт проигрывателя.
+    waiting: f32,
     /// Громкость по расстоянию при создании: самый тихий звук уступает место громкому.
     volume: f32,
 }
@@ -428,9 +435,10 @@ fn load_sounds(
     }
 }
 
-/// Громкость звука на расстоянии `distance` метров от слушателя. `None` — слишком далеко.
+/// Громкость звука на расстоянии `distance` метров от слушателя. `None` — слишком далеко или
+/// расстояние не число.
 fn volume_at(distance: f32) -> Option<f32> {
-    if distance > MAX_DISTANCE {
+    if !distance.is_finite() || distance > MAX_DISTANCE {
         return None;
     }
     let ratio = distance / HALF_VOLUME_DISTANCE;
@@ -478,9 +486,14 @@ fn play_sounds(
     if requests.is_empty() {
         return;
     }
-    let listener_position = listener.iter().next().map(GlobalTransform::translation);
-    // Громкость эффектов из настроек: звуки мира и интерфейса.
+    // Громкость эффектов из настроек: звуки мира и интерфейса. Выключенные эффекты не создают
+    // ни сущностей, ни декодеров.
     let gain = settings.gain(SoundGroup::Effects);
+    if gain <= 0.0 {
+        requests.clear();
+        return;
+    }
+    let listener_position = listener.iter().next().map(GlobalTransform::translation);
     // Сколько экземпляров каждой группы и всех звуков мира уже звучит, вместе с созданными
     // в этом кадре.
     let mut in_group: HashMap<String, usize> = HashMap::new();
@@ -494,6 +507,10 @@ fn play_sounds(
     let mut evicted: HashSet<Entity> = HashSet::new();
 
     for request in requests.read() {
+        // Место не число (сбой расчёта, сетевое событие): такой звук испортил бы весь общий микшер.
+        if request.position.is_some_and(|position| !position.is_finite()) {
+            continue;
+        }
         let volume = match (request.position, listener_position) {
             (Some(position), Some(listener)) => {
                 let Some(volume) = volume_at(position.distance(listener)) else {
@@ -502,6 +519,22 @@ fn play_sounds(
                 volume
             }
             _ => 1.0,
+        };
+
+        // Пределы — до выбора варианта: в разгар боя большинство заявок отбрасывается здесь.
+        let active = in_group.get(&request.id).copied().unwrap_or(0);
+        let victim = if has_room(&request.id, active, in_world, total) {
+            None
+        } else {
+            // Общий предел занят, а звук громче самого тихого из звучащих: тот уступает место.
+            // Близкий взрыв не теряется из-за далёкой стрельбы.
+            let victim = (has_room(&request.id, active, 0, total))
+                .then(|| quietest_below(instances.iter().filter(|(e, _)| !evicted.contains(e)), volume))
+                .flatten();
+            let Some(victim) = victim else {
+                continue;
+            };
+            Some(victim)
         };
 
         let variants: Vec<_> = sounds.list.group(&request.id).collect();
@@ -523,16 +556,7 @@ fn play_sounds(
             continue;
         };
 
-        let active = in_group.get(&request.id).copied().unwrap_or(0);
-        if !has_room(&request.id, active, in_world, total) {
-            // Общий предел занят, а звук громче самого тихого из звучащих: тот уступает место.
-            // Близкий взрыв не теряется из-за далёкой стрельбы.
-            let victim = (has_room(&request.id, active, 0, total))
-                .then(|| quietest_below(instances.iter().filter(|(e, _)| !evicted.contains(e)), volume))
-                .flatten();
-            let Some((victim, quiet)) = victim else {
-                continue;
-            };
+        if let Some((victim, quiet)) = victim {
             evicted.insert(victim);
             commands.entity(victim).despawn();
             in_world -= 1;
@@ -555,6 +579,7 @@ fn play_sounds(
             world,
             pitch,
             age: 0.0,
+            waiting: 0.0,
             volume,
         };
         let settings = PlaybackSettings {
@@ -580,16 +605,24 @@ fn play_sounds(
 }
 
 /// Убирает звуки старше [`MAX_SOUND_AGE`]: их не удалит звуковая подсистема, если нет
-/// устройства или звук не загрузился. Иначе они навсегда заняли бы место в пределах.
+/// устройства или звук не загрузился. Иначе они навсегда заняли бы место в пределах. Звук,
+/// который дольше [`MAX_SOUND_WAIT`] не начался (нет вывода звука), тоже убирается.
 fn expire_sounds(
     mut commands: Commands,
     time: Res<Time<Virtual>>,
     real: Res<Time<Real>>,
-    mut instances: Query<(Entity, &mut SoundInstance)>,
+    background: Res<InBackground>,
+    mut instances: Query<(Entity, &mut SoundInstance, Has<AudioSink>, Has<SpatialAudioSink>)>,
 ) {
-    for (entity, mut instance) in &mut instances {
+    for (entity, mut instance, sink, spatial) in &mut instances {
         instance.age += if instance.world { time.delta_secs() } else { real.delta_secs() };
-        if instance.age > MAX_SOUND_AGE {
+        // В фоне вывод закрыт нарочно: придержанные звуки разбирает возврат (`pause_audio_in_background`).
+        if sink || spatial || background.0 {
+            instance.waiting = 0.0;
+        } else {
+            instance.waiting += real.delta_secs();
+        }
+        if instance.age > MAX_SOUND_AGE || instance.waiting > MAX_SOUND_WAIT {
             commands.entity(entity).despawn();
         }
     }
@@ -692,6 +725,8 @@ mod tests {
     #[test]
     fn too_far_sound_is_not_played() {
         assert_eq!(volume_at(MAX_DISTANCE + 1.0), None);
+        assert_eq!(volume_at(f32::NAN), None);
+        assert_eq!(volume_at(f32::INFINITY), None);
     }
 
     #[test]
@@ -709,7 +744,14 @@ mod tests {
 
     #[test]
     fn громкий_звук_вытесняет_самый_тихий() {
-        let sound = |group: &str, volume: f32| SoundInstance { group: group.into(), world: true, pitch: 1.0, age: 0.0, volume };
+        let sound = |group: &str, volume: f32| SoundInstance {
+            group: group.into(),
+            world: true,
+            pitch: 1.0,
+            age: 0.0,
+            waiting: 0.0,
+            volume,
+        };
         let playing = [
             (Entity::from_raw_u32(1).unwrap(), sound("mg_fire", 0.3)),
             (Entity::from_raw_u32(2).unwrap(), sound("explosion", 0.1)),
