@@ -8,8 +8,10 @@
 //! Свет — свой, только на этом слое: солнце портретов не освещает и тени для их камеры не считает
 //! (у света и камеры разные слои), а свет портретов не трогает мир.
 //!
-//! Сцена живёт, только пока открыт экран конца забега с таблицей. Сглаживание, HDR и тональная
-//! коррекция камеры — как у камеры игры: конвейеры моделей те же, прогретые (`prewarm`).
+//! Сцена живёт, только пока открыт экран конца забега с таблицей, и в ней только типы, чьи столбцы
+//! есть в таблице (`stats_table::kind_shown`): никого не убили — нет ни моделей, ни камеры.
+//! Сглаживание, HDR и тональная коррекция камеры — как у камеры игры: конвейеры моделей те же,
+//! прогретые (`prewarm`).
 
 use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
@@ -118,15 +120,31 @@ fn stage(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut fallback: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+    mut staged_kinds: Local<u8>,
 ) {
-    let want = wanted(state.get(), &stats);
-    if !want {
-        for entity in &staged {
-            commands.entity(entity).despawn();
-        }
+    if !state.is_changed() && !stats.is_changed() {
         return;
     }
-    if !staged.is_empty() {
+    // Типы со столбцом в таблице: бит `i` — тип `i`. Портрет без столбца рисовался бы впустую.
+    let want = wanted(state.get(), &stats);
+    let mut kinds = if want {
+        (0..KILL_KINDS).filter(|&kind| crate::stats_table::kind_shown(&stats, kind)).fold(0u8, |m, k| m | 1 << k)
+    } else {
+        0
+    };
+    // Таблица уже нарисована: её портреты остаются, даже если счёт потом пришёл другой.
+    if want && !staged.is_empty() {
+        kinds |= *staged_kinds;
+    }
+    if !staged.is_empty() && kinds == *staged_kinds {
+        return;
+    }
+    // Счёт после открытия экрана мог измениться (итог от хоста): сцена ставится заново.
+    for entity in &staged {
+        commands.entity(entity).despawn();
+    }
+    *staged_kinds = kinds;
+    if kinds == 0 {
         return;
     }
     let layer = RenderLayers::layer(LAYER);
@@ -185,7 +203,7 @@ fn stage(
             )
         })
         .clone();
-    for kind in 0..KILL_KINDS {
+    for kind in (0..KILL_KINDS).filter(|kind| kinds & 1 << kind != 0) {
         let at = STAGE + Vec3::X * kind as f32 * CELL_M;
         commands
             .spawn((

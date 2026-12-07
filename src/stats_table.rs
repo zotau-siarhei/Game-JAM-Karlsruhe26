@@ -42,6 +42,17 @@ fn percent(value: f32) -> String {
     format!("{:.0}%", value / crate::combat::ROVER_MAX_HEALTH * 100.0)
 }
 
+/// Есть ли в таблице столбец типа врага `kind`: его кто-то убил. Портреты (`portraits`) ставят
+/// модели только таких типов.
+pub fn kind_shown(stats: &PlayerStats, kind: usize) -> bool {
+    has_column(&stats.present().collect::<Vec<_>>(), kind)
+}
+
+fn has_column(lines: &[(u8, &PlayerLine)], kind: usize) -> bool {
+    // Проверка портретов: `SPACE_GUARD_ALL_KINDS=1` — столбцы всех типов врагов.
+    std::env::var("SPACE_GUARD_ALL_KINDS").is_ok() || lines.iter().any(|(_, line)| line.kills[kind] > 0)
+}
+
 /// Столбцы таблицы: убийства по типу — только тех типов, которых кто-то убил.
 fn columns(lines: &[(u8, &PlayerLine)]) -> Vec<Column> {
     let mut columns = vec![
@@ -58,10 +69,8 @@ fn columns(lines: &[(u8, &PlayerLine)]) -> Vec<Column> {
             lower_better: false,
         },
     ];
-    // Проверка портретов: `SPACE_GUARD_ALL_KINDS=1` — столбцы всех типов врагов.
-    let all = std::env::var("SPACE_GUARD_ALL_KINDS").is_ok();
     for kind in 0..KILL_KINDS {
-        if all || lines.iter().any(|(_, line)| line.kills[kind] > 0) {
+        if has_column(lines, kind) {
             columns.push(Column {
                 head: Head::Portrait(kind),
                 value: Box::new(move |l| f32::from(l.kills[kind])),
