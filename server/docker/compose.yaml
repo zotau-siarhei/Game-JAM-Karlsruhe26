@@ -1,0 +1,34 @@
+# Сервер Space Guard на VPS: служба комнат (UDP 5052) и ретранслятор iroh-relay (TCP 5051, UDP 5053) в одном контейнере.
+# Всё лежит в папке сервера на VPS: этот файл и .env.example приходят
+# из образа при каждом выпуске (release.sh deploy), образ в работе назван в compose.override.yaml (его пишет
+# release.sh, docker compose подмешивает его сам). Порты снаружи и пределы — в .env (см. .env.example).
+# Состояние — только data/: service.key (от него EndpointId, зашитый в игру), relay.pem/relay.key/root.pem,
+# google-clients.txt. Копия data/ восстанавливает сервер целиком.
+services:
+  server:
+    image: space-guard-server:unreleased
+    # Образ приходит только через release.sh load.
+    pull_policy: never
+    restart: unless-stopped
+    # Владелец папки (release.sh экспортирует SG_UID и SG_GID): он же владелец data/.
+    user: "${SG_UID:-1000}:${SG_GID:-1000}"
+    # Порты меняются в .env; другой порт HTTPS или службы надо вписать и в игру (src/net/server.rs).
+    ports:
+      - "${SG_HTTPS_PORT:-5051}:8443/tcp"
+      - "${SG_SERVICE_PORT:-5052}:7447/udp"
+      - "${SG_QUIC_PORT:-5053}:7842/udp"
+    volumes:
+      - ./data:/data
+    mem_limit: ${SG_MEM:-256m}
+    cpus: ${SG_CPUS:-1.0}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    # Журнал Docker без ротации забивает диск.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,6 +1,8 @@
 //! Где служба комнат и ретранслятор (`room-server`): ключ службы, её адрес и корень сертификата
-//! ретранслятора зашиты константами, поэтому подменить службу нельзя. Пока VPS нет, констант нет и
-//! экран мультиплеера пишет, что сервера в сборке нет.
+//! ретранслятора зашиты константами, поэтому подменить службу нельзя. Сервер — VPS 194.154.24.5 в Docker
+//! (`server/docker/`, выкладка — `scripts/deploy-docker.sh`). Сборка для другого сервера (своя сеть) —
+//! переменные `SPACE_GUARD_BUILD_SERVER`, `SPACE_GUARD_BUILD_RELAY`, `SPACE_GUARD_BUILD_RELAY_ROOT` при сборке:
+//! с первой из них константы VPS не берутся вовсе.
 //!
 //! Для отладки — флаги запуска или переменные (`profile::debug_value`: на компьютере `SPACE_GUARD_…`,
 //! на Android `debug.spaceguard.…`); флаг важнее переменной, переменная — константы:
@@ -20,12 +22,38 @@ use iroh::{EndpointAddr, EndpointId, RelayConfig, RelayUrl};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 
+/// Служба комнат на VPS: `EndpointId@IP:порт`. `EndpointId` — от `service.key` в `data/` сервера (копия —
+/// у владельца вне сервера): новый ключ — новая сборка игры.
+const VPS_SERVICE: &str = "be862c6869855d0c650934cb41cafc83266e96be8e01e2cfabcc66fa15d24c05@194.154.24.5:5052";
+/// Ретранслятор на VPS: HTTPS на 5051 (443 там занят), сертификат на IP, подписан корнем [`VPS_ROOT`].
+/// Порты 5051/tcp, 5052/udp и 5053/udp открыты владельцем у хостинга; внутри контейнера — 8443, 7447, 7842.
+const VPS_RELAY: &str = "https://194.154.24.5:5051";
+/// UDP-порт проверки адресов QUIC ретранслятора VPS.
+const VPS_RELAY_QUIC: u16 = 5053;
+/// Корень сертификата ретранслятора VPS (`root.pem` из `make-root`; `root.key` — только у владельца, вне
+/// репозитория), действует до 2056 года.
+const VPS_ROOT: &str = include_str!("relay-root.pem");
+
+/// Сервер, вшитый при сборке переменными; без `SPACE_GUARD_BUILD_SERVER` — VPS.
+const BUILD_SERVICE: Option<&str> = option_env!("SPACE_GUARD_BUILD_SERVER");
+const BUILD_RELAY: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY");
+const BUILD_RELAY_ROOT: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY_ROOT");
+
 /// Служба комнат этой сборки: `EndpointId@IP:порт`.
-pub const SERVICE: Option<&str> = option_env!("SPACE_GUARD_BUILD_SERVER");
+pub const SERVICE: Option<&str> = match BUILD_SERVICE {
+    Some(service) => Some(service),
+    None => Some(VPS_SERVICE),
+};
 /// Ретранслятор этой сборки (сертификат на IP, подписан своим корнем).
-pub const RELAY_URL: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY");
+pub const RELAY_URL: Option<&str> = match BUILD_SERVICE {
+    Some(_) => BUILD_RELAY,
+    None => Some(VPS_RELAY),
+};
 /// Корень сертификата ретранслятора (PEM).
-pub const RELAY_ROOT: Option<&str> = option_env!("SPACE_GUARD_BUILD_RELAY_ROOT");
+pub const RELAY_ROOT: Option<&str> = match BUILD_SERVICE {
+    Some(_) => BUILD_RELAY_ROOT,
+    None => Some(VPS_ROOT),
+};
 
 /// Служба комнат и ретранслятор этой сборки или из флагов отладки.
 #[derive(bevy::prelude::Resource, Debug, Clone)]
@@ -49,14 +77,18 @@ impl Server {
         let id = pick("server-id", "server.id");
         let relay = pick("relay", "relay");
         let root = pick("relay-root", "relay.root");
-        let relay_quic = pick("relay-quic", "relay.quic").and_then(|port| port.trim().parse().ok());
+        // Флаг важнее; у VPS порт проверки адресов QUIC не 7842.
+        let relay_quic = pick("relay-quic", "relay.quic")
+            .and_then(|port| port.trim().parse().ok())
+            .or(if address.is_none() && BUILD_SERVICE.is_none() { Some(VPS_RELAY_QUIC) } else { None });
         let (address, id, relay, root_pem) = match address {
+            // Отладочный сервер: ретранслятор VPS ему чужой — только из флагов или переменных сборки.
             Some(address) => {
                 let root_pem = match &root {
                     Some(path) => Some(std::fs::read(path).map_err(|error| format!("корень {path}: {error}"))?),
-                    None => RELAY_ROOT.map(|pem| pem.as_bytes().to_vec()),
+                    None => BUILD_RELAY_ROOT.map(|pem| pem.as_bytes().to_vec()),
                 };
-                (address, id, relay.or(RELAY_URL.map(str::to_string)), root_pem)
+                (address, id, relay.or(BUILD_RELAY.map(str::to_string)), root_pem)
             }
             None => match SERVICE {
                 Some(address) => (
@@ -144,5 +176,19 @@ mod tests {
         assert!(server.relay.is_none());
         let bad: Vec<String> = ["game".to_string(), "--server=127.0.0.1:1".to_string(), "--relay=https://127.0.0.1:8443".to_string()].into();
         assert!(Server::resolve(&bad).is_err(), "без ключа и корня — ошибка");
+    }
+
+    #[test]
+    fn без_флагов_vps() {
+        if BUILD_SERVICE.is_some() {
+            return;
+        }
+        let server = Server::resolve(&["game".to_string()]).unwrap().expect("VPS зашит");
+        assert_eq!(server.service.ip_addrs().next(), Some(&"194.154.24.5:5052".parse().unwrap()));
+        let (url, roots) = server.relay.as_ref().expect("ретранслятор VPS");
+        assert_eq!(url.to_string(), "https://194.154.24.5:5051/");
+        assert_eq!(server.relay_quic, Some(5053));
+        assert_eq!(roots.len(), 1);
+        assert!(server.relay_config().is_some());
     }
 }

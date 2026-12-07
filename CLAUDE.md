@@ -128,8 +128,17 @@
   `google-clients.txt`. Свой корень (`cargo run -- make-root ПАПКА`) хранить вне сервера и вне репозитория,
   сертификат на IP — `issue-cert IP --root ПАПКА --data ПАПКА`. Локально: `cargo run -- run --data /tmp/sg --service
   127.0.0.1:17447 --https 127.0.0.1:18443 --quic 127.0.0.1:17842` (клиент Google берётся из `google-auth.txt`), затем
-  `cargo run -- probe <EndpointId> 127.0.0.1:17447` — вход этого компьютера у службы и новая комната. Выкладка —
-  `scripts/deploy-server.sh root@IP [--certs ПАПКА] [--google-client ID] [--firewall]`, юнит
+  `cargo run -- probe <EndpointId> 127.0.0.1:17447` — вход этого компьютера у службы и новая комната. Боевой сервер —
+  VPS 194.154.24.5 в Docker (порты снаружи — 5051/tcp ретранслятор, 5052/udp служба, 5053/udp QUIC ретранслятора: их
+  владелец открыл у хостинга, 443 там занят): образ и настройки — `server/docker/` (`Dockerfile`, `compose.yaml`, `.env.example` с
+  портами), выкладка — `scripts/deploy-docker.sh
+  release|data|rollback|up|env|status|backup` с компьютера владельца: собирает образ из чистой копии коммита, шлёт по SSH
+  (пароль один раз на запуск), не поднявшийся образ откатывает. На VPS его команды выполняет `server/docker/release.sh`
+  (кладётся в папку сервера при каждом `release`). Оба скрипта в `.gitignore` (адрес и порт SSH, устройство VPS) и живут
+  только в основной копии; `release.sh` есть и на VPS в папке сервера. Потеряны — написать заново: `deploy-docker.sh` только
+  собирает образ и зовёт `release.sh` по SSH (`docker save | gzip` в `release.sh load`, затем `release.sh deploy ОБРАЗ`). Ключи VPS —
+  вне репозитория: `~/.config/space-guard/root` (корень) и `~/.config/space-guard/vps` (что лежит в `data/` сервера).
+  Без Docker — `scripts/deploy-server.sh root@IP [--certs ПАПКА] [--google-client ID] [--firewall]`, юнит
   `server/space-guard-server.service`. Тесты — `cd server && cargo test` (сетевые на 127.0.0.1).
   Закрытые ключи — ни один не в репозитории: `root.key` корня — только в папке `make-root` у владельца (вне
   сервера; с ним выпускаются новые сертификаты, его потеря — новый корень и новая сборка игры); `service.key` и
@@ -139,8 +148,9 @@
 - Игра через сервер — `src/rooms.rs` (`Room`, `RoomRequest`, `rooms::client`): по первому действию в «Мультиплеере»
   поднимается `NetLink` со своим ретранслятором, с него же — соединение со службой (`NetLink::connect_service`);
   после `RoomJoined` хост ждёт, клиент соединяется с хостом, оба в лобби (`net::lobby`: код, быстрая игра). Адрес
-  службы и ретранслятора — `src/net/server.rs`: вшивается при сборке переменными `SPACE_GUARD_BUILD_SERVER=EndpointId@IP:порт`,
-  `SPACE_GUARD_BUILD_RELAY=https://IP:порт`, `SPACE_GUARD_BUILD_RELAY_ROOT="$(cat root.pem)"` (без них сервера в сборке нет; отладка — `--server=EndpointId@IP:порт
+  службы и ретранслятора — `src/net/server.rs`: зашит константами VPS (`EndpointId@194.154.24.5:5052`, `https://194.154.24.5:5051`, QUIC 5053,
+  корень — `src/net/relay-root.pem`); сборка для другого сервера — переменные `SPACE_GUARD_BUILD_SERVER=EndpointId@IP:порт`,
+  `SPACE_GUARD_BUILD_RELAY=https://IP:порт`, `SPACE_GUARD_BUILD_RELAY_ROOT="$(cat root.pem)"` (с первой константы VPS не берутся; отладка — `--server=EndpointId@IP:порт
   --relay=https://IP:порт --relay-root=root.pem [--relay-quic=порт]`). Выход в меню из лобби или забега — выход
   из сети и комнаты (`leave_on_menu`), вне меню — сообщение `rooms::LeaveNetwork`. Экран конца сетевого забега короткий
   («MISSION OVER», сравнение игроков, забег сам пишется в рекорды под ником); Enter («PLAY AGAIN») — снова в лобби той же

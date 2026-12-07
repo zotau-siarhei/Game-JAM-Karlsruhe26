@@ -8,3 +8,7 @@ assets/voice/raw/
 Folder.DotSettings.user
 # Клиент Google для входа в мультиплеер (src/google_auth.rs): секрет, у каждого компьютера свой.
 google-auth.txt
+# Выкладка сервера в Docker на VPS: scripts/deploy-docker.sh (адрес и порт SSH) и release.sh, который он кладёт на VPS;
+# живут только в основной копии.
+/scripts/deploy-docker.sh
+/server/docker/release.sh
