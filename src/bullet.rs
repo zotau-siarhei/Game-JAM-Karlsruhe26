@@ -27,6 +27,10 @@ pub const BULLET_RANGE: f32 = 45.0;
 /// Шаг проверки пути пули и прямой видимости, м.
 const STEP: f32 = 0.5;
 
+/// Больше стольких проб рельефа на отрезок не делается: дальний отрезок (прицел из сети, сбой
+/// координат) проверяется реже, а не останавливает кадр. Честные отрезки короче 500 м.
+const MAX_STEPS: usize = 1024;
+
 /// Насколько коллайдер выше своего радиуса по вертикали: пуля над холмом не задевает машину под ним.
 const HIT_HEIGHT: f32 = 1.5;
 
@@ -165,7 +169,7 @@ fn spawn_bullets(
 /// Где отрезок от `from` до `to` уходит под рельеф. `None` — путь свободен.
 pub fn terrain_hit(terrain: &Terrain, from: Vec3, to: Vec3) -> Option<Vec3> {
     let length = from.distance(to);
-    let steps = (length / STEP).ceil().max(1.0) as usize;
+    let steps = ((length / STEP).ceil().max(1.0) as usize).min(MAX_STEPS);
     (1..=steps)
         .map(|step| from.lerp(to, step as f32 / steps as f32))
         .find(|point| point.y < terrain.height_at(point.x, point.z))
@@ -189,7 +193,28 @@ fn segment_hits(from: Vec3, to: Vec3, center: Vec3, radius: f32) -> bool {
     Vec2::new(offset.x, offset.z).length() <= radius && offset.y.abs() <= radius + HIT_HEIGHT
 }
 
+/// Доля отрезка от `from` до `to`, на которой он входит в круг коллайдера в плане: 0 — начинается
+/// внутри. По ней из нескольких задетых за шаг целей выбирается первая на пути пули.
+fn entry_share(from: Vec3, to: Vec3, center: Vec3, radius: f32) -> f32 {
+    let along = (to - from).xz();
+    let start = (from - center).xz();
+    let c = start.length_squared() - radius * radius;
+    let a = along.length_squared();
+    if c <= 0.0 || a < 1e-8 {
+        return 0.0;
+    }
+    let b = start.dot(along);
+    let discriminant = b * b - a * c;
+    if discriminant < 0.0 {
+        return 1.0;
+    }
+    ((-b - discriminant.sqrt()) / a).clamp(0.0, 1.0)
+}
+
 /// Двигает пули. Пуля исчезает, когда попала в чужую машину, ушла в рельеф или пролетела дальность.
+///
+/// Цели собираются один раз за кадр в список: каждая пуля перебирает его, а не запрос.
+#[allow(clippy::too_many_arguments)]
 fn move_bullets(
     mut commands: Commands,
     time: Res<Time>,
@@ -201,14 +226,27 @@ fn move_bullets(
     obstacles: obstacles::NearObstacles,
     mut chips: ResMut<PendingChips>,
     mut debris: MessageWriter<SpawnDebris>,
+    mut alive: Local<Vec<(Entity, Vec3, f32, Team)>>,
 ) {
     let dt = time.delta_secs();
-    if dt <= 0.0 {
+    if dt <= 0.0 || bullets.is_empty() {
         return;
     }
+    alive.clear();
+    alive.extend(
+        targets
+            .iter()
+            .filter(|(.., health)| !health.is_dead())
+            .map(|(entity, transform, collider, team, _)| (entity, transform.translation(), collider.radius, *team)),
+    );
     for (entity, mut transform, mut bullet, shot_from) in &mut bullets {
         let from = transform.translation;
-        let step = (bullet.velocity * dt).clamp_length_max(bullet.remaining);
+        // Последний шаг — остаток дальности. Решение по полной длине шага: остаток, вычтенный из
+        // пересчитанной длины, из-за округления оставался крошечным, и пуля зависала на краю дальности.
+        let full = bullet.velocity * dt;
+        let travel = full.length();
+        let last = travel >= bullet.remaining;
+        let step = if last { full * (bullet.remaining / travel) } else { full };
         let mut to = from + step;
         let mut stop = false;
         let mut into_ground = false;
@@ -228,20 +266,19 @@ fn move_bullets(
             wall_hit = Some(wall);
         }
 
-        let hit = targets
+        let hit = alive
             .iter()
-            .filter(|(_, _, _, team, health)| bullet.team.hostile_to(**team) && !health.is_dead())
+            .filter(|(_, _, _, team)| bullet.team.hostile_to(*team))
             // Враги ранят друг друга, но пуля, вылетевшая из корпуса стрелка, его не задевает.
-            .filter(|(_, target, collider, team, _)| {
-                !shot_from.is_some_and(|o| spared_ally(bullet.team, **team, o.0, target.translation(), collider.radius))
+            .filter(|(_, center, radius, team)| {
+                !shot_from.is_some_and(|o| spared_ally(bullet.team, *team, o.0, *center, *radius))
             })
-            .filter(|(_, target, collider, _, _)| segment_hits(from, to, target.translation(), collider.radius))
+            .filter(|(_, center, radius, _)| segment_hits(from, to, *center, *radius))
+            // Первая на пути — та, в чей коллайдер пуля вошла раньше, а не та, чей центр ближе.
             .min_by(|left, right| {
-                let left = left.1.translation().distance_squared(from);
-                let right = right.1.translation().distance_squared(from);
-                left.total_cmp(&right)
+                entry_share(from, to, left.1, left.2).total_cmp(&entry_share(from, to, right.1, right.2))
             });
-        if let Some((target, _, _, _, _)) = hit {
+        if let Some(&(target, ..)) = hit {
             damage.write(Damage {
                 target,
                 amount: bullet.damage,
@@ -292,8 +329,8 @@ fn move_bullets(
             ));
         }
 
-        bullet.remaining -= step.length();
-        if stop || bullet.remaining <= 0.0 {
+        bullet.remaining -= travel;
+        if stop || last {
             commands.entity(entity).despawn();
         } else {
             transform.translation = to;
@@ -392,6 +429,25 @@ mod tests {
         assert!(!segment_hits(Vec3::new(0.0, 8.0, 0.0), Vec3::new(20.0, 8.0, 0.0), center, 1.2));
     }
 
+    #[test]
+    fn first_entered_collider_wins_over_nearer_centre() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0));
+        // Большой коллайдер начинается раньше, хотя его центр дальше малого.
+        let big = entry_share(from, to, Vec3::new(7.0, 0.0, 0.0), 4.0);
+        let small = entry_share(from, to, Vec3::new(5.0, 0.0, 0.5), 0.6);
+        assert!(big < small, "{big} {small}");
+        assert_eq!(entry_share(from, to, Vec3::new(0.5, 0.0, 0.0), 1.0), 0.0);
+    }
+
+    #[test]
+    fn long_segment_is_checked_with_limited_probes() {
+        let terrain = Terrain::new(3);
+        let from = Vec3::new(0.0, 500.0, 0.0);
+        // Отрезок в тысячи километров не перебирается шагами по полметра: проверка заканчивается.
+        let _ = terrain_hit(&terrain, from, Vec3::new(1.0e7, 500.0, 0.0));
+        let _ = terrain_hit(&terrain, from, Vec3::new(f32::INFINITY, 500.0, 0.0));
+    }
+
     fn app_with_bullets() -> (App, Entity) {
         let mut app = App::new();
         let terrain = Terrain::new(5);
@@ -449,6 +505,22 @@ mod tests {
         };
         let entity = fly(&mut app, bullet, origin);
         assert_eq!(app.world().resource::<Taken>().0, vec![(target, 6.0)]);
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn bullet_with_tiny_range_left_disappears() {
+        let (mut app, _) = app_with_bullets();
+        let origin = Vec3::new(-30.0, 500.0, 0.0);
+        let bullet = Bullet {
+            velocity: Vec3::X * BULLET_SPEED,
+            remaining: 1.0e-30,
+            team: Team::Player,
+            damage: 6.0,
+            heavy: false,
+            by: None,
+        };
+        let entity = fly(&mut app, bullet, origin);
         assert!(app.world().get_entity(entity).is_err());
     }
 
