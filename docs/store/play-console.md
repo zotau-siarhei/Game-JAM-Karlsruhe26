@@ -88,6 +88,8 @@
   - Data encrypted in transit — **Yes** (HTTPS к Google, QUIC/TLS к серверу и между игроками).
   - Deletion — данные на сервере не хранятся после закрытия комнаты; на устройстве вход стирается выходом из
     аккаунта в «Мультиплеере» или удалением игры.
+  - Account creation — **OAuth** (вход Google; своих логинов и паролей нет). Delete account URL —
+    https://github.com/zotau-siarhei/Game-JAM-Karlsruhe26/blob/main/PRIVACY.md#deleting-your-data
 - **Content rating** — «Users can interact» — **Yes**: совместная игра до 4 игроков без чата; другие игроки
   видят только позывной (до 8 символов, игрок задаёт его сам). Передачи местоположения и покупок нет.
 - Карточка: теги — Shooter, Arcade, Action, **Multiplayer, Co-op**; последнюю строку описания «Fully offline…»
