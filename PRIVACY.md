@@ -27,8 +27,8 @@ multiplayer, and only after you choose it in the "Multiplayer" menu.
 - **Sign-in with Google.** Multiplayer needs a Google account. You sign in on Google's own page
   (google.com/device), on this or any other device; the game never sees your password. The game receives from
   Google your account identifier, name and e-mail address and a sign-in token, and keeps them, together with your
-  callsign, only on the device
-  (a file next to the settings, excluded from Android backup). Signing out or uninstalling the game deletes it.
+  callsign, only on the device (a file next to the settings, excluded from Android and iOS backups). Signing out or
+  uninstalling the game deletes it.
 - **Room server.** To create or join a room, the game sends a short-lived Google ID token to the game's room
   server. The server checks it with Google's public keys and identifies players only by the Google account
   identifier (`sub`); the name and e-mail address inside the token are not stored or logged. While you play, the
@@ -38,12 +38,12 @@ multiplayer, and only after you choose it in the "Multiplayer" menu.
 - **Relay.** If players cannot connect to each other directly, their traffic goes through the relay on the same
   server. The game traffic is end-to-end encrypted between the players; the relay forwards it and cannot read it.
   The relay only lets in signed-in players.
-- **Other players.** Players in your room see your callsign (up to eight letters or digits), your rover and what
-  happens in the run. By default the callsign is made from the first word of your Google name or e-mail address;
-  you can change it at any time in the "Multiplayer" menu (CHANGE CALLSIGN). To try a direct connection, the devices
-  in a room receive each other's network (IP) addresses through the rooms server, as in any online game — even if
-  the game then goes through the relay. Your full Google name and e-mail address are not sent to other players. The
-  callsign goes only to the players in your room, not to the room server.
+- **Other players.** Players in your room see your callsign (up to eight Latin letters or digits), your rover and
+  what happens in the run. By default the callsign is the first word of your Google account name (or "PILOT"); you
+  can change it in the "Multiplayer" menu (CHANGE CALLSIGN). To try a direct connection, the devices in a room
+  receive each other's network (IP) addresses through the rooms server, as in any online game — even if the game
+  then goes through the relay. Apart from the default callsign, your Google name and your e-mail address are not
+  sent to other players. The callsign goes only to the players in your room, not to the room server.
 - **No data is sold or used for advertising.** Nothing is shared with third parties except Google for sign-in.
 
 ## Deleting your data
@@ -93,8 +93,8 @@ Space Guard не собирает, не передаёт и не продаёт 
 
 - **Вход через Google.** Для мультиплеера нужен аккаунт Google. Вход идёт на странице самого Google
   (google.com/device), на этом или любом другом устройстве; пароль игра не видит. От Google игра получает
-  идентификатор аккаунта, имя, адрес почты и токен входа и хранит их вместе с позывным только на устройстве (файл рядом с
-  настройками, в резервную копию Android не входит). Выход из аккаунта или удаление игры стирают его.
+  идентификатор аккаунта, имя, адрес почты и токен входа и хранит их вместе с позывным только на устройстве (файл
+  рядом с настройками, в резервные копии Android и iOS он не входит). Выход из аккаунта или удаление игры стирают его.
 - **Сервер комнат.** Чтобы создать комнату или войти в неё, игра отправляет серверу комнат короткоживущий токен
   Google (ID token). Сервер проверяет его открытыми ключами Google и различает игроков только по идентификатору
   аккаунта Google (`sub`); имя и почту из токена он не хранит и не пишет в журнал. Пока идёт игра, сервер знает
@@ -104,12 +104,12 @@ Space Guard не собирает, не передаёт и не продаёт 
 - **Ретранслятор.** Если игроки не могут соединиться напрямую, их трафик идёт через ретранслятор на том же
   сервере. Трафик игры зашифрован между самими игроками: ретранслятор пересылает его и прочитать не может. Пускает
   он только вошедших игроков.
-- **Другие игроки.** Игроки в комнате видят ваш позывной (до восьми букв или цифр), луноход и ход забега. По
-  умолчанию позывной берётся из первого слова имени аккаунта Google или адреса почты; сменить его можно в любой
-  момент в меню «Мультиплеер» (CHANGE CALLSIGN). Чтобы попробовать прямое соединение, устройства в комнате получают
-  через сервер комнат сетевые (IP) адреса друг друга, как в любой сетевой игре, — даже если потом игра идёт через
-  ретранслятор. Полное имя и почта вашего аккаунта Google другим игрокам не отправляются. Позывной получают только
-  игроки вашей комнаты, сервер комнат его не получает.
+- **Другие игроки.** Игроки в комнате видят ваш позывной (до восьми латинских букв или цифр), луноход и ход
+  забега. По умолчанию позывной — первое слово имени вашего аккаунта Google (или «PILOT»); сменить его можно в меню
+  «Мультиплеер» (CHANGE CALLSIGN). Чтобы попробовать прямое соединение, устройства в комнате получают через сервер
+  комнат сетевые (IP) адреса друг друга, как в любой сетевой игре, — даже если потом игра идёт через ретранслятор.
+  Кроме позывного по умолчанию, имя и почта вашего аккаунта Google другим игрокам не отправляются. Позывной
+  получают только игроки вашей комнаты, сервер комнат его не получает.
 - **Данные не продаются и не используются для рекламы.** Третьим лицам ничего не передаётся, кроме Google для входа.
 
 ## Удаление данных

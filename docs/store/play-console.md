@@ -83,16 +83,20 @@
     functionality, Account management; optional (одиночная игра без него); на сервере только пока открыта комната.
   - Personal info → **Name**, **Email address**: лежат в ID token, который уходит серверу; сервер их не хранит и
     не пишет в журнал — collected, **processed ephemerally**, not shared; purpose — Account management; optional.
+    Первое слово имени (латиницей, до 8 знаков) по умолчанию становится позывным, его видят игроки комнаты; почта
+    в позывной не идёт. Игрок меняет позывной до входа в комнату — это передача по его действию, «shared» не
+    требует; если владелец сочтёт иначе — отметить Name как shared (App functionality).
   - Остальные типы (местоположение, контакты, файлы, сообщения, история, идентификаторы устройства) — нет.
     Сетевой адрес соединения служба держит в памяти, пока игрок в комнате, в журнал он не попадает.
   - Data encrypted in transit — **Yes** (HTTPS к Google, QUIC/TLS к серверу и между игроками).
   - Deletion — данные на сервере не хранятся после закрытия комнаты; на устройстве вход стирается выходом из
-    аккаунта в «Мультиплеере» или удалением игры.
+    аккаунта в «Мультиплеере» или удалением игры (файл входа не входит в резервные копии Android и iOS).
   - Account creation — **OAuth** (вход Google; своих логинов и паролей нет). Delete account URL —
     https://github.com/zotau-siarhei/Game-JAM-Karlsruhe26/blob/main/PRIVACY.md#deleting-your-data
 - **Content rating** — анкета IARC прежняя. «Miscellaneous → Does the game natively allow users to interact or exchange
   content … through voice communication, text, or sharing images or audio?» — **No**: совместная игра до 4 игроков
-  без чата, голоса и обмена картинками; другие игроки видят только позывной (до 8 латинских букв и цифр).
+  без чата, голоса и обмена картинками; другие игроки видят только позывной (до 8 латинских букв и цифр; по умолчанию —
+  первое слово имени аккаунта Google, игрок может сменить).
   Передачи местоположения и покупок нет.
 - Карточка: теги — Shooter, Arcade, Action, **Multiplayer, Co-op**; последнюю строку описания «Fully offline…»
   заменить на «Single player works fully offline. Co-op multiplayer for up to 4 players needs a Google account.

@@ -34,6 +34,8 @@ const EXPIRED: &str = "THE CODE HAS EXPIRED";
 const DECLINED: &str = "SIGN-IN WAS DECLINED";
 const BAD_REPLY: &str = "UNEXPECTED REPLY FROM GOOGLE";
 const SIGN_IN_EXPIRED: &str = "GOOGLE SIGN-IN EXPIRED - SIGN IN AGAIN";
+const NOT_SAVED: &str = "COULD NOT SAVE THE SIGN-IN ON THIS DEVICE";
+const NOT_DELETED: &str = "COULD NOT DELETE THE SIGN-IN FROM THIS DEVICE";
 
 /// Плагин входа через Google.
 pub struct GoogleAuthPlugin;
@@ -73,10 +75,11 @@ pub fn clean_callsign(text: &str) -> String {
         .collect()
 }
 
-/// Ник по умолчанию: первое слово имени аккаунта, иначе почты до «@», иначе «PILOT».
-pub fn default_callsign(name: &str, email: &str) -> String {
-    let first = |text: &str| clean_callsign(text.split(|c: char| c.is_whitespace() || c == '@' || c == '.').next().unwrap_or(""));
-    [first(name), first(email)].into_iter().find(|nick| !nick.is_empty()).unwrap_or_else(|| "PILOT".into())
+/// Ник по умолчанию: первое слово имени аккаунта, иначе «PILOT». Почта не берётся: ник видят
+/// напарники, а начало адреса почты часто и есть сам адрес.
+pub fn default_callsign(name: &str) -> String {
+    let first = clean_callsign(name.split(char::is_whitespace).next().unwrap_or(""));
+    if first.is_empty() { "PILOT".into() } else { first }
 }
 
 /// Ник для сетевой игры: вошедшего — его позывной, иначе (отладочные `--host`/`--join`) — `None`.
@@ -177,7 +180,7 @@ impl Stored {
             id: self.id.clone(),
             name: self.name.clone(),
             email: self.email.clone(),
-            callsign: if callsign.is_empty() { default_callsign(&self.name, &self.email) } else { callsign },
+            callsign: if callsign.is_empty() { default_callsign(&self.name) } else { callsign },
         }
     }
 }
@@ -190,10 +193,19 @@ struct Worker {
 }
 
 impl Worker {
+    /// Отменяет поток и выбрасывает его ещё не показанный итог. Флаг ставится под замком слота, а поток
+    /// под тем же замком проверяет флаг, пишет файл и кладёт итог: значит, после этого вызова поток файл
+    /// уже не запишет. `true` — успел записать: в слоте лежал готовый вход.
+    fn stop(&self) -> bool {
+        let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.cancel.store(true, Ordering::Relaxed);
+        matches!(slot.take(), Some(SignIn::SignedIn(_)))
+    }
+
     /// Отменяет прежний поток и заводит новые слот и флаг: прежний пишет уже в свой, никому не нужный.
     #[cfg(not(target_arch = "wasm32"))]
     fn renew(&mut self) -> (Arc<AtomicBool>, Arc<Mutex<Option<SignIn>>>) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.stop();
         self.cancel = Arc::new(AtomicBool::new(false));
         self.slot = Arc::new(Mutex::new(None));
         (self.cancel.clone(), self.slot.clone())
@@ -269,7 +281,9 @@ fn load() -> Option<Stored> {
     serde_json::from_str::<Stored>(&json).ok().filter(|stored| !stored.id.is_empty())
 }
 
-/// Записывает файл через временный; на Unix читать его может только владелец.
+/// Записывает файл атомарно: во временный рядом, затем заменой. Временный создаётся заново (`create_new`:
+/// оставшийся файл или ссылка с тем же именем не подхватываются вместе со своими правами), на Unix сразу
+/// с правами 0600 — токен обновления читает только владелец. На iOS файл исключается из резервной копии.
 fn save(stored: &Stored) -> std::io::Result<()> {
     use std::io::Write;
     let path = account_path().ok_or_else(|| std::io::Error::other("нет каталога данных"))?;
@@ -278,20 +292,83 @@ fn save(stored: &Stored) -> std::io::Result<()> {
     }
     let temporary = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(stored)?;
+    // Остаток прерванной записи: писать в него нельзя, только убрать.
+    if let Err(error) = std::fs::remove_file(&temporary)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&temporary)?.write_all(json.as_bytes())?;
-    std::fs::rename(&temporary, &path)
+    let written = options
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written?;
+    #[cfg(target_os = "ios")]
+    if !ios_backup::exclude(&path) {
+        warn!("Вход Google: {FILE_NAME} не исключён из резервной копии");
+    }
+    Ok(())
 }
 
 /// Выход на этом устройстве: файл стирается. Токен у Google не отзывается — отзыв снимает доступ игры к
 /// аккаунту целиком, и игрок вышел бы и на других своих устройствах. Отозвать совсем — в настройках
 /// аккаунта Google («Сторонние приложения»).
-fn sign_out() {
-    if let Some(path) = account_path() {
-        let _ = std::fs::remove_file(path);
+fn sign_out() -> std::io::Result<()> {
+    let Some(path) = account_path() else { return Ok(()) };
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Стирает вход с диска. Не вышло — экран говорит об этом: иначе после перезапуска игрок снова вошёл бы.
+fn forget(state: &mut SignIn) {
+    *state = match sign_out() {
+        Ok(()) => signed_out(),
+        Err(error) => {
+            warn!("Вход Google: {FILE_NAME} не стёрт: {error}");
+            SignIn::Failed(NOT_DELETED.into())
+        }
+    };
+}
+
+/// iOS: `account.json` лежит в `Library/Application Support` песочницы, а её берёт резервная копия
+/// iCloud и компьютера. Токен обновления в копию не идёт (`NSURLIsExcludedFromBackupKey`): после
+/// восстановления на другом устройстве игрок входит заново. Метка стоит на самом файле, а запись идёт
+/// заменой файла, поэтому ставится после каждой записи.
+#[cfg(target_os = "ios")]
+mod ios_backup {
+    use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSNumber, NSString};
+
+    /// `true` — метка поставлена.
+    pub fn exclude(path: &std::path::Path) -> bool {
+        let Some(text) = path.to_str() else { return false };
+        autoreleasepool(|_| {
+            let path = NSString::from_str(text);
+            // Значение ключа ресурса NSURL совпадает с его именем.
+            let key = NSString::from_str("NSURLIsExcludedFromBackupKey");
+            let yes = NSNumber::new_bool(true);
+            // SAFETY: `+[NSURL fileURLWithPath:]` со строкой и `-[NSURL setResourceValue:forKey:error:]` с числом
+            // и строкой-ключом; вместо указателя на ошибку — NULL, это допускается.
+            unsafe {
+                let url: Option<Retained<AnyObject>> = msg_send![objc2::class!(NSURL), fileURLWithPath: &*path];
+                let Some(url) = url else { return false };
+                msg_send![&*url, setResourceValue: &*yes, forKey: &*key, error: std::ptr::null_mut::<*mut AnyObject>()]
+            }
+        })
     }
 }
 
@@ -307,20 +384,21 @@ fn handle_requests(
             AuthRequest::SignIn => start(&mut state, &mut worker),
             AuthRequest::OpenPage => {
                 if let SignIn::Waiting { code, url, .. } = &*state {
-                    copy_text(code);
+                    copy_in_background(code.clone());
                     page.0 = Some(url.clone());
                 }
             }
             AuthRequest::Cancel => {
-                worker.cancel.store(true, Ordering::Relaxed);
-                if state.in_progress() {
+                // Поток успел записать вход, пока игрок отменял: отмена важнее — запись стирается.
+                if worker.stop() {
+                    forget(&mut state);
+                } else if state.in_progress() {
                     *state = signed_out();
                 }
             }
             AuthRequest::SignOut => {
-                worker.cancel.store(true, Ordering::Relaxed);
-                sign_out();
-                *state = signed_out();
+                worker.stop();
+                forget(&mut state);
             }
             AuthRequest::Check => check(&state, &mut worker),
             AuthRequest::Rejected => {
@@ -411,7 +489,8 @@ fn check(state: &SignIn, worker: &mut Worker) {
 
 /// Переносит новое состояние из потока входа в ресурс; код только что показан — открыть страницу.
 fn pump(worker: Res<Worker>, mut state: ResMut<SignIn>, mut page: ResMut<PageToOpen>) {
-    let next = worker.slot.lock().ok().and_then(|mut slot| slot.take());
+    // Без ожидания: поток держит замок, пока пишет файл, — тогда итог заберём в следующем кадре.
+    let next = worker.slot.try_lock().ok().and_then(|mut slot| slot.take());
     if let Some(next) = next {
         if let SignIn::Waiting { url, .. } = &next
             && !matches!(*state, SignIn::Waiting { .. })
@@ -507,7 +586,7 @@ fn account_from_id_token(token: &str) -> Option<Account> {
     let (name, email) = (text("name"), text("email"));
     (!id.is_empty()).then(|| Account {
         id,
-        callsign: default_callsign(&name, &email),
+        callsign: default_callsign(&name),
         name,
         email,
     })
@@ -556,6 +635,16 @@ pub(crate) fn copy_text(text: &str) -> bool {
     }
 }
 
+/// Копирует текст в буфер обмена в своём потоке: системная утилита может и зависнуть, а кадр ждать не должен.
+fn copy_in_background(text: String) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(error) = std::thread::Builder::new().name("clipboard".into()).spawn(move || copy_text(&text)) {
+        warn!("Вход Google: буфер обмена: {error}");
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = text;
+}
+
 /// Открывает адрес в браузере. На iOS и в браузере — ничего: адрес виден на экране.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn open_url(url: &str) {
@@ -573,6 +662,9 @@ mod desktop {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use bevy::platform::time::Instant;
 
     /// Файл клиента Google для разработки и отладки: в `.gitignore`, у каждого компьютера свой.
     const CLIENT_FILE: &str = "google-auth.txt";
@@ -619,8 +711,11 @@ mod desktop {
             .collect()
     }
 
-    /// Передаёт текст команде на вход; `true` — команда нашлась и завершилась успешно.
+    /// Передаёт текст команде на вход; `true` — команда нашлась и завершилась успешно. Утилиты буфера
+    /// отвечают сразу (`wl-copy`, `xclip` сами уходят в фон); зависшую — сервер Wayland не отвечает —
+    /// не ждём дольше 2 с.
     fn pipe_to(program: &str, args: &[&str], text: &str) -> bool {
+        const PIPE_WAIT: Duration = Duration::from_secs(2);
         let Ok(mut child) = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -630,8 +725,21 @@ mod desktop {
         else {
             return false;
         };
+        // Короткий код целиком помещается в канал: запись не ждёт команду, а закрытие канала — конец ввода.
         let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        child.wait().is_ok_and(|status| status.success()) && written
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success() && written,
+                Ok(None) if started.elapsed() < PIPE_WAIT => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bevy::log::warn!("Вход Google: {program} не ответил, код не скопирован");
+                    return false;
+                }
+            }
+        }
     }
 
     pub fn copy_text(text: &str) -> bool {
@@ -686,89 +794,140 @@ mod net {
     use bevy::platform::time::Instant;
     use serde_json::Value;
 
-    use super::{Account, BAD_REPLY, Client, DECLINED, EXPIRED, NO_CONNECTION, SignIn, Stored, TokenError};
+    use super::{BAD_REPLY, Client, DECLINED, EXPIRED, NO_CONNECTION, NOT_SAVED, SignIn, Stored, TokenError};
 
     const DEVICE_URL: &str = "https://oauth2.googleapis.com/device/code";
     const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
     const SCOPE: &str = "openid email profile";
     const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+    /// Пределы чисел из ответа Google, с: срок кода (Google даёт 1800) и шаг опроса (Google даёт 5).
+    const EXPIRES_MAX: u64 = 1800;
+    const INTERVAL_MAX: u64 = 60;
 
-    /// Клиент HTTP: ответы 4xx — не ошибка, в их JSON причина.
+    /// Клиент HTTP: ответы 4xx — не ошибка, в их JSON причина. Только HTTPS и без перенаправлений:
+    /// ответ берётся лишь от самого адреса Google.
     fn agent() -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))
             .http_status_as_error(false)
+            .https_only(true)
+            .max_redirects(0)
             .build()
             .into()
     }
 
-    /// POST формой; код ответа и JSON.
+    /// POST формой; код ответа и JSON. В тексте ошибки нет тела ответа: в нём могут быть коды и токены.
     fn post(agent: &ureq::Agent, url: &str, form: &[(&str, &str)]) -> Result<(u16, Value), String> {
         let mut response = agent
             .post(url)
             .send_form(form.iter().copied())
             .map_err(|error| error.to_string())?;
         let status = response.status().as_u16();
-        let body = response.body_mut().read_to_string().map_err(|error| error.to_string())?;
-        let json = serde_json::from_str(&body).map_err(|error| format!("{error}: {body}"))?;
+        let body = response.body_mut().read_to_string().map_err(|error| format!("HTTP {status}: {error}"))?;
+        let json = serde_json::from_str(&body).map_err(|_| format!("HTTP {status}: ответ не JSON"))?;
         Ok((status, json))
+    }
+
+    /// Код ошибки Google (`invalid_grant`, `slow_down`…) для журнала и экрана: только `a-z` и `_`, не
+    /// длиннее 40 знаков, иначе «?»; нет поля — пусто. Остальное тело ответа в журнал не идёт.
+    pub(super) fn error_name(reply: &Value) -> &str {
+        match reply["error"].as_str() {
+            Some(name) if name.len() <= 40 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_') => name,
+            Some(_) => "?",
+            None => "",
+        }
     }
 
     /// Строка для экрана по ошибке Google.
     fn google_error(reply: &Value) -> String {
         let description = reply["error_description"].as_str().unwrap_or_default();
-        match reply["error"].as_str().unwrap_or_default() {
+        match error_name(reply) {
             // Код устройства Google выдаёт только клиенту «TVs and Limited Input devices».
             "invalid_client" if description.contains("client type") => "WRONG GOOGLE CLIENT TYPE: NEED \"TVS AND LIMITED INPUT\"".into(),
             "invalid_client" | "unauthorized_client" => "GOOGLE REJECTED THIS BUILD'S CLIENT".into(),
-            "" => BAD_REPLY.into(),
+            "" | "?" => BAD_REPLY.into(),
             other => format!("GOOGLE ERROR: {}", other.to_uppercase()),
         }
     }
 
-    /// Весь вход; пишет состояния в `slot`, пока вход не отменён.
+    /// Страница подтверждения из ответа открывается в браузере сама, поэтому — только Google по HTTPS.
+    pub(super) fn google_page(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else { return false };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let plain = !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-');
+        plain && (host == "google.com" || host.ends_with(".google.com"))
+    }
+
+    /// Код для игрока: короткий, буквы, цифры и дефис — его показывает экран.
+    fn plain_code(code: &str) -> bool {
+        (1..=20).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }
+
+    /// Весь вход; пишет состояния в `slot`, пока вход не отменён. Флаг отмены проверяется под замком
+    /// слота: [`super::Worker::stop`] ставит его под тем же замком.
     pub fn sign_in(client: &Client, cancel: &AtomicBool, slot: &Arc<Mutex<Option<SignIn>>>) {
         let send = |state: SignIn| {
-            if !cancel.load(Ordering::Relaxed)
-                && let Ok(mut slot) = slot.lock()
+            if let Ok(mut slot) = slot.lock()
+                && !cancel.load(Ordering::Relaxed)
             {
                 *slot = Some(state);
             }
         };
         match run(client, cancel, &send) {
-            Ok(Some(account)) => send(SignIn::SignedIn(account)),
+            Ok(Some(stored)) => {
+                // Файл пишется под замком: отмена или выход, нажатые сейчас, дождутся записи и сотрут её.
+                let Ok(mut slot) = slot.lock() else { return };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                *slot = Some(match super::save(&stored) {
+                    Ok(()) => {
+                        info!("Вход Google: вход подтверждён и записан");
+                        SignIn::SignedIn(stored.account())
+                    }
+                    Err(error) => {
+                        // Без записанного токена служба комнат входа не примет: «вошёл» на экране был бы неправдой.
+                        warn!("Вход Google: {} не записан: {error}", super::FILE_NAME);
+                        SignIn::Failed(NOT_SAVED.into())
+                    }
+                });
+            }
             Ok(None) => {}
             Err(message) => send(SignIn::Failed(message)),
         }
     }
 
-    /// Код устройства, показ и опрос. `Ok(None)` — вход отменён.
-    fn run(client: &Client, cancel: &AtomicBool, send: &dyn Fn(SignIn)) -> Result<Option<Account>, String> {
+    /// Код устройства, показ и опрос. `Ok(None)` — вход отменён, `Ok(Some)` — что записать в файл.
+    fn run(client: &Client, cancel: &AtomicBool, send: &dyn Fn(SignIn)) -> Result<Option<Stored>, String> {
         let agent = agent();
         let (status, code) = post(&agent, DEVICE_URL, &[("client_id", &client.id), ("scope", SCOPE)]).map_err(|error| {
             warn!("Вход Google: код не получен: {error}");
             NO_CONNECTION.to_string()
         })?;
         if status != 200 {
-            warn!("Вход Google: код не выдан ({status}): {code}");
+            warn!("Вход Google: код не выдан (HTTP {status}, {})", error_name(&code));
             return Err(google_error(&code));
         }
         let text = |name: &str| code[name].as_str().map(str::to_string);
         let (Some(device_code), Some(user_code), Some(url)) =
             (text("device_code"), text("user_code"), text("verification_url").or_else(|| text("verification_uri")))
         else {
-            warn!("Вход Google: в ответе нет кода: {code}");
+            warn!("Вход Google: в ответе нет кода или страницы");
             return Err(BAD_REPLY.into());
         };
-        let deadline = Instant::now() + Duration::from_secs(code["expires_in"].as_u64().unwrap_or(1800));
-        let mut interval = code["interval"].as_u64().unwrap_or(5).max(1);
+        if !google_page(&url) || !plain_code(&user_code) {
+            warn!("Вход Google: в ответе чужая страница или странный код");
+            return Err(BAD_REPLY.into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(code["expires_in"].as_u64().unwrap_or(EXPIRES_MAX).clamp(60, EXPIRES_MAX));
+        let mut interval = code["interval"].as_u64().unwrap_or(5).clamp(1, INTERVAL_MAX);
+        // Код на экран сразу, копия в буфер — следом: зависшая утилита буфера его не задержит.
+        send(SignIn::Waiting { code: user_code.clone(), url: url.clone(), copied: false });
         let copied = super::copy_text(&user_code);
-        info!("Вход Google: код {user_code}, ждём подтверждения на {url} (в буфере обмена: {copied})");
-        send(SignIn::Waiting {
-            code: user_code,
-            url,
-            copied,
-        });
+        info!("Вход Google: код показан, ждём подтверждения (в буфере обмена: {copied})");
+        if copied {
+            send(SignIn::Waiting { code: user_code, url, copied });
+        }
 
         let form = [
             ("client_id", client.id.as_str()),
@@ -777,7 +936,7 @@ mod net {
             ("grant_type", DEVICE_GRANT),
         ];
         loop {
-            let wake = Instant::now() + Duration::from_secs(interval);
+            let wake = (Instant::now() + Duration::from_secs(interval)).min(deadline);
             while Instant::now() < wake {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(None);
@@ -796,41 +955,47 @@ mod net {
                 }
             };
             if status == 200 {
-                info!("Вход Google: вход подтверждён");
                 return finish(&reply).map(Some);
             }
-            match reply["error"].as_str().unwrap_or_default() {
+            match error_name(&reply) {
                 "authorization_pending" => {}
-                "slow_down" => interval += 5,
+                "slow_down" => interval = (interval + 5).min(INTERVAL_MAX),
                 "access_denied" => return Err(DECLINED.into()),
                 "expired_token" => return Err(EXPIRED.into()),
-                _ => {
-                    warn!("Вход Google: отказ ({status}): {reply}");
+                other => {
+                    warn!("Вход Google: отказ (HTTP {status}, {other})");
                     return Err(google_error(&reply));
                 }
             }
         }
     }
 
-    /// Аккаунт из ответа с токенами; вход сохраняется в файл.
-    fn finish(reply: &Value) -> Result<Account, String> {
+    /// Что записать в файл по ответу с токенами. Без токена обновления вход бесполезен: служба комнат
+    /// получает `id_token` только по нему.
+    fn finish(reply: &Value) -> Result<Stored, String> {
         let account = reply["id_token"]
             .as_str()
             .and_then(super::account_from_id_token)
             .ok_or_else(|| BAD_REPLY.to_string())?;
-        // Тот же аккаунт входит снова — его ник сохраняется.
-        let kept = super::load().filter(|old| old.id == account.id).map(|old| old.callsign).unwrap_or_default();
-        let stored = Stored {
-            id: account.id.clone(),
-            name: account.name.clone(),
-            email: account.email.clone(),
-            refresh_token: reply["refresh_token"].as_str().unwrap_or_default().to_string(),
-            callsign: kept,
+        // Тот же аккаунт входит снова — его ник сохраняется, а токен обновления — если Google не дал нового.
+        let old = super::load().filter(|old| old.id == account.id);
+        let refresh_token = reply["refresh_token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(str::to_string)
+            .or_else(|| old.as_ref().map(|old| old.refresh_token.clone()))
+            .filter(|token| !token.is_empty());
+        let Some(refresh_token) = refresh_token else {
+            warn!("Вход Google: в ответе нет токена обновления");
+            return Err(BAD_REPLY.into());
         };
-        if let Err(error) = super::save(&stored) {
-            warn!("Вход Google: {} не записан: {error}", super::FILE_NAME);
-        }
-        Ok(stored.account())
+        Ok(Stored {
+            id: account.id,
+            name: account.name,
+            email: account.email,
+            refresh_token,
+            callsign: old.map(|old| old.callsign).unwrap_or_default(),
+        })
     }
 
     /// Свежий `id_token` по токену обновления. `invalid_grant` — вход отозван или истёк.
@@ -848,9 +1013,9 @@ mod net {
                 .map(str::to_string)
                 .ok_or_else(|| TokenError::Unavailable(BAD_REPLY.into()));
         }
-        match reply["error"].as_str() {
-            Some("invalid_grant") => Err(TokenError::SignInRequired),
-            _ => Err(TokenError::Unavailable(format!("{status}: {reply}"))),
+        match error_name(&reply) {
+            "invalid_grant" => Err(TokenError::SignInRequired),
+            other => Err(TokenError::Unavailable(format!("HTTP {status}, {other}"))),
         }
     }
 }
@@ -858,10 +1023,11 @@ mod net {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn сетевой_ник_по_умолчанию_из_имени_и_только_латиница_с_цифрами() {
-        assert_eq!(super::default_callsign("Ivan Tsarev", "ivan@example.com"), "IVAN");
-        assert_eq!(super::default_callsign("Иван", "ivan.t@example.com"), "IVAN");
-        assert_eq!(super::default_callsign("", ""), "PILOT");
+    fn сетевой_ник_по_умолчанию_из_имени_без_почты_и_только_латиница_с_цифрами() {
+        assert_eq!(super::default_callsign("Ivan Tsarev"), "IVAN");
+        // Ни кириллицы, ни почты в нике: напарники видят его, а почту игрок им не давал.
+        assert_eq!(super::default_callsign("Иван"), "PILOT");
+        assert_eq!(super::default_callsign(""), "PILOT");
         assert_eq!(super::clean_callsign("sky-pilot 2000"), "SKYPILOT");
         assert_eq!(super::clean_callsign("ab"), "AB");
     }
@@ -887,6 +1053,27 @@ mod tests {
         assert!(account_from_id_token("без точек").is_none());
         // Без sub идентификатора нет.
         assert!(account_from_id_token("a.eyJuYW1lIjoieCJ9.b").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn страница_входа_только_google_по_https() {
+        assert!(net::google_page("https://www.google.com/device"));
+        assert!(net::google_page("https://google.com/device?x=1"));
+        assert!(!net::google_page("http://www.google.com/device"));
+        assert!(!net::google_page("https://google.com.example.org/device"));
+        assert!(!net::google_page("https://user@google.com/device"));
+        assert!(!net::google_page("https://www.google.com:8443/device"));
+        assert!(!net::google_page("https://notgoogle.com/device"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn в_журнал_только_код_ошибки_google() {
+        let reply = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert_eq!(net::error_name(&reply(r#"{"error":"invalid_grant","error_description":"Bad"}"#)), "invalid_grant");
+        assert_eq!(net::error_name(&reply(r#"{"error":"1//0gTOKEN-like"}"#)), "?");
+        assert_eq!(net::error_name(&reply(r#"{"access_token":"x"}"#)), "");
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
