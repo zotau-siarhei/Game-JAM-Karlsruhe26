@@ -383,6 +383,8 @@ fn cut_models(
     if pieces.sets.len() == CUT.len() || *frame % SEARCH_EVERY != 0 {
         return;
     }
+    // Загруженные, но ещё не нарезанные модели и их самые крупные сетки.
+    let mut wanted: Vec<(&'static str, usize, Transform, Handle<Mesh>)> = Vec::new();
     for (id, count) in CUT {
         if pieces.sets.contains_key(id) {
             continue;
@@ -403,25 +405,33 @@ fn cut_models(
         else {
             continue;
         };
-        let Some(material) = shown.iter().find(|(m, _)| m.0 == primitive.mesh).map(|(_, m)| m.0.clone()) else {
-            // Сцена модели ещё не появилась в мире.
-            continue;
-        };
-        // Копия сетки уходит в фоновую задачу; без данных в памяти игры резать нечего.
-        let source = meshes.get(&primitive.mesh).map(|mesh| mesh.clone());
-        let task = bevy::tasks::AsyncComputeTaskPool::get()
-            .spawn(async move { source.and_then(|mesh| cut_mesh(&mesh, count)) });
-        *pending = Some(PendingCut {
-            id,
-            mesh: primitive.mesh.id(),
-            material,
-            entry,
-            started: bevy::platform::time::Instant::now(),
-            task,
-        });
-        // Одна модель за раз.
+        wanted.push((id, count, entry, primitive.mesh.clone()));
+    }
+    if wanted.is_empty() {
         return;
     }
+    // Меши мира обходятся один раз на все модели: модели, которых в забеге нет (босс), иначе
+    // каждые несколько кадров перебирали тысячи мешей каждая.
+    let by_id: HashMap<AssetId<Mesh>, usize> = wanted.iter().enumerate().map(|(i, w)| (w.3.id(), i)).collect();
+    let Some((index, material)) =
+        shown.iter().find_map(|(m, material)| by_id.get(&m.0.id()).map(|&i| (i, material.0.clone())))
+    else {
+        // Сцены моделей ещё не появились в мире.
+        return;
+    };
+    let (id, count, entry, mesh) = wanted.swap_remove(index);
+    // Копия сетки уходит в фоновую задачу; без данных в памяти игры резать нечего.
+    let source = meshes.get(&mesh).map(|mesh| mesh.clone());
+    let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { source.and_then(|mesh| cut_mesh(&mesh, count)) });
+    // Одна модель за раз.
+    *pending = Some(PendingCut {
+        id,
+        mesh: mesh.id(),
+        material,
+        entry,
+        started: bevy::platform::time::Instant::now(),
+        task,
+    });
 }
 
 /// Нарезка: куски (сетка, центр, половина габаритов) и высота модели.

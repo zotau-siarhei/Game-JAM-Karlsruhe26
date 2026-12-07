@@ -379,7 +379,8 @@ fn apply_laser_shots(
     visible: Res<VisibleChunks>,
     mut hot: ResMut<HotEdges>,
     targets: Query<(Entity, &GlobalTransform, &Collider, &Team, &Health, Has<crate::enemy::HeavyTank>)>,
-    obstacles: Query<(Entity, &Obstacle), With<Health>>,
+    obstacles: crate::obstacles::NearObstacles,
+    breakable: Query<(), (With<Obstacle>, With<Health>)>,
     fx: Query<(), With<LaserFx>>,
     mut damage: MessageWriter<Damage>,
     mut changed: MessageWriter<TerrainChanged>,
@@ -424,7 +425,8 @@ fn apply_laser_shots(
                 }
             }
             let steps = (length / 0.5) as usize;
-            for (entity, obstacle) in &obstacles {
+            // Препятствия у луча — из сетки, а не все загруженные: в лесу их тысячи.
+            for (entity, obstacle) in obstacles.along(start, end).filter(|(entity, _)| breakable.contains(*entity)) {
                 let hit = (0..=steps).any(|s| {
                     let p = start.lerp(end, s as f32 / steps as f32);
                     p.y <= obstacle.top && obstacle.shape.contains(Vec2::new(p.x, p.z))

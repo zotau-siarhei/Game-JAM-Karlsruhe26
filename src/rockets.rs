@@ -81,6 +81,11 @@ const FLAME_RADIUS: f32 = 0.18;
 /// Начальный размер клуба: клубы реже, поэтому крупнее и сливаются в след.
 const PUFF_SIZE: f32 = 1.6;
 
+/// Сколько языков пламени термобарики может гореть сразу: у каждого свои искры и дым. Пятно сверх
+/// предела горит одним языком в центре, урон у него тот же. Очередь термобарики ставит по 8 пятен
+/// в секунду, по 15 языков на пятно — без предела это сотни огней.
+const MAX_THERMO_FLAMES: usize = 60;
+
 /// Подключает ракеты.
 pub struct RocketsPlugin;
 
@@ -97,7 +102,7 @@ impl Plugin for RocketsPlugin {
                     .after(rover::drive_rover)
                     .after(crate::player::InputWrite)
                     .in_set(GameSet::Input),
-                (launch_requested, fly_rockets, burn_fires).chain().in_set(GameSet::SimulationShared),
+                (launch_requested, fly_rockets, burn_fires, clear_burnt_flames).chain().in_set(GameSet::SimulationShared),
                 (show_locks, fade_puffs).in_set(GameSet::Presentation),
             ),
         );
@@ -540,6 +545,7 @@ fn fly_rockets(
     enemies: Query<(Entity, &GlobalTransform, &Health), With<Enemy>>,
     obstacles: crate::obstacles::NearObstacles,
     puffs: Query<(), With<Puff>>,
+    flames: Query<(), With<ThermoFlame>>,
     mut explosions: MessageWriter<Explosion>,
     role: Option<Res<crate::netplay::NetRole>>,
 ) {
@@ -550,6 +556,7 @@ fn fly_rockets(
     // У клиента сетевой игры ракета только летит: взрыв и огонь приходят от хоста.
     let authority = role.is_none_or(|role| role.authority());
     let mut puff_count = puffs.iter().count();
+    let mut flame_count = flames.iter().count();
     for (entity, mut transform, mut rocket, launched) in &mut rockets {
         let from = transform.translation;
         let mut velocity = rocket.velocity;
@@ -644,7 +651,7 @@ fn fly_rockets(
                 by: rocket.by,
             });
             if rocket.warhead.burn {
-                spawn_fire(&mut commands, &terrain, to, rocket.warhead.radius, team, rocket.by);
+                flame_count += spawn_fire(&mut commands, &terrain, to, rocket.warhead.radius, team, rocket.by, flame_count);
             }
             continue;
         }
@@ -697,8 +704,13 @@ fn fire_patch(radius: f32) -> Vec<(Vec2, f32)> {
     flames
 }
 
+/// Носитель языка пламени термобарики: удаляется, когда его огонь догорел.
+#[derive(Component)]
+struct ThermoFlame;
+
 /// Огонь на месте взрыва: сущность урона и пятно пламени модуля огня на весь круг урона,
-/// которое горит ровно столько, сколько ранит.
+/// которое горит ровно столько, сколько ранит. `flames` — сколько языков термобарики уже горит:
+/// сверх [`MAX_THERMO_FLAMES`] пятно получает один язык в центре. Возвращает, сколько языков поставлено.
 fn spawn_fire(
     commands: &mut Commands,
     terrain: &Terrain,
@@ -706,7 +718,8 @@ fn spawn_fire(
     blast_radius: f32,
     team: Team,
     by: Option<crate::player::Player>,
-) {
+    flames: usize,
+) -> usize {
     let radius = blast_radius * upgrades::FIRE_REACH;
     let ground = at.with_y(terrain.height_at(at.x, at.z));
     commands.spawn((
@@ -719,13 +732,27 @@ fn spawn_fire(
         RunScoped,
         Transform::from_translation(ground),
     ));
-    for (offset, size) in fire_patch(radius) {
+    let mut patch = fire_patch(radius);
+    if flames + patch.len() > MAX_THERMO_FLAMES {
+        patch.truncate(1);
+    }
+    for &(offset, size) in &patch {
         let p = ground + Vec3::new(offset.x, 0.0, offset.y);
         commands.spawn((
+            ThermoFlame,
             crate::fire::Fire::new(size, 0.9).for_seconds(upgrades::FIRE_SECONDS).then_smoke(4.0).alone(),
             RunScoped,
             Transform::from_translation(p.with_y(terrain.height_at(p.x, p.z) - 0.1)),
         ));
+    }
+    patch.len()
+}
+
+/// Догоревший язык термобарики удаляется: огонь снимает с носителя только `Fire`, а сам носитель
+/// оставался до конца забега — по 15 сущностей на каждое попадание.
+fn clear_burnt_flames(mut commands: Commands, burnt: Query<Entity, (With<ThermoFlame>, Without<crate::fire::Fire>)>) {
+    for entity in &burnt {
+        commands.entity(entity).despawn();
     }
 }
 
@@ -908,6 +935,29 @@ mod tests {
         let homing = Warhead::HOMING.radius * Warhead::HOMING.power;
         let mortar = crate::mortar::EXPLOSION_RADIUS * crate::mortar::EXPLOSION_POWER;
         assert!(rocket < homing && homing < mortar);
+    }
+
+    #[test]
+    fn языков_термобарики_не_больше_предела_и_догоревшие_удаляются() {
+        let mut app = App::new();
+        app.add_systems(Update, clear_burnt_flames);
+        let terrain = Terrain::new(3);
+        let radius = Warhead::THERMOBARIC.radius;
+        let mut commands = app.world_mut().commands();
+        let full = spawn_fire(&mut commands, &terrain, Vec3::ZERO, radius, Team::Player, None, 0);
+        let over = spawn_fire(&mut commands, &terrain, Vec3::ZERO, radius, Team::Player, None, MAX_THERMO_FLAMES);
+        app.world_mut().flush();
+        assert_eq!(full, fire_patch(radius * upgrades::FIRE_REACH).len());
+        assert_eq!(over, 1, "сверх предела — один язык");
+        let flames = |app: &mut App| app.world_mut().query_filtered::<(), With<ThermoFlame>>().iter(app.world()).count();
+        app.update();
+        assert_eq!(flames(&mut app), full + over, "горящие на месте");
+        let burning: Vec<Entity> = app.world_mut().query_filtered::<Entity, With<ThermoFlame>>().iter(app.world()).collect();
+        for entity in burning {
+            app.world_mut().entity_mut(entity).remove::<crate::fire::Fire>();
+        }
+        app.update();
+        assert_eq!(flames(&mut app), 0, "догоревшие удалены");
     }
 
     #[test]
