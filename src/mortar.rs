@@ -40,6 +40,10 @@ const MAX_FLIGHT_TIME: f32 = 4.0;
 /// Шаг проверки касания вдоль траектории, м: тоньше гребня холма.
 const HIT_STEP: f32 = 0.25;
 
+/// Шагов проверки касания не больше: 1 км пути. Путь честного выстрела короче (цель до 80 м), а
+/// цель из сети за краем мира иначе заняла бы кадр на миллиарды шагов.
+const MAX_HIT_STEPS: usize = 4096;
+
 /// Число шагов бинарного уточнения точки касания.
 const HIT_REFINE_STEPS: usize = 8;
 
@@ -111,7 +115,7 @@ pub fn first_hit(terrain: &Terrain, path: &Trajectory, from: f32, to: f32) -> Op
         p.y <= terrain.height_at(p.x, p.z)
     };
     let length = path.position(from).distance(path.position(to));
-    let steps = ((length / HIT_STEP).ceil() as usize).max(1);
+    let steps = ((length / HIT_STEP).ceil() as usize).clamp(1, MAX_HIT_STEPS);
     let dt = (to - from) / steps as f32;
     let hit = (1..=steps).find(|&i| below(from + dt * i as f32))?;
     let (mut above_t, mut below_t) = (from + dt * (hit - 1) as f32, from + dt * hit as f32);

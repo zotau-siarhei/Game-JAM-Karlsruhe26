@@ -5,18 +5,20 @@
 //!   поэтому клик мортиры не теряется при потерях. Поправку хоста `ForceCorrection` владелец вливает
 //!   за [`CORRECTION_TIME`] (компонент [`Correction`]), без телепорта.
 //! - Хост ([`Remote`]): пакеты не новее последнего отбрасываются (переставленные датаграммы не двигают
-//!   луноход назад), сдвиг ограничен `MAX_FORWARD_SPEED × прошедшее время + запас`; обрезанный сдвиг
-//!   и сдвиг, который хост сделал сам (поводок, удар), уходят владельцу поправкой. Между пакетами
-//!   луноход едет по скорости из пакета не дольше [`EXTRAPOLATE`]. Новые номера выстрелов из хвоста
-//!   стреляют по одному за кадр.
+//!   луноход назад), сдвиг ограничен `MAX_FORWARD_SPEED × прошедшее время + запас` и запасом хода по
+//!   часам хоста ([`BURST`]); обрезанный сдвиг и сдвиг, который хост сделал сам (поводок, удар), уходят
+//!   владельцу поправкой. Пакет с нечисловыми полями отбрасывается, прицел — не дальше [`AIM_LIMIT`].
+//!   Между пакетами луноход едет по скорости из пакета не дольше [`EXTRAPOLATE`]. Новые номера
+//!   выстрелов из хвоста стреляют по одному за кадр. Новое соединение (возврат) считает пакеты с
+//!   единицы: счётчик сверяется заново, номера выстрелов — нет.
 
 use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
 
 use super::direct::{NetPacket, NetPoll, Session};
-use super::link::{Latest, NetLink};
-use super::protocol::play::{Control, RoverState, SHOT_TAIL, ShotRecord};
+use super::link::{Latest, NetLink, PeerId};
+use super::protocol::play::{Channel, Control, RoverState, SHOT_TAIL, ShotRecord};
 use crate::frame::GameSet;
 use crate::netplay::{NetDriven, NetRole};
 use crate::player::{InputWrite, LocalPlayer, Player, PlayerInput};
@@ -38,6 +40,14 @@ const EXTRAPOLATE: f32 = 0.1;
 const HOST_MOVE: f32 = 0.3;
 /// После поправки хост столько держит своё положение: пакеты владельца ещё не знают о ней, с.
 const CORRECTION_GRACE: f32 = 0.4;
+/// Запас хода по часам хоста копится не больше чем за столько секунд: время в пакете ставит клиент.
+const BURST: f32 = 5.0;
+/// Невыпущенных выстрелов в очереди хоста не больше.
+const SHOT_QUEUE: usize = 2 * SHOT_TAIL;
+/// Прицел клиента у хоста не дальше от его лунохода, м: вдвое больше дальности авиаудара.
+const AIM_LIMIT: f32 = 2.0 * crate::airstrike::TARGET_RANGE;
+/// Координаты лунохода по модулю меньше, м: дальше мира нет.
+const WORLD_LIMIT: f32 = 1.0e6;
 
 /// Плагин своего лунохода по сети.
 pub struct RoverSyncPlugin;
@@ -91,6 +101,8 @@ impl ShotTail {
 /// Хост: луноход одного удалённого игрока.
 #[derive(Debug, Default)]
 pub struct Remote {
+    /// Соединение, чьи пакеты сверяет `latest`: у нового (возврат) счётчик снова с единицы.
+    peer: Option<PeerId>,
     latest: Latest,
     /// Последнее принятое: время клиента и положение после обрезки.
     last: Option<(f32, Vec3)>,
@@ -104,6 +116,10 @@ pub struct Remote {
     placed: Option<Vec3>,
     /// До какого времени хост держит своё положение после поправки.
     hold_until: f32,
+    /// Запас хода по часам хоста, м.
+    budget: f32,
+    /// Где луноход стоит у хоста: от этой точки сверяется первый пакет соединения.
+    anchor_at: Option<Vec3>,
 }
 
 /// Что делать с пришедшим пакетом.
@@ -115,17 +131,69 @@ pub enum Accepted {
     Fresh(Option<Vec3>),
 }
 
+/// Запас хода, накопленный за [`BURST`] с, м.
+fn full_budget() -> f32 {
+    MAX_FORWARD_SPEED * SHIFT_SPEED * BURST + SHIFT_MARGIN
+}
+
+/// Пакет годится: время, курс и положение — конечные числа в пределах мира (иначе `NaN` попал бы в
+/// `Transform`). Скорость, превышающая всякую езду, обрезается; прицел проверяет [`aim_within`].
+fn sanitize(state: &mut RoverState) -> bool {
+    let fits = state.time.is_finite()
+        && state.heading.is_finite()
+        && state.pos.iter().all(|x| x.is_finite() && x.abs() < WORLD_LIMIT);
+    let top = 3.0 * MAX_FORWARD_SPEED;
+    state.speed = if state.speed.is_finite() { state.speed.clamp(-top, top) } else { 0.0 };
+    let vel = Vec3::from_array(state.vel);
+    state.vel = if vel.is_finite() { vel.clamp_length_max(top).to_array() } else { [0.0; 3] };
+    fits
+}
+
 impl Remote {
-    /// Принимает пакет `seq`: старые отбрасываются, сдвиг ограничен прошедшим временем клиента.
+    /// Пакеты соединения `peer`: если оно новое (игрок вернулся), счётчик пакетов и положение сверяются
+    /// заново; номера выстрелов клиента продолжаются, поэтому сделанные не повторяются.
+    pub fn bind(&mut self, peer: PeerId) {
+        if self.peer != Some(peer) {
+            self.peer = Some(peer);
+            self.latest = Latest::default();
+            self.last = None;
+            self.hold_until = 0.0;
+        }
+    }
+
+    /// Начальная точка сверки сдвига: где луноход стоит у хоста.
+    pub fn anchor(&mut self, at: Vec3) {
+        if self.last.is_none() {
+            self.anchor_at = Some(at);
+        }
+    }
+
+    /// Принимает пакет `seq`: старые и нечисловые отбрасываются, сдвиг ограничен прошедшим временем
+    /// клиента и запасом хода по часам хоста.
     pub fn receive(&mut self, seq: u32, mut state: RoverState, now: f32) -> Accepted {
-        if !self.latest.accept(seq) {
+        if !sanitize(&mut state) || !self.latest.accept(seq) {
             return Accepted::Stale;
         }
+        // Хвост длиннее положенного — только последние выстрелы.
+        let extra = state.shots.len().saturating_sub(SHOT_TAIL);
+        state.shots.drain(..extra);
         let pos = Vec3::from_array(state.pos);
         let mut clamped = None;
-        if let Some((time, last)) = self.last {
-            let dt = (state.time - time).max(0.0);
-            let allowed = MAX_FORWARD_SPEED * SHIFT_SPEED * dt + SHIFT_MARGIN;
+        let anchor = self.anchor_at.take();
+        let from = match self.last {
+            Some((time, last)) => {
+                // Запас копится по часам хоста: время клиента в пакете — его слово.
+                let refill = MAX_FORWARD_SPEED * SHIFT_SPEED * (now - self.received).max(0.0);
+                self.budget = (self.budget + refill).min(full_budget());
+                Some((MAX_FORWARD_SPEED * SHIFT_SPEED * (state.time - time).max(0.0) + SHIFT_MARGIN, last))
+            }
+            None => {
+                self.budget = full_budget();
+                anchor.map(|anchor| (full_budget(), anchor))
+            }
+        };
+        if let Some((allowed, last)) = from {
+            let allowed = allowed.min(self.budget);
             let shift = (pos - last).with_y(0.0);
             if shift.length() > allowed {
                 let fixed = last + shift.normalize() * allowed;
@@ -133,6 +201,7 @@ impl Remote {
                 state.pos = fixed.to_array();
                 clamped = Some(fixed);
             }
+            self.budget -= shift.length().min(allowed);
         }
         self.last = Some((state.time, Vec3::from_array(state.pos)));
         for shot in &state.shots {
@@ -141,6 +210,9 @@ impl Remote {
             if !known {
                 self.shots.push_back(*shot);
             }
+        }
+        while self.shots.len() > SHOT_QUEUE {
+            self.shots.pop_front();
         }
         self.state = Some(state);
         self.received = now;
@@ -182,6 +254,7 @@ fn receive_states(
     link: Res<NetLink>,
     mut packets: MessageReader<NetPacket>,
     mut remotes: ResMut<Remotes>,
+    rovers: Query<(&Player, &Transform), (With<Rover>, With<NetDriven>)>,
 ) {
     if *role != NetRole::Host {
         packets.read().count();
@@ -189,9 +262,16 @@ fn receive_states(
     }
     let now = time.elapsed_secs();
     for NetPacket(packet) in packets.read() {
+        if packet.channel != Channel::Datagram {
+            continue;
+        }
         let Some(state) = packet.decode::<RoverState>() else { continue };
         let Some(player) = session.players.get(&packet.peer).map(|p| p.player) else { continue };
         let remote = remotes.0.entry(player).or_default();
+        remote.bind(packet.peer);
+        if let Some(transform) = rovers.iter().find(|(p, _)| p.0 == player).map(|(_, t)| t) {
+            remote.anchor(transform.translation);
+        }
         if let Accepted::Fresh(Some(fixed)) = remote.receive(packet.header.seq, state, now) {
             let vel = remote.state.as_ref().map_or([0.0; 3], |s| s.vel);
             link.send(packet.peer, &Control::ForceCorrection { pos: fixed.to_array(), vel });
@@ -241,15 +321,27 @@ fn drive_remote_rovers(
         input.drive = Vec2::ZERO;
         input.firing = state.firing;
         input.repair = state.repairing;
+        let at = transform.translation;
         if let Some(shot) = remote.next_shot() {
-            input.aim = Vec3::from_array(shot.aim);
+            input.aim = aim_within(&terrain, at, shot.aim);
             weapon.set_if_neq(weapon_from(shot.weapon));
             input.shot_seq = shot.seq;
         } else {
-            input.aim = Vec3::from_array(state.aim);
+            input.aim = aim_within(&terrain, at, state.aim);
             weapon.set_if_neq(weapon_from(state.weapon));
         }
     }
+}
+
+/// Прицел клиента у хоста: не дальше [`AIM_LIMIT`] от лунохода и не выше и не ниже рельефа сверх меры.
+fn aim_within(terrain: &Terrain, rover: Vec3, aim: [f32; 3]) -> Vec3 {
+    let aim = Vec3::from_array(aim);
+    if !aim.is_finite() {
+        return rover;
+    }
+    let (aim, _) = crate::aim::clamp_within(terrain, rover, aim, AIM_LIMIT);
+    let ground = terrain.height_at(aim.x, aim.z);
+    aim.with_y(aim.y.clamp(ground - 20.0, ground + 60.0))
 }
 
 /// Хост: если луноход клиента сдвинул сам хост (поводок, удар), владелец получает поправку.
@@ -351,6 +443,10 @@ fn receive_corrections(
         let Control::ForceCorrection { pos, .. } = message.control else { continue };
         let Ok((entity, transform)) = rover.single() else { continue };
         let offset = (Vec3::from_array(pos) - transform.translation).with_y(0.0);
+        // Поправка — число и в пределах мира: иначе `NaN` попал бы в свой луноход.
+        if !offset.is_finite() || offset.length() > WORLD_LIMIT {
+            continue;
+        }
         commands.entity(entity).insert(Correction { offset, left: CORRECTION_TIME });
     }
 }
@@ -427,6 +523,47 @@ mod tests {
         remote.receive(5, state(0.12, 0.0, &[4, 5, 6]), 0.12);
         assert_eq!(remote.next_shot(), None);
         assert!(newer(0, u16::MAX) && !newer(3, 4));
+    }
+
+    #[test]
+    fn возврат_новым_соединением_принимается_без_повтора_выстрелов() {
+        let mut remote = Remote::default();
+        remote.bind(PeerId(1));
+        for seq in 1..=100 {
+            remote.receive(seq, state(seq as f32 * 0.033, 0.0, &[7]), seq as f32 * 0.033);
+        }
+        assert_eq!(remote.next_shot().map(|s| s.seq), Some(7));
+        // Новое соединение считает пакеты с единицы; хвост выстрелов тот же.
+        remote.bind(PeerId(2));
+        assert_eq!(remote.receive(1, state(10.0, 1.0, &[7]), 10.0), Accepted::Fresh(None));
+        assert_eq!(remote.next_shot(), None, "сделанный выстрел не повторяется");
+        assert_eq!(remote.state.as_ref().unwrap().pos[0], 1.0);
+    }
+
+    #[test]
+    fn нечисловой_пакет_отбрасывается_а_хвост_обрезается() {
+        let mut remote = Remote::default();
+        let mut bad = state(0.0, 0.0, &[]);
+        bad.pos[2] = f32::NAN;
+        assert_eq!(remote.receive(1, bad, 0.0), Accepted::Stale);
+        assert_eq!(remote.receive(2, state(0.0, 0.0, &[1, 2, 3, 4, 5]), 0.0), Accepted::Fresh(None));
+        let queued: Vec<u16> = std::iter::from_fn(|| remote.next_shot().map(|s| s.seq)).collect();
+        assert_eq!(queued, vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn время_клиента_не_даёт_запаса_сверх_часов_хоста() {
+        let mut remote = Remote::default();
+        remote.receive(1, state(0.0, 0.0, &[]), 0.0);
+        // Клиент пишет в пакеты время на минуту вперёд каждый раз, а пакеты идут за 0,1 с хоста.
+        let mut x = 0.0;
+        for seq in 2..40 {
+            let now = seq as f32 * 0.1;
+            let _ = remote.receive(seq, state(seq as f32 * 60.0, x + 1000.0, &[]), now);
+            x = remote.state.as_ref().unwrap().pos[0];
+        }
+        // За 3,9 с хоста — не больше пяти секунд хода с запасом.
+        assert!(x <= full_budget() + 14.0 * 1.25 * 3.9 + 1e-3, "уехал на {x} м");
     }
 
     #[test]
