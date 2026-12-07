@@ -104,6 +104,10 @@ impl Server {
         let relay = match relay {
             Some(url) => {
                 let url: RelayUrl = url.parse().map_err(|error| format!("ретранслятор {url}: {error}"))?;
+                // С `http`/`ws` iroh идёт к ретранслятору без TLS, и корень ничего не удостоверяет.
+                if url.scheme() != "https" {
+                    return Err(format!("ретранслятор {url}: нужен https://"));
+                }
                 let pem = root_pem.ok_or("у ретранслятора нет корня: --relay-root=путь.pem")?;
                 Some((url, parse_roots(&pem)?))
             }
@@ -176,6 +180,8 @@ mod tests {
         assert!(server.relay.is_none());
         let bad: Vec<String> = ["game".to_string(), "--server=127.0.0.1:1".to_string(), "--relay=https://127.0.0.1:8443".to_string()].into();
         assert!(Server::resolve(&bad).is_err(), "без ключа и корня — ошибка");
+        let plain: Vec<String> = ["game".to_string(), format!("--server={KEY}@127.0.0.1:1"), "--relay=http://127.0.0.1:8443".to_string()].into();
+        assert!(Server::resolve(&plain).unwrap_err().contains("https"), "ретранслятор без TLS — ошибка");
     }
 
     #[test]

@@ -136,10 +136,18 @@ pub(crate) mod client {
     use crate::google_auth::{AuthRequest, SignIn, TokenError};
     use crate::net::direct::{NetRole, NetStatus, Session};
     use crate::net::link::{LinkConfig, NetLink, Relay, ServiceEvent};
-    use crate::net::protocol::{FromService, RoomError, ServiceError, ToService};
+    use crate::net::protocol::{FromService, MAX_PLAYERS, RoomError, ServiceError, ToService, parse_room_code};
     use crate::net::server::Server;
     use crate::net::sim::NetSim;
     use crate::run::GameState;
+
+    /// Ответа на вход в комнату ждём не дольше, с: узел мог не подняться (его ошибка идёт в очередь
+    /// событий забега, а не службы), и без предела экран так и писал бы «CONNECTING».
+    const CONNECT_LIMIT: f32 = 45.0;
+    /// Ответов службы за кадр не больше: остальные — в следующих кадрах.
+    const EVENTS_PER_FRAME: usize = 32;
+    /// Ответ службы не сходится с запросом или вне пределов протокола.
+    const BAD_REPLY: &str = "THE SERVER SENT A BAD REPLY";
 
     /// Где клиент: ждёт `id_token`, ждёт `Welcome`, вошёл в службу.
     #[derive(Resource, Default)]
@@ -365,10 +373,25 @@ pub(crate) mod client {
         auth: MessageWriter<'w, AuthRequest>,
         settings: ResMut<'w, crate::settings::Settings>,
         switch: MessageWriter<'w, crate::net::migrate::HostSwitch>,
+        time: Res<'w, Time<Real>>,
+        /// С какого момента экран ждёт ответа службы ([`CONNECT_LIMIT`]).
+        connecting_since: Local<'s, Option<f32>>,
     }
 
     /// Токен готов — `Hello`; события службы — комната, роль и сессия забега.
     pub fn pump(mut pump: Pump) {
+        if *pump.room == Room::Connecting {
+            let now = pump.time.elapsed_secs();
+            let since = *pump.connecting_since.get_or_insert(now);
+            if now - since > CONNECT_LIMIT {
+                *pump.connecting_since = None;
+                warn!("Комнаты: служба не ответила за {CONNECT_LIMIT} с");
+                fail(&mut pump, NO_SERVER.into());
+                return;
+            }
+        } else {
+            *pump.connecting_since = None;
+        }
         let Some(link) = pump.link.as_deref() else { return };
         let token = pump.client.token.as_ref().and_then(|slot| slot.lock().ok()?.take());
         if let Some(token) = token {
@@ -402,7 +425,8 @@ pub(crate) mod client {
                 }
             }
         }
-        while let Some(event) = pump.link.as_deref().and_then(NetLink::poll_service) {
+        for _ in 0..EVENTS_PER_FRAME {
+            let Some(event) = pump.link.as_deref().and_then(NetLink::poll_service) else { break };
             service_event(&mut pump, event);
         }
     }
@@ -473,9 +497,27 @@ pub(crate) mod client {
             FromService::Welcome => {}
             FromService::RoomJoined { code, player, difficulty, quick, epoch, host, host_addr, session_token } => {
                 if in_run(*pump.state.get()) && *pump.role != NetRole::Offline {
-                    // Возврат на своё место после обрыва: хост мог смениться (`net::migrate`).
+                    // Возврат на своё место после обрыва: хост мог смениться (`net::migrate`). Ответ — только
+                    // о своей комнате и своём месте: с другими хост и служба разошлись бы.
+                    let mine = matches!(&*pump.room, Room::InRoom { code: my_code, player: me, .. } if *my_code == code && *me == player);
+                    if !mine {
+                        warn!("Комнаты: ответ о возврате не о нашем месте — пропущен");
+                        return;
+                    }
                     info!("Комнаты: снова в комнате {code}, игрок {player}, хост {host}, эпоха {epoch}");
                     switch_host(pump, epoch, host, host_addr, None);
+                    return;
+                }
+                if *pump.room != Room::Connecting {
+                    warn!("Комнаты: RoomJoined без запроса — пропущен");
+                    return;
+                }
+                let valid = parse_room_code(&code).as_deref() == Some(code.as_str())
+                    && player < MAX_PLAYERS
+                    && host < MAX_PLAYERS
+                    && usize::from(difficulty) < crate::difficulty::Difficulty::ALL.len();
+                if !valid {
+                    fail(pump, BAD_REPLY.into());
                     return;
                 }
                 joined(pump, code, player, difficulty, quick, epoch, host, &host_addr, session_token);
@@ -493,6 +535,12 @@ pub(crate) mod client {
             FromService::RoomError(error) => {
                 let text = room_error(error).to_string();
                 warn!("Комнаты: {text}");
+                // Уже в комнате (лобби, забег): отказ в одной просьбе (`RunEnded` после смены хоста, служба
+                // занята) место не отнимает — код, место и ключ возврата нужны следующим попыткам `Reconnect`.
+                // `NotFound` — места или комнаты больше нет.
+                if matches!(*pump.room, Room::InRoom { .. }) && error != RoomError::NotFound {
+                    return;
+                }
                 // Соединение со службой остаётся: можно сразу попробовать снова.
                 *pump.room = Room::Failed(text);
             }
@@ -513,18 +561,31 @@ pub(crate) mod client {
     }
 
     /// Хост комнаты сменился (или подтверждён после возврата): дальше — `net::migrate`.
+    /// Ответ службы проверяется до того, как что-то меняется: номер хоста вне комнаты или эпоха старше
+    /// нашей — смена пропускается целиком. Без адреса чужого хоста переключиться некуда: контрольная
+    /// точка тогда не применяется, мир остаётся прежним до ответа на `Reconnect`.
     fn switch_host(pump: &mut Pump, epoch: u16, host: u8, addr: Vec<u8>, checkpoint: Option<Vec<u8>>) {
         if !in_run(*pump.state.get()) {
             return;
         }
+        let (me, current_epoch) = match &*pump.room {
+            Room::InRoom { player, epoch, .. } => (Some(*player), *epoch),
+            _ => (None, epoch),
+        };
+        // Эпоха у службы растёт с переносом через 0 (`wrapping_add`): старше — «позади» на полкруга.
+        if host >= MAX_PLAYERS || epoch.wrapping_sub(current_epoch) >= 0x8000 {
+            warn!("Комнаты: смена хоста {host} (эпоха {epoch}, у нас {current_epoch}) пропущена");
+            return;
+        }
+        let addr = postcard::from_bytes::<EndpointAddr>(&addr).ok();
         let mut previous = None;
         if let Room::InRoom { host: current, epoch: current_epoch, .. } = &mut *pump.room {
             previous = Some(*current);
             *current = host;
             *current_epoch = epoch;
         }
-        let addr = postcard::from_bytes::<EndpointAddr>(&addr).ok();
-        let checkpoint = checkpoint.and_then(|bytes| postcard::from_bytes(&bytes).ok());
+        let usable = me == Some(host) || addr.is_some();
+        let checkpoint = checkpoint.filter(|_| usable).and_then(|bytes| postcard::from_bytes(&bytes).ok());
         pump.switch.write(crate::net::migrate::HostSwitch { epoch, host, addr, checkpoint, previous });
     }
 
