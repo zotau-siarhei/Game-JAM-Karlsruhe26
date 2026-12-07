@@ -521,9 +521,13 @@
       // Экран телефона плотный (devicePixelRatio 2.5–3.5): рисовать столько пикселей мобильной
       // видеокарте не по силам. Там игра рисует не плотнее 1.5 пикселя на точку и стартует на
       // низком качестве. Качество можно задать и вручную: ?quality=low|medium|high.
-      const mobile = navigator.userAgentData?.mobile
-        ?? (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
-          || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+      // Chrome на планшете Android сообщает userAgentData.mobile = false: Android — отдельный признак.
+      // Без мыши и тачпада (только палец) — тоже телефон или планшет, даже с настольным User-Agent.
+      const mobile = navigator.userAgentData?.mobile === true
+        || navigator.userAgentData?.platform === "Android"
+        || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+        || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+        || (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches);
       const asked = new URLSearchParams(location.search).get("quality");
       window.spaceGuardQuality = asked || (mobile ? "low" : "");
       window.spaceGuardMobile = mobile;
@@ -649,7 +653,8 @@
 
       loader.fetchSizes = async () => {
         try {
-          const response = await nativeFetch("asset-sizes.json", { cache: "no-cache" });
+          // Без ответа за 10 с — без манифеста: полоса загрузки менее точна, но игра грузится.
+          const response = await nativeFetch("asset-sizes.json", { cache: "no-cache", signal: AbortSignal.timeout?.(10000) });
           loader.sizes = await response.json();
           loader.wasm.size = loader.sizes.wasm || 0;
           for (const [path, entry] of loader.files) entry.size ||= loader.sizes.files[path] || 0;
@@ -704,8 +709,6 @@
   </script>
 
   <script type="module">
-    import init from "./space_guard.js";
-
     const loader = window.spaceGuardLoader;
     const canvas = document.getElementById("space-guard");
     const screen = document.getElementById("loader");
@@ -806,14 +809,16 @@
       if (ready || failed || !gameStarted || !loader.sizes) return;
       const now = performance.now();
       // Страховка: файл, который игра так и не запросила, не держит экран дольше 5 с тишины.
+      // Игра готова (src/loading.rs пишет spaceGuardWarm, в том числе по своему пределу ожидания) —
+      // и начатый, но зависший запрос (байты не идут 5 с) тоже не держит.
+      const warm = window.spaceGuardWarm === true;
       const stalled = now - loader.lastActivity > 5000;
-      const busy = [...loader.files.values()].some((entry) => !entry.done && !(stalled && entry.pending));
+      const busy = [...loader.files.values()].some((entry) => !entry.done && !(stalled && (entry.pending || warm)));
       if (busy) {
         quietSince = 0;
         return;
       }
-      // Файлы пришли, а игра ещё готовится: модели, шейдеры (src/loading.rs пишет spaceGuardWarm).
-      const warm = window.spaceGuardWarm === true;
+      // Файлы пришли, а игра ещё готовится: модели, шейдеры.
       if (compiling !== !warm) {
         compiling = !warm;
         render();
@@ -835,10 +840,13 @@
     });
     setInterval(checkReady, 200);
 
-    // Сторож: движок скачан, а окно игры так и не открылось.
+    // Сторож: движок скачан, а окно игры так и не открылось; или загрузка движка стоит 30 с.
     setInterval(() => {
-      if (!failed && loader.wasm.done && !gameStarted && performance.now() - loader.lastActivity > 30000) {
+      if (failed || gameStarted || performance.now() - loader.lastActivity <= 30000) return;
+      if (loader.wasm.done) {
         fail("The engine did not start. Your browser or device may not support everything the game needs (WebGPU).");
+      } else {
+        fail("The download stalled. Check your connection and reload the page.");
       }
     }, 1000);
 
@@ -859,13 +867,18 @@
 
     function fail(message) {
       failed = true;
+      ready = false;
+      // Игра уже шла (потеря видеокарты, паника): экран загрузки убран — вернуть его с причиной.
+      const entered = window.spaceGuardEntered === true;
+      if (!screen.isConnected) document.body.append(screen);
+      screen.classList.remove("leaving", "ready");
       screen.classList.add("failed");
       stage.textContent = "Cannot start";
       file.textContent = message;
       file.style.whiteSpace = "normal";
       percent.textContent = "";
       clearInterval(tipTimer);
-      tip.textContent = "";
+      tip.textContent = entered ? "Reload the page to play again" : "";
     }
 
 
@@ -895,7 +908,7 @@
         return; // Браузер отказал (настройки, встроенный браузер мессенджера): играем в окне.
       }
       // Повернуть горизонтально можно только в полном экране, и то не везде.
-      try { await screen.orientation?.lock?.("landscape"); } catch {}
+      try { await window.screen.orientation?.lock?.("landscape"); } catch {}
     }
 
     function exitFullscreen() {
@@ -948,7 +961,7 @@
       if (window.spaceGuardMobile) enterFullscreen();
       screen.classList.add("leaving");
       window.removeEventListener("keydown", onKey, true);
-      setTimeout(() => screen.remove(), 800);
+      setTimeout(() => { if (!failed) screen.remove(); }, 800);
       canvas.focus();
     }
     function onKey(event) {
@@ -967,7 +980,17 @@
     if (!navigator.gpu) {
       fail("This browser has no WebGPU. Open the game in a recent Chrome, Edge or Safari.");
     } else {
-      await loader.fetchSizes();
+      // Манифест размеров — параллельно с движком: его задержка не держит загрузку.
+      loader.fetchSizes();
+      // Модуль игры — динамическим импортом: при его ошибке (404, обрыв) экран покажет причину,
+      // а не застынет на «Loading engine 0%».
+      let init = null;
+      try {
+        ({ default: init } = await import("./space_guard.js"));
+      } catch (error) {
+        console.error(error);
+        fail(`space_guard.js: ${error}`);
+      }
       // Обрыв сети посреди загрузки движка (в Safari — «Load failed») — ещё две попытки.
       const start = (attempt) => {
         loader.wasm.loaded = 0;
@@ -985,7 +1008,7 @@
           fail(text);
         });
       };
-      start(1);
+      if (init) start(1);
     }
   </script>
 </body>
