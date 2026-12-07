@@ -100,6 +100,10 @@ pub mod balance {
         (4.0 + 3.0 * threat).floor() as u32
     }
 
+    /// Бюджет волны не больше: столько очков не набирается и за многие часы забега. Предел работы
+    /// покупки состава и длины очереди, если угроза пришла в контрольной точке чужой.
+    pub const MAX_WAVE_BUDGET: u32 = 4000;
+
     /// Множитель бюджета волны (а с ним и числа врагов) и предела живых врагов по числу игроков
     /// забега: от одного до четырёх. Один игрок — 1, одиночный баланс не меняется.
     pub const PLAYER_SCALE: [f32; 4] = [1.0, 1.6, 2.2, 2.8];
@@ -321,16 +325,23 @@ pub(crate) fn save_net(world: &World) -> ([f32; 2], u32, Option<f32>) {
     (threat, wave, lull)
 }
 
+/// Секунд забега и очков разрушения в контрольной точке не больше: сутки игры.
+const NET_THREAT_MAX: f32 = 86_400.0;
+
 /// Контрольная точка хоста — в угрозу и директор этого устройства. Волна, которая ещё выходила,
 /// здесь не продолжается: её оставшиеся враги не появятся, следующая придёт после передышки.
+/// Числа из сети обрезаются до возможных в игре: нечисловое — ноль.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn load_net(world: &mut World, threat: [f32; 2], wave: u32, lull: Option<f32>) {
+    let sane = |value: f32, max: f32| if value.is_finite() { value.clamp(0.0, max) } else { 0.0 };
+    let lull = lull.map(|left| sane(left, balance::FIRST_LULL.max(balance::lull_seconds(0.0))));
     if let Some(mut current) = world.get_resource_mut::<Threat>() {
-        current.seconds = threat[0];
-        current.destruction = threat[1];
+        current.seconds = sane(threat[0], NET_THREAT_MAX);
+        current.destruction = sane(threat[1], NET_THREAT_MAX);
     }
     if let Some(mut director) = world.get_resource_mut::<Director>() {
-        director.wave = wave;
+        // Номер волны — до миллиона: у предела `u32` счёт волн встал бы, а с ним и боссы.
+        director.wave = wave.min(1_000_000);
         director.phase = match (lull, &director.phase) {
             (Some(left), _) => Phase::Lull(left),
             (None, Phase::Spawning { .. }) => return,
@@ -364,23 +375,21 @@ fn buy_wave(threat: f32, roll: impl FnMut() -> f32) -> Vec<EnemyKind> {
 /// Состав волны для `players` игроков: бюджет растёт по [`balance::PLAYER_SCALE`].
 fn buy_team_wave(threat: f32, players: u8, mut roll: impl FnMut() -> f32) -> Vec<EnemyKind> {
     let kinds = available_kinds(threat);
-    let mut budget = balance::team_budget(threat, players);
+    let mut budget = balance::team_budget(threat, players).min(balance::MAX_WAVE_BUDGET);
     let mut wave = Vec::new();
     loop {
-        let affordable: Vec<_> = kinds.iter().filter(|(_, cost)| *cost <= budget).collect();
-        let Some(&&last) = affordable.last() else {
+        // Доступные по бюджету типы — без списка на каждую покупку: их не больше четырёх.
+        let affordable = |budget: u32| kinds.iter().copied().filter(move |(_, cost)| *cost <= budget);
+        let Some(last) = affordable(budget).last() else {
             return wave;
         };
-        let total: f32 = affordable.iter().map(|(_, cost)| balance::kind_weight(*cost, threat)).sum();
+        let total: f32 = affordable(budget).map(|(_, cost)| balance::kind_weight(cost, threat)).sum();
         let mut pick = roll().clamp(0.0, 1.0) * total;
-        let (kind, cost) = affordable
-            .iter()
-            .copied()
+        let (kind, cost) = affordable(budget)
             .find(|(_, cost)| {
                 pick -= balance::kind_weight(*cost, threat);
                 pick < 0.0
             })
-            .copied()
             .unwrap_or(last);
         budget -= cost;
         wave.push(kind);
@@ -537,7 +546,7 @@ fn direct_waves(
                     (direction + spread, *kind)
                 })
                 .collect();
-            director.wave += 1;
+            director.wave = director.wave.saturating_add(1);
             director.phase = Phase::Spawning { queue, timer: 0.0 };
             started.write(WaveStarted { number: director.wave });
         }
@@ -785,6 +794,25 @@ mod tests {
         for threat in [0.0, 1.0, 2.0, 3.0, 5.0, 8.0] {
             assert!(!buy_wave(threat, &mut even).contains(&EnemyKind::Interceptor), "{threat}");
         }
+    }
+
+    #[test]
+    fn огромная_угроза_не_раздувает_волну() {
+        let wave = buy_team_wave(1.0e30, 4, || 0.5);
+        assert!(!wave.is_empty());
+        assert!(wave.len() <= balance::MAX_WAVE_BUDGET as usize);
+        // Обычная долгая игра под предел не попадает: час забега вчетвером.
+        assert!(balance::team_budget(60.0, 4) < balance::MAX_WAVE_BUDGET);
+    }
+
+    #[test]
+    fn контрольная_точка_с_нечисловой_угрозой_обрезается() {
+        let mut world = World::new();
+        world.init_resource::<Threat>();
+        world.init_resource::<Director>();
+        load_net(&mut world, [f32::INFINITY, f32::NAN], 3, Some(f32::MAX));
+        assert_eq!(world.resource::<Threat>().value(), 0.0);
+        assert!(matches!(world.resource::<Director>().phase, Phase::Lull(left) if left <= 14.0));
     }
 
     #[test]

@@ -103,9 +103,15 @@ impl Alarm {
         [self.points, self.quiet, self.decay_timer]
     }
 
+    /// Состояние из контрольной точки хоста. Числа обрезаются до возможных: с бесконечным или
+    /// огромным остатком к спаду цикл в [`Alarm::tick`] не кончался бы.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn set_net_state(&mut self, state: [f32; 3]) {
-        [self.points, self.quiet, self.decay_timer] = state;
+        let sane = |value: f32, max: f32| if value.is_finite() { value.clamp(0.0, max) } else { 0.0 };
+        self.points = sane(state[0], balance::MAX_POINTS);
+        // Затишье дольше удержания ступени ничего не меняет.
+        self.quiet = sane(state[1], balance::HOLD_LEVEL * 2.0);
+        self.decay_timer = sane(state[2], balance::DECAY_PERIOD);
     }
 
     /// Ступень тревоги, от 0 до [`balance::LEVELS`].
@@ -335,6 +341,18 @@ mod tests {
         let alarm = app.world().resource::<Alarm>();
         assert_eq!(alarm.points, 3.0 * balance::RESIDENT_POINTS);
         assert_eq!(alarm.level(), 1);
+    }
+
+    #[test]
+    fn состояние_из_сети_обрезается_и_спад_не_зависает() {
+        let mut alarm = Alarm::default();
+        alarm.set_net_state([f32::NAN, f32::INFINITY, f32::INFINITY]);
+        alarm.tick(0.1);
+        assert_eq!(alarm.points, 0.0);
+        alarm.set_net_state([1.0e9, 1.0e30, 3.0e38]);
+        assert_eq!(alarm.level(), balance::LEVELS);
+        alarm.tick(0.1);
+        assert!(alarm.decay_timer < balance::DECAY_PERIOD);
     }
 
     #[test]
