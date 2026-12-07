@@ -90,8 +90,10 @@
     аккаунта в «Мультиплеере» или удалением игры.
   - Account creation — **OAuth** (вход Google; своих логинов и паролей нет). Delete account URL —
     https://github.com/zotau-siarhei/Game-JAM-Karlsruhe26/blob/main/PRIVACY.md#deleting-your-data
-- **Content rating** — «Users can interact» — **Yes**: совместная игра до 4 игроков без чата; другие игроки
-  видят только позывной (до 8 символов, игрок задаёт его сам). Передачи местоположения и покупок нет.
+- **Content rating** — анкета IARC прежняя. «Miscellaneous → Does the game natively allow users to interact or exchange
+  content … through voice communication, text, or sharing images or audio?» — **No**: совместная игра до 4 игроков
+  без чата, голоса и обмена картинками; другие игроки видят только позывной (до 8 латинских букв и цифр).
+  Передачи местоположения и покупок нет.
 - Карточка: теги — Shooter, Arcade, Action, **Multiplayer, Co-op**; последнюю строку описания «Fully offline…»
   заменить на «Single player works fully offline. Co-op multiplayer for up to 4 players needs a Google account.
   No ads, no in-app purchases, no data sold.» (`listing.md`).
