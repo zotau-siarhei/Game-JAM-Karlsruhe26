@@ -2,8 +2,9 @@
 //!
 //! У каждого уровня сложности своя таблица: `records-easy.json`, `records.json` (нормальная —
 //! прежний файл) и `records-hard.json` в каталоге данных пользователя. Файл, который не читается или
-//! не разбирается, даёт пустую таблицу и не мешает запуску. Попадание в таблицу объявляет
-//! сообщение [`RecordPlaced`].
+//! не разбирается, даёт пустую таблицу и не мешает запуску; испорченный сохраняется рядом копией
+//! `*.json.bad`. Строка с ошибкой отбрасывается одна, остальные читаются. Попадание в таблицу
+//! объявляет сообщение [`RecordPlaced`].
 
 use std::path::{Path, PathBuf};
 
@@ -87,20 +88,46 @@ pub fn is_valid_name(name: &str) -> bool {
 }
 
 impl Records {
-    /// Разбирает текст файла. Некорректные записи отбрасываются, таблица сортируется и обрезается.
+    /// Разбирает текст файла. Каждая запись разбирается отдельно: некорректная (без поля, с чужим
+    /// типом, с негодным именем или временем) отбрасывается одна. Таблица сортируется и обрезается.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
-        let mut table: Records = serde_json::from_str(json)?;
-        table
-            .records
-            .retain(|record| is_valid_name(&record.name) && record.seconds.is_finite() && record.seconds >= 0.0);
-        table
-            .records
-            .sort_by(|left, right| right.seconds.total_cmp(&left.seconds));
-        table.records.truncate(MAX_RECORDS);
-        if !is_valid_name(&table.last_name) {
-            table.last_name = default_name();
-        }
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let Some(fields) = value.as_object() else {
+            return Err(serde::de::Error::custom("таблица рекордов — не объект JSON"));
+        };
+        let last_name = fields
+            .get("last_name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| is_valid_name(name))
+            .map_or_else(default_name, str::to_string);
+        let records = fields
+            .get("records")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| list.iter().filter_map(|item| Record::deserialize(item).ok()).collect())
+            .unwrap_or_default();
+        let mut table = Records { last_name, records };
+        table.tidy();
         Ok(table)
+    }
+
+    /// Убирает некорректные записи, сортирует от лучшего времени и обрезает до [`MAX_RECORDS`].
+    fn tidy(&mut self) {
+        self.records
+            .retain(|record| is_valid_name(&record.name) && record.seconds.is_finite() && record.seconds >= 0.0);
+        self.records
+            .sort_by(|left, right| right.seconds.total_cmp(&left.seconds));
+        self.records.truncate(MAX_RECORDS);
+    }
+
+    /// Добавляет записи другой таблицы, которых в этой нет: так не теряются рекорды, записанные
+    /// другой копией игры, и записанные в память, когда файл не сохранился.
+    pub fn merge(&mut self, other: &Records) {
+        for record in &other.records {
+            if !self.records.contains(record) {
+                self.records.push(record.clone());
+            }
+        }
+        self.tidy();
     }
 
     /// Текст файла для этой таблицы.
@@ -147,30 +174,118 @@ impl Records {
         Some(place)
     }
 
+    /// Переименовывает запись `from` с этим временем и числом игроков в `to` и запоминает имя:
+    /// результат записан сразу под прежним именем, набранное в конце забега имя заменяет его.
+    /// Возвращает место записи. Записи нет (её вытеснила другая копия игры) — вставляет заново.
+    pub fn rename(&mut self, from: &str, to: &str, seconds: f64, players: u8) -> Option<usize> {
+        let to = to.to_ascii_uppercase();
+        let players = players.max(1);
+        let found = self
+            .records
+            .iter()
+            .position(|record| record.name == from && record.seconds == seconds && record.players == players);
+        match found {
+            Some(place) if is_valid_name(&to) => {
+                self.records[place].name.clone_from(&to);
+                if players <= 1 {
+                    self.last_name = to;
+                }
+                Some(place)
+            }
+            Some(place) => Some(place),
+            None => self.insert_team(&to, seconds, players),
+        }
+    }
+
     /// Читает таблицу из файла. Если файла нет или он испорчен, возвращает пустую таблицу.
     pub fn load(path: &Path) -> Self {
-        let Ok(json) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        Self::parse(&json).unwrap_or_else(|error| {
-            bevy::log::warn!("Рекорды: файл {} не разобран: {error}", path.display());
-            Self::default()
-        })
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// Таблица из файла; `None` — файла нет, он не читается или испорчен. Испорченный файл
+    /// сохраняется копией рядом: следующая запись таблицы заменит его.
+    pub fn read(path: &Path) -> Option<Self> {
+        let json = read_text(path).ok()?;
+        Self::parse(&json)
+            .inspect_err(|error| {
+                bevy::log::warn!("Рекорды: файл {} не разобран: {error}", path.display());
+                keep_broken(path);
+            })
+            .ok()
     }
 
     /// Записывает таблицу через временный файл, чтобы прерванная запись не испортила её.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, self.to_json())?;
-        std::fs::rename(&temporary, path)
+        write_atomic(path, self.to_json().as_bytes())
     }
 }
 
+/// Самый большой файл настроек или рекордов, который читается, байт: настоящие — несколько КБ.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// Текст файла настроек или рекордов; файл больше [`MAX_FILE_BYTES`] — ошибка.
+pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "файл слишком большой"));
+    }
+    Ok(text)
+}
+
+/// Копия испорченного файла рядом (`*.json.bad`): следующая запись заменит сам файл, а данные
+/// из копии ещё можно достать руками.
+pub(crate) fn keep_broken(path: &Path) {
+    let copy = path.with_extension("json.bad");
+    if let Err(error) = std::fs::copy(path, &copy) {
+        bevy::log::warn!("Не сохранена копия испорченного файла {}: {error}", path.display());
+    }
+}
+
+/// Записывает файл целиком через временный рядом, так что прерванная запись, обрыв питания или
+/// вторая копия игры не оставляют файл испорченным. У каждой записи свой временный файл; данные
+/// доходят до диска до замены (`sync_all`), а после неё на диск уходит и запись каталога.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let unique = crate::platform::clock_nanos() ^ NEXT.fetch_add(1, Ordering::Relaxed).rotate_right(16);
+    let temporary = path.with_file_name(format!(".{name}.{unique:016x}.tmp"));
+    let written = std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Some(directory) = path.parent()
+        && let Ok(directory) = std::fs::File::open(directory)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 /// Путь к файлу рекордов по значениям переменных окружения. `None`, если каталог не определить.
-fn records_path_from(home: Option<&str>, xdg_data_home: Option<&str>, macos: bool) -> Option<PathBuf> {
+/// `local_app_data` — `LOCALAPPDATA` Windows: там нет `HOME`, если игру запустили не из Git Bash.
+fn records_path_from(
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    local_app_data: Option<&str>,
+    macos: bool,
+) -> Option<PathBuf> {
     let home = home.filter(|value| !value.is_empty());
     if macos {
         return Some(
@@ -179,9 +294,13 @@ fn records_path_from(home: Option<&str>, xdg_data_home: Option<&str>, macos: boo
                 .join(FILE_NAME),
         );
     }
-    let data = match xdg_data_home.filter(|value| !value.is_empty()) {
-        Some(data) => PathBuf::from(data),
-        None => Path::new(home?).join(".local/share"),
+    let data = match (xdg_data_home.filter(|value| !value.is_empty()), home) {
+        (Some(data), _) => PathBuf::from(data),
+        (None, Some(home)) => Path::new(home).join(".local/share"),
+        (None, None) => {
+            let local = local_app_data.filter(|value| !value.is_empty())?;
+            return Some(Path::new(local).join("Space Guard").join(FILE_NAME));
+        }
     };
     Some(data.join("space-guard").join(FILE_NAME))
 }
@@ -207,9 +326,11 @@ pub fn records_path() -> Option<PathBuf> {
     if let Some(directory) = crate::platform::app_data_dir() {
         return Some(directory.join(FILE_NAME));
     }
+    let local_app_data = if cfg!(windows) { std::env::var("LOCALAPPDATA").ok() } else { None };
     records_path_from(
         std::env::var("HOME").ok().as_deref(),
         std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        local_app_data.as_deref(),
         cfg!(target_os = "macos"),
     )
 }
@@ -335,25 +456,91 @@ mod tests {
         table.insert("SER", 12.5);
         table.save(&path).unwrap();
         assert_eq!(Records::load(&path), table);
-        assert!(!path.with_extension("json.tmp").exists());
+        // Временных файлов не остаётся: в каталоге только таблица.
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn одна_испорченная_строка_не_сбрасывает_таблицу() {
+        let json = r#"{ "last_name": 7, "records": [
+            { "name": "IVA", "seconds": 187.25 },
+            { "name": "SER" },
+            { "name": "NID", "seconds": "много" },
+            "строка",
+            { "name": "LUN", "seconds": 90.0, "players": 2 }
+        ] }"#;
+        let table = Records::parse(json).unwrap();
+        let names: Vec<_> = table.records.iter().map(|record| record.name.as_str()).collect();
+        assert_eq!(names, ["IVA", "LUN"]);
+        assert_eq!(table.last_name, DEFAULT_NAME);
+        assert!(Records::parse("[1, 2]").is_err());
+    }
+
+    #[test]
+    fn испорченный_файл_остаётся_копией() {
+        let directory = std::env::temp_dir().join(format!("space-guard-records-bad-{}", std::process::id()));
+        let path = directory.join(FILE_NAME);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, "{ испорчено").unwrap();
+        assert_eq!(Records::read(&path), None);
+        assert_eq!(std::fs::read_to_string(path.with_extension("json.bad")).unwrap(), "{ испорчено");
+        std::fs::write(&path, " ".repeat(MAX_FILE_BYTES as usize + 1)).unwrap();
+        assert!(read_text(&path).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn слияние_сохраняет_записи_обеих_таблиц() {
+        let mut mine = Records::default();
+        mine.insert("AAA", 50.0);
+        mine.insert("BBB", 30.0);
+        let mut other = Records::default();
+        other.insert("AAA", 50.0);
+        other.insert("CCC", 40.0);
+        mine.merge(&other);
+        let names: Vec<_> = mine.records.iter().map(|record| record.name.as_str()).collect();
+        assert_eq!(names, ["AAA", "CCC", "BBB"]);
+    }
+
+    #[test]
+    fn набранное_имя_заменяет_прежнее_в_той_же_строке() {
+        let mut table = table_with(3);
+        table.last_name = "ROVER".into();
+        let place = table.insert("ROVER", 85.0).unwrap();
+        assert_eq!(table.rename("ROVER", "iva", 85.0, 1), Some(place));
+        assert_eq!(table.records[place].name, "IVA");
+        assert_eq!(table.last_name, "IVA");
+        assert_eq!(table.records.len(), 4);
+        // Записи нет — вставляется заново.
+        assert_eq!(table.rename("NOONE", "SER", 200.0, 1), Some(0));
+        assert_eq!(table.records[0].name, "SER");
     }
 
     #[test]
     fn path_depends_on_the_system() {
         assert_eq!(
-            records_path_from(Some("/Users/a"), None, true),
+            records_path_from(Some("/Users/a"), None, None, true),
             Some(PathBuf::from("/Users/a/Library/Application Support/Space Guard/records.json"))
         );
         assert_eq!(
-            records_path_from(Some("/home/a"), Some("/data"), false),
+            records_path_from(Some("/home/a"), Some("/data"), None, false),
             Some(PathBuf::from("/data/space-guard/records.json"))
         );
         assert_eq!(
-            records_path_from(Some("/home/a"), None, false),
+            records_path_from(Some("/home/a"), None, None, false),
             Some(PathBuf::from("/home/a/.local/share/space-guard/records.json"))
         );
-        assert_eq!(records_path_from(None, None, true), None);
-        assert_eq!(records_path_from(None, None, false), None);
+        assert_eq!(records_path_from(None, None, None, true), None);
+        assert_eq!(records_path_from(None, None, None, false), None);
+        // Windows без `HOME`: каталог приложений пользователя. С `HOME` (Git Bash) — прежний путь.
+        assert_eq!(
+            records_path_from(None, None, Some("/local"), false),
+            Some(Path::new("/local").join("Space Guard").join(FILE_NAME))
+        );
+        assert_eq!(
+            records_path_from(Some("/home/a"), None, Some("/local"), false),
+            Some(PathBuf::from("/home/a/.local/share/space-guard/records.json"))
+        );
     }
 }

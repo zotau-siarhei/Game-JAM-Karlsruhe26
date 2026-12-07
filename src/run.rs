@@ -197,6 +197,8 @@ struct RunResult {
     place: Option<usize>,
     /// Имя, которое игрок набирает. `None` — имя уже сохранено или результат не попал в таблицу.
     entry: Option<NameEntry>,
+    /// Под каким именем результат уже записан, пока игрок набирает своё.
+    saved_as: String,
     /// Сколько ещё секунд реального времени экран не принимает клавиши.
     input_delay: f32,
 }
@@ -363,10 +365,26 @@ impl RecordsTable {
 
     /// Вносит результат в таблицу уровня и записывает её файл. Возвращает занятое место.
     fn add(&mut self, difficulty: Difficulty, name: &str, seconds: f32, players: u8) -> Option<usize> {
+        self.change(difficulty, |table| table.insert_team(name, f64::from(seconds), players))
+    }
+
+    /// Меняет имя результата, уже записанного под прежним именем `from`, на набранное `to`.
+    /// Возвращает место результата.
+    fn rename(&mut self, difficulty: Difficulty, from: &str, to: &str, seconds: f32, players: u8) -> Option<usize> {
+        self.change(difficulty, |table| table.rename(from, to, f64::from(seconds), players))
+    }
+
+    /// Правка таблицы уровня с записью файла. Перед правкой в таблицу вливается файл: вторая копия
+    /// игры (две сетевые копии на одном компьютере) могла дописать в него свои рекорды.
+    fn change(&mut self, difficulty: Difficulty, edit: impl FnOnce(&mut Records) -> Option<usize>) -> Option<usize> {
         let index = difficulty.index();
         let table = &mut self.tables[index];
-        let place = table.insert_team(name, f64::from(seconds), players);
-        if let Some(path) = self.paths[index].as_deref()
+        let path = self.paths[index].as_deref();
+        if let Some(stored) = path.and_then(Records::read) {
+            table.merge(&stored);
+        }
+        let place = edit(table);
+        if let Some(path) = path
             && let Err(error) = table.save(path)
         {
             warn!("Рекорды: не записан {}: {error}", path.display());
@@ -779,6 +797,7 @@ fn prepare_result(
             players: count.0,
             place,
             entry: None,
+            saved_as: name,
             input_delay: GAME_OVER_INPUT_DELAY,
         };
         if let Some(place) = place {
@@ -786,13 +805,17 @@ fn prepare_result(
         }
         return;
     }
-    let table = records.table(difficulty.0);
-    let place = if count.team() { None } else { table.place_for(f64::from(survival.0)) };
+    // Результат, достойный таблицы, записывается сразу под прежним именем: игра, закрытая или
+    // выгруженная системой на вводе имени, его не теряет. Набранное имя потом заменяет прежнее.
+    let last_name = records.table(difficulty.0).last_name.clone();
+    let fits = !count.team() && records.table(difficulty.0).place_for(f64::from(survival.0)).is_some();
+    let place = if fits { records.add(difficulty.0, &last_name, survival.0, 1) } else { None };
     *result = RunResult {
         seconds: survival.0,
         players: 1,
         place,
-        entry: place.map(|_| NameEntry::new(&table.last_name)),
+        entry: place.map(|_| NameEntry::new(&last_name)),
+        saved_as: last_name,
         input_delay: GAME_OVER_INPUT_DELAY,
     };
     if let Some(place) = place {
@@ -994,7 +1017,8 @@ fn game_over_input(
         let last = &records.table(difficulty.0).last_name;
         let name = entry.name().or_else(|| keep_last.then(|| last.clone()));
         if let (true, Some(name)) = (enter || escape, name) {
-            result.place = records.add(difficulty.0, &name, result.seconds, result.players);
+            let saved_as = result.saved_as.clone();
+            result.place = records.rename(difficulty.0, &saved_as, &name, result.seconds, result.players);
             result.entry = None;
         } else if result.entry.as_ref() != Some(&entry) {
             result.entry = Some(entry);

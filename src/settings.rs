@@ -1,9 +1,11 @@
 //! Настройки игрока: качество картинки, громкости, субтитры, вибрация и сложность.
 //!
 //! Всё лежит в одном ресурсе [`Settings`] и в файле `settings.json` рядом с рекордами. Файл
-//! пишется через временный при каждом изменении ресурса. Каждое поле читается с умолчанием,
-//! поэтому прежний файл с одним качеством (`{"quality":"high"}`) читается, а остальное берётся
-//! по умолчанию; файл, который не разбирается, даёт настройки по умолчанию и не мешает запуску.
+//! пишется через временный при каждом изменении ресурса. Каждое поле читается отдельно и с
+//! умолчанием, поэтому прежний файл с одним качеством (`{"quality":"high"}`) читается, а остальное
+//! берётся по умолчанию; поле с негодным значением тоже берётся по умолчанию, не трогая остальные.
+//! Файл, который не разбирается, даёт настройки по умолчанию, остаётся копией `settings.json.bad`
+//! и не мешает запуску.
 //! В браузере файлов нет: настройки живут до перезагрузки страницы.
 //!
 //! Качество применяет `quality.rs` (ресурс `Quality`, его же переключает Q на паузе), громкость —
@@ -124,9 +126,25 @@ impl Settings {
         f32::from(self.master.min(100)) / 100.0 * f32::from(part.min(100)) / 100.0
     }
 
-    /// Разбирает текст файла: недостающие поля — по умолчанию, громкости не больше 100 %.
+    /// Разбирает текст файла: недостающие и негодные поля — по умолчанию, громкости не больше 100 %.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
-        let mut settings: Settings = serde_json::from_str(json)?;
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let Some(fields) = value.as_object() else {
+            return Err(serde::de::Error::custom("настройки — не объект JSON"));
+        };
+        // Поле по одному: значение, которое не разбирается (громкость 300, неизвестное качество),
+        // отбрасывается одно, остальные настройки остаются.
+        let mut good = serde_json::Map::new();
+        for (key, field) in fields {
+            let mut trial = good.clone();
+            trial.insert(key.clone(), field.clone());
+            if serde_json::from_value::<Settings>(serde_json::Value::Object(trial)).is_ok() {
+                good.insert(key.clone(), field.clone());
+            } else {
+                warn!("Настройки: поле «{key}» не разобрано, взято по умолчанию");
+            }
+        }
+        let mut settings: Settings = serde_json::from_value(serde_json::Value::Object(good))?;
         for volume in [&mut settings.master, &mut settings.music, &mut settings.effects, &mut settings.voice] {
             *volume = (*volume).min(100);
         }
@@ -137,7 +155,7 @@ impl Settings {
     /// Читает настройки из файла. Нет файла — по умолчанию с качеством, которое предлагает
     /// страница браузера, иначе — профиль платформы; испорченный файл — по умолчанию.
     pub fn load(path: Option<&Path>) -> Self {
-        let Some(json) = path.and_then(|path| std::fs::read_to_string(path).ok()) else {
+        let Some(json) = path.and_then(|path| crate::records::read_text(path).ok()) else {
             let quality = crate::platform::quality_hint()
                 .and_then(|name| serde_json::from_value(serde_json::Value::String(name)).ok())
                 .unwrap_or(crate::profile::get().default_quality);
@@ -145,19 +163,17 @@ impl Settings {
         };
         Self::parse(&json).unwrap_or_else(|error| {
             warn!("Настройки: файл не разобран: {error}");
+            if let Some(path) = path {
+                crate::records::keep_broken(path);
+            }
             Self::default()
         })
     }
 
     /// Записывает настройки через временный файл, чтобы прерванная запись не испортила их.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
-        let temporary = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(self).expect("настройки всегда записываются в JSON");
-        std::fs::write(&temporary, json)?;
-        std::fs::rename(&temporary, path)
+        crate::records::write_atomic(path, json.as_bytes())
     }
 }
 
@@ -261,10 +277,26 @@ mod tests {
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(Some(&path)), settings);
-        assert!(!path.with_extension("json.tmp").exists());
+        // Временных файлов не остаётся: в каталоге только настройки.
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         std::fs::write(&path, "{ испорчено").unwrap();
         assert_eq!(Settings::load(Some(&path)), Settings::default());
+        assert!(path.with_extension("json.bad").exists());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn негодное_поле_не_сбрасывает_остальные() {
+        let settings = Settings::parse(r#"{"quality":"ultra","master":300,"music":40,"subtitles":true,"voice":"x"}"#).unwrap();
+        assert_eq!(
+            settings,
+            Settings {
+                music: 40,
+                subtitles: true,
+                ..Settings::default()
+            }
+        );
+        assert!(Settings::parse("[]").is_err());
     }
 
     #[test]
