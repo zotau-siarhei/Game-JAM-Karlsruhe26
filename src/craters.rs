@@ -55,8 +55,8 @@ fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Вырывает кратеры по взрывам, помечает на пересборку изменённые участки и их соседей по краю
-/// и сообщает об изменении рельефа во всей зоне кратера: чаша и вал.
+/// Вырывает кратеры по взрывам, помечает на пересборку участки, меш которых опирается на
+/// изменённые вершины, и сообщает об изменении рельефа во всей зоне кратера: чаша и вал.
 pub fn dig_craters(
     mut commands: Commands,
     mut explosions: MessageReader<Explosion>,
@@ -64,7 +64,6 @@ pub fn dig_craters(
     visible: Res<VisibleChunks>,
     mut changes: MessageWriter<TerrainChanged>,
 ) {
-    let mut changed: Vec<IVec2> = Vec::new();
     // Высоты взрывов — до первого кратера кадра: снаряд залпа, упавший в ту же воронку, не «в воздухе».
     let blasts: Vec<(Explosion, f32)> = explosions
         .read()
@@ -78,20 +77,20 @@ pub fn dig_craters(
         let r = explosion.radius;
         let depth = r * DEPTH_PER_RADIUS * explosion.power * share;
         if depth >= MIN_DEPTH {
-            changed.extend(terrain.apply_crater(
-                explosion.position,
-                r,
-                depth,
-                r * RIM_PER_RADIUS * explosion.power * share,
-            ));
+            terrain.apply_crater(explosion.position, r, depth, r * RIM_PER_RADIUS * explosion.power * share);
             changes.write(TerrainChanged {
                 center: explosion.position,
                 radius: r * CRATER_EXTENT,
             });
         }
-        changed.extend(scorch(&mut terrain, explosion.position, r * SCORCH_REACH, explosion.power));
+        let reach = r * SCORCH_REACH;
+        if !scorch(&mut terrain, explosion.position, reach, explosion.power).is_empty() {
+            // Пятно шире кратера: в его квадрате все изменённые вершины. Соседи по краю
+            // пересобираются, только если квадрат до них доходит.
+            let p = explosion.position.xz();
+            visible.mark_area(&mut commands, (p - reach).floor().as_ivec2(), (p + reach).ceil().as_ivec2());
+        }
     }
-    visible.mark_dirty(&mut commands, changed);
 }
 
 /// Затемняет цвета вершин вокруг взрыва, сохраняя оттенок рельефа: вокруг кратера остаётся

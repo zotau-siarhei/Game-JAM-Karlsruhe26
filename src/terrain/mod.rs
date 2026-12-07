@@ -3,8 +3,13 @@
 //!
 //! Как менять рельеф (кратеры): записать новые высоты и цвета в `Terrain::chunk_mut`,
 //! затем пометить на пересборку изменённые участки и их соседей по краю:
-//! `VisibleChunks::mark_dirty`. Участки вне сцены помечать не нужно: их меш соберётся
-//! из изменённых данных, когда они снова появятся.
+//! `VisibleChunks::mark_dirty`, или, если известен прямоугольник изменённых вершин, только
+//! участки, чей меш на них опирается: `VisibleChunks::mark_area`. Участки вне сцены помечать
+//! не нужно: их меш соберётся из изменённых данных, когда они снова появятся.
+//!
+//! Подгрузка ставит ближнее кольцо участков сразу, а дальние — не больше [`NEW_PER_FRAME`] за кадр,
+//! ближние первыми: генерация участка из шума на телефоне — несколько миллисекунд, а при переходе
+//! границы участка появляется целый ряд.
 
 mod generator;
 mod mesh;
@@ -27,6 +32,13 @@ pub const LOAD_RADIUS: i32 = 3;
 
 /// Участки дальше этого радиуса убираются из сцены. Запас в одно кольцо против мигания на границе.
 const UNLOAD_RADIUS: i32 = LOAD_RADIUS + 1;
+
+/// Участки не дальше этого кольца от центра подгрузки ставятся сразу, в том же кадре.
+const NEAR_RING: i32 = 1;
+
+/// Сколько участков дальше [`NEAR_RING`] ставится за кадр. Пустая сцена (новый мир, перенос
+/// дальше кольца выгрузки) загружается целиком сразу: под занавесом, без дыр.
+const NEW_PER_FRAME: usize = 1;
 
 /// Сид для отладки: `Some(n)` даёт один и тот же рельеф при каждом запуске.
 const DEBUG_SEED: Option<u32> = None;
@@ -70,6 +82,8 @@ pub struct VisibleChunks {
     centers: Vec<IVec2>,
     /// Сущности мешей по координатам участков.
     entities: HashMap<IVec2, Entity>,
+    /// Не все участки вокруг центров поставлены: подгрузка продолжится в следующем кадре.
+    pending: bool,
 }
 
 impl VisibleChunks {
@@ -105,6 +119,30 @@ impl VisibleChunks {
             }
         }
     }
+
+    /// Помечает на пересборку только эти участки, без соседей. Участки вне сцены пропускаются.
+    pub fn mark_chunks(&self, commands: &mut Commands, coords: impl IntoIterator<Item = IVec2>) {
+        for coord in coords {
+            if let Some(entity) = self.entity(coord) {
+                commands.entity(entity).try_insert(ChunkDirty);
+            }
+        }
+    }
+
+    /// Помечает на пересборку участки, меш которых опирается на вершины мировой сетки в
+    /// прямоугольнике `lo..=hi`: см. [`chunks_using`].
+    pub fn mark_area(&self, commands: &mut Commands, lo: IVec2, hi: IVec2) {
+        self.mark_chunks(commands, chunks_using(lo, hi));
+    }
+}
+
+/// Участки, меш которых опирается на вершины мировой сетки в прямоугольнике `lo..=hi`
+/// (включительно): участок берёт высоты и цвета своих вершин `origin..=origin + CHUNK_SIZE`, а для
+/// нормалей на краю — ещё по вершине за краем.
+pub fn chunks_using(lo: IVec2, hi: IVec2) -> impl Iterator<Item = IVec2> {
+    let a = (lo - IVec2::splat(2)).div_euclid(IVec2::splat(CHUNK_SIZE));
+    let b = (hi + IVec2::ONE).div_euclid(IVec2::splat(CHUNK_SIZE));
+    (a.y..=b.y).flat_map(move |z| (a.x..=b.x).map(move |x| IVec2::new(x, z)))
 }
 
 /// Общий материал всех участков: белый, окраску дают цвета вершин.
@@ -171,40 +209,61 @@ pub fn stream_chunks(
     foci: Option<Res<StreamFoci>>,
 ) {
     let centers = stream_centers(focus.0, foci.as_ref().map_or(&[][..], |f| &f.0));
-    if visible.centers == centers {
+    if visible.centers == centers && !visible.pending {
         return;
     }
-    visible.centers = centers.clone();
+    if visible.centers != centers {
+        visible.centers = centers.clone();
+        visible.entities.retain(|&coord, &mut entity| {
+            let far = centers.iter().all(|center| (coord - *center).abs().max_element() > UNLOAD_RADIUS);
+            if far {
+                commands.entity(entity).despawn();
+            }
+            !far
+        });
+    }
 
-    visible.entities.retain(|&coord, &mut entity| {
-        let far = centers.iter().all(|center| (coord - *center).abs().max_element() > UNLOAD_RADIUS);
-        if far {
-            commands.entity(entity).despawn();
-        }
-        !far
-    });
-
-    for center in &centers {
+    // Недостающие участки по удалению от центра, фокус первым: квадрат удаления, номер центра,
+    // кольцо, координаты.
+    let mut missing: Vec<(i32, usize, i32, IVec2)> = Vec::new();
+    for (index, center) in centers.iter().enumerate() {
         for dz in -LOAD_RADIUS..=LOAD_RADIUS {
             for dx in -LOAD_RADIUS..=LOAD_RADIUS {
                 let coord = *center + IVec2::new(dx, dz);
-                if visible.entities.contains_key(&coord) {
-                    continue;
+                if !visible.entities.contains_key(&coord) {
+                    missing.push((dx * dx + dz * dz, index, dx.abs().max(dz.abs()), coord));
                 }
-                terrain.chunk(coord);
-                let origin = chunk_origin(coord);
-                let entity = commands
-                    .spawn((
-                        ChunkMesh(coord),
-                        Mesh3d(meshes.add(build_chunk_mesh(&terrain, coord))),
-                        MeshMaterial3d(material.0.clone()),
-                        Transform::from_xyz(origin.x, 0.0, origin.y),
-                    ))
-                    .id();
-                visible.entities.insert(coord, entity);
             }
         }
     }
+    missing.sort_by_key(|&(distance, index, _, coord)| (distance, index, coord.x, coord.y));
+    let everything = visible.entities.is_empty();
+    let mut budget = NEW_PER_FRAME;
+    let mut pending = false;
+    for (_, _, ring, coord) in missing {
+        if visible.entities.contains_key(&coord) {
+            continue;
+        }
+        if !everything && ring > NEAR_RING {
+            if budget == 0 {
+                pending = true;
+                break;
+            }
+            budget -= 1;
+        }
+        terrain.chunk(coord);
+        let origin = chunk_origin(coord);
+        let entity = commands
+            .spawn((
+                ChunkMesh(coord),
+                Mesh3d(meshes.add(build_chunk_mesh(&terrain, coord))),
+                MeshMaterial3d(material.0.clone()),
+                Transform::from_xyz(origin.x, 0.0, origin.y),
+            ))
+            .id();
+        visible.entities.insert(coord, entity);
+    }
+    visible.pending = pending;
 }
 
 /// Пересобирает меши участков, помеченных `ChunkDirty`.
@@ -284,18 +343,62 @@ mod tests {
         app.update();
         let far = IVec2::new(8, 0);
         assert_eq!(app.world().resource::<VisibleChunks>().entity(far), None);
-        // Напарник в 260 м восточнее: участки вокруг обоих.
+        // Напарник в 260 м восточнее: участки вокруг обоих. Под ним — сразу, дальние — по одному за кадр.
         app.world_mut().resource_mut::<StreamFoci>().0 = vec![Vec3::new(far.x as f32 * CHUNK_SIZE as f32 + 5.0, 0.0, 5.0)];
         app.update();
         let side = (2 * LOAD_RADIUS + 1) as usize;
         assert!(app.world().resource::<VisibleChunks>().entity(far).is_some());
         assert!(app.world().resource::<VisibleChunks>().entity(IVec2::ZERO).is_some());
+        assert!(chunk_entities(&mut app) < 2 * side * side);
+        for _ in 0..side * side {
+            app.update();
+        }
         assert_eq!(chunk_entities(&mut app), 2 * side * side);
+        assert!(!app.world().resource::<VisibleChunks>().pending);
         // Напарника нет — его участки выгружены, свои на месте.
         app.world_mut().resource_mut::<StreamFoci>().0.clear();
         app.update();
         assert_eq!(app.world().resource::<VisibleChunks>().entity(far), None);
         assert_eq!(chunk_entities(&mut app), side * side);
+    }
+
+    #[test]
+    fn за_кадр_ставится_ближнее_кольцо_и_один_дальний_участок() {
+        let mut app = headless_app();
+        app.update();
+        // Шаг через границу участка на восток: новый ряд из семи участков на краю.
+        move_focus(&mut app, 5.0 + CHUNK_SIZE as f32, 5.0);
+        app.update();
+        let side = (2 * LOAD_RADIUS + 1) as usize;
+        let edge = |app: &App| {
+            (-LOAD_RADIUS..=LOAD_RADIUS)
+                .filter(|&z| app.world().resource::<VisibleChunks>().entity(IVec2::new(1 + LOAD_RADIUS, z)).is_some())
+                .count()
+        };
+        assert_eq!(edge(&app), 1, "ближний к фокусу участок ряда первым");
+        assert!(app.world().resource::<VisibleChunks>().entity(IVec2::new(1 + LOAD_RADIUS, 0)).is_some());
+        for _ in 1..side {
+            app.update();
+        }
+        assert_eq!(edge(&app), side);
+        assert!(!app.world().resource::<VisibleChunks>().pending);
+    }
+
+    #[test]
+    fn участки_под_вершинами_с_запасом_на_нормали() {
+        let set = |lo: IVec2, hi: IVec2| {
+            let mut v: Vec<IVec2> = chunks_using(lo, hi).collect();
+            v.sort_by_key(|c| (c.x, c.y));
+            v
+        };
+        // Внутри участка — только он.
+        assert_eq!(set(IVec2::new(5, 5), IVec2::new(10, 10)), vec![IVec2::ZERO]);
+        // Вершина 1 нужна нормали крайней вершины западного соседа, 31 — восточного.
+        assert_eq!(set(IVec2::new(1, 5), IVec2::new(1, 5)), vec![IVec2::new(-1, 0), IVec2::ZERO]);
+        assert_eq!(set(IVec2::new(31, 5), IVec2::new(31, 5)), vec![IVec2::ZERO, IVec2::new(1, 0)]);
+        // Общая вершина на границе — в обоих участках.
+        assert_eq!(set(IVec2::new(32, 5), IVec2::new(32, 5)), vec![IVec2::ZERO, IVec2::new(1, 0)]);
+        assert_eq!(set(IVec2::new(-1, 5), IVec2::new(-1, 5)), vec![IVec2::new(-1, 0), IVec2::ZERO]);
     }
 
     #[test]

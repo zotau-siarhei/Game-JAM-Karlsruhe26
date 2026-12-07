@@ -264,8 +264,11 @@ pub struct Tracks {
     pending_feet: Vec<Footprint>,
     /// На сколько продавлена вершина мировой сетки, м.
     pressed: HashMap<IVec2, f32>,
-    /// Участки рельефа, изменённые колеёй с последней пачки.
+    /// Участки рельефа, изменённые колеёй с последней пачки: по ним пересобираются меши следов.
     terrain_dirty: HashSet<IVec2>,
+    /// Участки, меш рельефа которых опирается на продавленные вершины (`terrain::chunks_using`):
+    /// соседи — только если вершина у их края.
+    ground_dirty: HashSet<IVec2>,
     /// Сколько прошло с последней пачки, с.
     clock: f32,
     /// Пачка ушла в этом кадре: пора пересобрать меши следов.
@@ -358,6 +361,8 @@ impl Tracks {
                     }
                 });
                 self.terrain_dirty.extend(changed);
+                let v = IVec2::new(vx, vz);
+                self.ground_dirty.extend(crate::terrain::chunks_using(v, v));
             }
         }
     }
@@ -694,7 +699,9 @@ fn flush(mut commands: Commands, time: Res<Time>, visible: Res<VisibleChunks>, m
             }
         }
     }
-    visible.mark_dirty(&mut commands, changed);
+    // Колея меняет участок под машиной: соседи по краю пересобираются, только если она у края.
+    let ground: Vec<IVec2> = tracks.ground_dirty.drain().collect();
+    visible.mark_chunks(&mut commands, ground);
 }
 
 /// Срезает следы по изменениям рельефа, ставит и убирает меши следов вслед за участками в сцене
@@ -722,13 +729,23 @@ fn cut_and_rebuild(
     }
     let tracks = &mut *tracks;
     let rebuild = std::mem::take(&mut tracks.flushed) || urgent;
-    for (coord, chunk) in tracks.chunks.iter_mut() {
-        match (visible.entity(*coord).is_some(), chunk.entity) {
-            (false, Some(entity)) => {
+    // Меши следов есть только у участков в сцене: убирать их надо, лишь когда сцена изменилась.
+    // Дальше обходятся только участки в сцене, а не вся история забега.
+    if visible.is_changed() {
+        for (coord, chunk) in tracks.chunks.iter_mut() {
+            if visible.entity(*coord).is_none()
+                && let Some(entity) = chunk.entity.take()
+            {
                 commands.entity(entity).try_despawn();
-                chunk.entity = None;
             }
-            (true, None) => {
+        }
+    }
+    for coord in visible.coords() {
+        let Some(chunk) = tracks.chunks.get_mut(&coord) else {
+            continue;
+        };
+        match chunk.entity {
+            None => {
                 let mesh = meshes.add(build_mesh(chunk, &terrain));
                 let entity = commands
                     .spawn((
@@ -744,7 +761,7 @@ fn cut_and_rebuild(
                 chunk.entity = Some(entity);
                 chunk.dirty = false;
             }
-            (true, Some(entity)) if rebuild && chunk.dirty => {
+            Some(entity) if rebuild && chunk.dirty => {
                 chunk.dirty = false;
                 if let Ok(handle) = handles.get(entity)
                     && let Some(mut mesh) = meshes.get_mut(&handle.0)
@@ -976,6 +993,8 @@ mod tests {
         let once = terrain.vertex_height(5, 8);
         assert!(before - once > 0.5 * TREADS_DEPTH, "вершина под опорой продавлена: {before} → {once}");
         assert!(!tracks.terrain_dirty.is_empty());
+        // Вершины далеко от края участка: соседние меши рельефа не пересобираются.
+        assert_eq!(tracks.ground_dirty.iter().copied().collect::<Vec<_>>(), vec![IVec2::ZERO]);
         for _ in 0..10 {
             tracks.press(&mut terrain, center, 0.6, TREADS_DEPTH);
         }
