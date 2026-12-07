@@ -23,6 +23,9 @@ const CLOCK_SKEW: u64 = 300;
 /// при недоступном Google каждый вход ждал бы таймаута запроса.
 const REFETCH_PAUSE: Duration = Duration::from_secs(60);
 
+/// Ключей нет совсем (первая загрузка не удалась): повтор не чаще этого.
+const EMPTY_RETRY: Duration = Duration::from_secs(5);
+
 /// `id_token` Google — 1–2 КБ; длиннее — не токен, ключи ради него не качаются.
 const MAX_TOKEN: usize = 8 * 1024;
 
@@ -208,9 +211,11 @@ impl KeyCache {
         result
     }
 
-    /// Прошлая загрузка (удачная или нет) была давно.
+    /// Прошлая загрузка (удачная или нет) была давно: при пустом кэше хватает [`EMPTY_RETRY`] — без ключей
+    /// никто не войдёт, а Google мог уже ответить.
     fn may_fetch(&self) -> bool {
-        self.fetched_at.is_none_or(|at| at.elapsed() >= REFETCH_PAUSE)
+        let pause = if self.keys.is_some() { REFETCH_PAUSE } else { EMPTY_RETRY };
+        self.fetched_at.is_none_or(|at| at.elapsed() >= pause)
     }
 
     /// Скачивает ключи. Ошибка при непустом кэше не страшна: работаем на прежних ключах.

@@ -29,8 +29,9 @@ pub const MAX_ROOMS: usize = 500;
 pub const CREATIONS_PER_MINUTE: usize = 5;
 /// Неудачных входов по коду за минуту у аккаунта не больше: дальше — «не найдено» без поиска, код не подобрать.
 pub const FAILED_JOINS_PER_MINUTE: usize = 10;
-/// Контрольная точка в `YieldHost` не больше: вместе с адресом хоста `HostChanged` должен влезть в кадр.
-pub const MAX_CHECKPOINT: usize = MAX_FRAME - 16 * 1024;
+/// Адрес узла игрока (`EndpointAddr` в `postcard`): ключ и все его адреса — у машины с десятками сетей
+/// это несколько КБ. Длиннее служба не принимает (`service.rs`).
+pub const MAX_ADDR: usize = 8 * 1024;
 
 /// Номер соединения со службой.
 pub type SessionId = u64;
@@ -257,7 +258,7 @@ impl Rooms {
             }
             ToService::JoinRoom { code } => {
                 let sub = self.sessions[&session].sub.clone();
-                let failed = self.failed_joins.entry(sub).or_default();
+                let failed = self.failed_joins.entry(sub.clone()).or_default();
                 failed.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
                 if failed.len() >= FAILED_JOINS_PER_MINUTE {
                     return error(RoomError::NotFound);
@@ -271,7 +272,12 @@ impl Rooms {
                     return error(RoomError::NotFound);
                 }
                 let mut out = self.leave(session, now);
-                out.extend(self.join(session, &code));
+                let joined = self.join(session, &code);
+                // Любой отказ (полна, идёт забег, хоста нет) — тоже неудачная попытка.
+                if joined.iter().any(|out| matches!(out, Out::Send(_, FromService::RoomError(_)))) {
+                    self.failed_joins.entry(sub).or_default().push(now);
+                }
+                out.extend(joined);
                 out
             }
             ToService::Reconnect { code, player, session_token } => self.reconnect(session, &code, player, session_token, now),
@@ -297,8 +303,7 @@ impl Rooms {
                 None => error(RoomError::NotAllowed),
             },
             ToService::YieldHost { checkpoint } => match self.hosted_room(session) {
-                // Слишком большая точка не влезла бы в `HostChanged`: смена хоста идёт без неё.
-                Some(code) => self.migrate(&code, now, (checkpoint.len() <= MAX_CHECKPOINT).then_some(checkpoint)),
+                Some(code) => self.migrate(&code, now, Some(checkpoint)),
                 None => error(RoomError::NotAllowed),
             },
             // Подсказка клиента: решает служба по `Alive`.
@@ -481,12 +486,10 @@ impl Rooms {
         room.host = Some(next);
         room.host_alive = now;
         self.host_changes += 1;
-        let changed = FromService::HostChanged {
-            epoch: room.epoch,
-            player: next,
-            addr: room.seats[&next].addr.clone(),
-            checkpoint,
-        };
+        let addr = room.seats[&next].addr.clone();
+        // Точка, с которой `HostChanged` не влез бы в кадр, не отправляется: смена хоста идёт без неё.
+        let checkpoint = checkpoint.filter(|point| point.len() + addr.len() + 64 <= MAX_FRAME);
+        let changed = FromService::HostChanged { epoch: room.epoch, player: next, addr, checkpoint };
         room.connected().map(|(_, session)| Out::Send(session, changed.clone())).collect()
     }
 

@@ -21,7 +21,7 @@ use crate::protocol::{
     encode_frame,
 };
 use crate::relay::Allowed;
-use crate::rooms::{Out, Rooms, SessionId};
+use crate::rooms::{MAX_ADDR, Out, Rooms, SessionId};
 
 /// Простой соединения дольше этого — обрыв. Игра шлёт keep-alive раз в 10 с.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,10 +38,8 @@ const LOAD_LOG: Duration = Duration::from_secs(60);
 const MAX_CONNECTIONS: usize = 1000;
 /// Соединений до входа (`Hello` и проверка `id_token`) одновременно не больше.
 const MAX_PENDING: usize = 64;
-/// Кадр `Hello`: `id_token` Google (1–2 КБ) и адрес узла.
-const MAX_HELLO: usize = 16 * 1024;
-/// Адрес узла игрока (`EndpointAddr` в `postcard`): ключ и несколько адресов.
-const MAX_ADDR: usize = 2 * 1024;
+/// Кадр `Hello`: `id_token` Google (1–2 КБ) и адрес узла ([`MAX_ADDR`]).
+const MAX_HELLO: usize = 32 * 1024;
 /// Очередь событий актёру: полна — читатели соединений ждут (QUIC придерживает отправителя).
 const EVENT_QUEUE: usize = 1024;
 /// Ответов в очереди одного соединения не больше — и по числу, и по байтам: клиент, который не читает
@@ -55,7 +53,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_FRAMES: u32 = 100;
 const RATE_BYTES: usize = 4 * MAX_FRAME;
-/// `Alive` одного соединения передаётся актёру не чаще (игра шлёт раз в 0,5 с).
+/// `Alive` одного соединения передаётся актёру не чаще (игра шлёт раз в 0,5 с); при полной очереди ждёт,
+/// а не теряется — иначе под нагрузкой служба сменила бы живого хоста.
 const ALIVE_GAP: Duration = Duration::from_millis(100);
 
 /// Что актёр велит соединению: готовый кадр или закрытие с причиной.
@@ -231,9 +230,9 @@ impl Rate {
     }
 }
 
-/// Отказ до входа: причина, затем закрытие.
+/// Отказ: причина (не дольше 2 с — клиент мог не читать), затем закрытие.
 async fn refuse(connection: &Connection, send: &mut SendStream, reason: ServiceError) {
-    let _ = write_frame(send, &FromService::Refused(reason)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), write_frame(send, &FromService::Refused(reason))).await;
     let _ = send.finish();
     // Дать кадру уйти до закрытия соединения.
     let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
@@ -245,6 +244,7 @@ async fn refuse(connection: &Connection, send: &mut SendStream, reason: ServiceE
 async fn sign_in(
     connection: &Connection,
     verifier: Arc<dyn Verify>,
+    entry: OwnedSemaphorePermit,
 ) -> Result<(SendStream, RecvStream, String, DeviceClass, Vec<u8>), (Option<SendStream>, ServiceError)> {
     let endpoint = connection.remote_id();
     let (send, mut recv) = connection.accept_bi().await.map_err(|_| (None, ServiceError::BadRequest))?;
@@ -258,8 +258,13 @@ async fn sign_in(
     if !own_addr(&addr, endpoint) {
         return Err((Some(send), ServiceError::BadRequest));
     }
-    // Проверка блокирует поток (ключи Google по HTTPS); одновременно их не больше [`MAX_PENDING`].
-    let verified = tokio::task::spawn_blocking(move || verifier.verify(&id_token)).await;
+    // Проверка блокирует поток (ключи Google по HTTPS); одновременно их не больше [`MAX_PENDING`]: место входа
+    // держит сама проверка и освобождает, только когда она закончилась, даже если вход уже вышел по таймауту.
+    let verified = tokio::task::spawn_blocking(move || {
+        let _entry = entry;
+        verifier.verify(&id_token)
+    })
+    .await;
     match verified {
         Ok(Ok(sub)) => Ok((send, recv, sub, device_class, addr)),
         Ok(Err(IdError::KeysUnavailable(error))) => {
@@ -274,14 +279,13 @@ async fn sign_in(
 /// Одно соединение игрока: `Hello`, проверка входа, затем пакеты в обе стороны.
 async fn serve(connection: Connection, events: mpsc::Sender<Event>, verifier: Arc<dyn Verify>, entry: OwnedSemaphorePermit) {
     let endpoint = connection.remote_id();
-    let signed = match tokio::time::timeout(HELLO_TIMEOUT, sign_in(&connection, verifier)).await {
+    let signed = match tokio::time::timeout(HELLO_TIMEOUT, sign_in(&connection, verifier, entry)).await {
         Ok(result) => result,
         Err(_) => Err((None, ServiceError::BadRequest)),
     };
     let (mut send, mut recv, sub, device, addr) = match signed {
         Ok(signed) => signed,
         Err((Some(mut send), reason)) => {
-            drop(entry);
             refuse(&connection, &mut send, reason).await;
             return;
         }
@@ -290,9 +294,6 @@ async fn serve(connection: Connection, events: mpsc::Sender<Event>, verifier: Ar
             return;
         }
     };
-    // Вход проверен: место среди входящих свободно для следующего.
-    drop(entry);
-
     let (directives_tx, mut directives) = mpsc::channel(OUTBOX);
     let queued = Arc::new(AtomicUsize::new(0));
     let outbox = Outbox { directives: directives_tx, queued: queued.clone(), connection: connection.clone() };
@@ -347,8 +348,7 @@ async fn serve(connection: Connection, events: mpsc::Sender<Event>, verifier: Ar
                 }
                 if let Ok(ServiceDatagram::Alive { epoch }) = postcard::from_bytes(&datagram) {
                     last = Some(Instant::now());
-                    // Очередь полна — `Alive` не ждёт: следующий придёт через 0,5 с.
-                    if let Err(mpsc::error::TrySendError::Closed(_)) = events.try_send(Event::Alive(session, epoch)) {
+                    if events.send(Event::Alive(session, epoch)).await.is_err() {
                         break;
                     }
                 }
@@ -401,13 +401,12 @@ async fn run_actor(mut inbox: mpsc::Receiver<Event>, allowed: Allowed, relay_byt
             // разбирается до суда: после остановки процесса `Alive` в очереди раньше, чем суд о потере хоста.
             biased;
             _ = tick.tick() => {
-                let mut out = Vec::new();
                 for _ in 0..EVENT_QUEUE {
                     let Ok(event) = inbox.try_recv() else { break };
-                    out.extend(handle_event(&mut rooms, &mut outboxes, event));
+                    let out = handle_event(&mut rooms, &mut outboxes, event);
+                    deliver(&outboxes, out);
                 }
-                out.extend(rooms.tick(Instant::now()));
-                out
+                rooms.tick(Instant::now())
             }
             event = inbox.recv() => {
                 let Some(event) = event else { break };
@@ -429,26 +428,31 @@ async fn run_actor(mut inbox: mpsc::Receiver<Event>, allowed: Allowed, relay_byt
                 continue;
             }
         };
-        for out in out {
-            match out {
-                Out::Send(session, packet) => {
-                    if let Some(outbox) = outboxes.get(&session) {
-                        outbox.send(&packet);
-                    }
-                }
-                Out::Close(session, reason) => {
-                    if let Some(outbox) = outboxes.get(&session) {
-                        outbox.close(reason);
-                    }
-                }
-            }
-        }
+        deliver(&outboxes, out);
         // Допуск ретранслятора переписывается, только если состав узлов изменился.
         let now_allowed = rooms.relay_allowed();
         if allowed.read().is_ok_and(|set| *set != now_allowed)
             && let Ok(mut set) = allowed.write()
         {
             *set = now_allowed;
+        }
+    }
+}
+
+/// Ответы — в очереди соединений.
+fn deliver(outboxes: &HashMap<SessionId, Outbox>, out: Vec<Out>) {
+    for out in out {
+        match out {
+            Out::Send(session, packet) => {
+                if let Some(outbox) = outboxes.get(&session) {
+                    outbox.send(&packet);
+                }
+            }
+            Out::Close(session, reason) => {
+                if let Some(outbox) = outboxes.get(&session) {
+                    outbox.close(reason);
+                }
+            }
         }
     }
 }
