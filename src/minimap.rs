@@ -300,8 +300,8 @@ fn collect_dangers(
 }
 
 /// Раздаёт метки набора врагам, боссу, поездам, ящикам, аптечкам, отметкам опасности,
-/// капсулам и авиаударам. Новая метка — свой запрос в параметрах и строка `targets.extend`
-/// в порядке важности.
+/// капсулам и авиаударам. Новая метка — свой запрос в параметрах, строка `targets.extend` и
+/// её важность в [`Mark::rank`].
 #[allow(clippy::too_many_arguments)]
 fn update_markers(
     time: Res<Time>,
@@ -316,6 +316,7 @@ fn update_markers(
     cars: Query<(&Transform, &Visibility), With<Car>>,
     dangers: Res<DangerMarks>,
     mut markers: Query<(&Marker, &mut Node, &mut BackgroundColor, &mut BorderColor)>,
+    mut targets: Local<Vec<(Vec2, Mark)>>,
 ) {
     let Some(rover) = rover.iter().next() else {
         return;
@@ -323,8 +324,8 @@ fn update_markers(
     let flat = |t: &Transform| Vec2::new(t.translation.x, t.translation.z);
     let center = flat(rover);
     let blink = (time.elapsed_secs() * 5.0).fract() < 0.6;
-    // Важные метки первыми: набор ограничен.
-    let mut targets: Vec<(Vec2, Mark)> = Vec::new();
+    // Порядок списка — порядок отрисовки: позже — поверх.
+    targets.clear();
     // Напарники — первыми: подбитый мигает.
     targets.extend(
         mates
@@ -348,7 +349,7 @@ fn update_markers(
             .map(|(t, golden)| (flat(t), if golden { Mark::Upgrade } else { Mark::Crate })),
     );
     targets.extend(medkits.iter().map(|t| (flat(t), Mark::Medkit)));
-    targets.truncate(POOL);
+    keep_important(&mut targets, center);
 
     for (marker, mut node, mut color, mut border) in &mut markers {
         let Some((p, mark)) = targets.get(marker.0) else {
@@ -381,6 +382,58 @@ fn update_markers(
     }
 }
 
+impl Mark {
+    /// Важность метки, когда меток больше набора: меньше — важнее. Аптечка и золотой ящик рядом
+    /// важнее далёких врагов поздней командной волны.
+    fn rank(self) -> u8 {
+        match self {
+            Mark::Mate { .. } => 0,
+            Mark::Boss => 1,
+            Mark::Interceptor => 2,
+            Mark::Danger | Mark::Capsule | Mark::Strike => 3,
+            Mark::Upgrade | Mark::Medkit => 4,
+            Mark::Enemy => 5,
+            Mark::Service => 6,
+            Mark::Train => 7,
+            Mark::Crate => 8,
+        }
+    }
+}
+
+/// Меток больше набора: остаются [`POOL`] самых важных, из равных — ближние к `center`. Порядок
+/// оставшихся (порядок отрисовки) не меняется.
+fn keep_important(targets: &mut Vec<(Vec2, Mark)>, center: Vec2) {
+    if targets.len() <= POOL {
+        return;
+    }
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ((pa, ma), (pb, mb)) = (targets[a], targets[b]);
+        ma.rank()
+            .cmp(&mb.rank())
+            .then(pa.distance_squared(center).total_cmp(&pb.distance_squared(center)))
+    });
+    let mut keep = vec![false; targets.len()];
+    for &i in &order[..POOL] {
+        keep[i] = true;
+    }
+    let mut index = 0;
+    targets.retain(|_| {
+        index += 1;
+        keep[index - 1]
+    });
+}
+
+/// Байт канала с гаммой 2,2 для доли 0..1: по таблице, а не `powf` на каждый пиксель местности.
+fn gamma_byte(c: f32) -> u8 {
+    const STEPS: usize = 4096;
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..STEPS).map(|i| ((i as f32 / (STEPS - 1) as f32).powf(1.0 / 2.2) * 255.0) as u8).collect()
+    });
+    table[(c.clamp(0.0, 1.0) * (STEPS - 1) as f32).round() as usize]
+}
+
 /// Пиксель текстуры для точки `delta` метров от лунохода, если она внутри круга.
 fn pixel_of(delta: Vec2) -> Option<(usize, usize)> {
     if delta.length() >= RANGE {
@@ -396,6 +449,7 @@ fn pixel_of(delta: Vec2) -> Option<(usize, usize)> {
 #[allow(clippy::too_many_arguments)]
 fn draw_terrain(
     time: Res<Time<Real>>,
+    virtual_time: Res<Time<Virtual>>,
     terrain: Res<Terrain>,
     settlements: Res<Settlements>,
     mut texture: ResMut<MinimapTexture>,
@@ -407,7 +461,8 @@ fn draw_terrain(
     lava: Res<crate::lava::LavaPools>,
 ) {
     texture.timer -= time.delta_secs();
-    if texture.timer > 0.0 || state.get().in_menu() {
+    // На паузе одиночной игры мир стоит: перерисовывать нечего.
+    if texture.timer > 0.0 || state.get().in_menu() || virtual_time.is_paused() {
         return;
     }
     texture.timer = REDRAW;
@@ -422,7 +477,7 @@ fn draw_terrain(
     };
     let center = Vec2::new(rover.translation.x, rover.translation.z);
     let step = RANGE * 2.0 / TEXTURE as f32;
-    let to_srgb = |c: f32| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+    let to_srgb = gamma_byte;
     let put = |data: &mut [u8], x: usize, y: usize, rgb: [u8; 3]| {
         let i = (y * TEXTURE + x) * 4;
         data[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 230]);
@@ -441,15 +496,15 @@ fn draw_terrain(
             put(data, x, y, [to_srgb(color[0] * 0.8), to_srgb(color[1] * 0.8), to_srgb(color[2] * 0.8)]);
         }
     }
-    // Пути: серые точки вдоль ближайших линий.
+    // Пути: серые точки вдоль ближайших линий. Шаг — по номеру точки: дробный шаг, прибавленный
+    // к большой координате, мог бы её не сдвинуть, и цикл не кончился бы.
+    let dots = (RANGE * 2.0 / (step * 0.7)).ceil() as usize;
     for near in terrain.lines().near(center, RANGE) {
-        let mut s = near.s - RANGE;
-        while s < near.s + RANGE {
-            let p = terrain.lines().point(near.line, s);
+        for k in 0..dots {
+            let p = terrain.lines().point(near.line, near.s - RANGE + k as f32 * step * 0.7);
             if let Some((x, y)) = pixel_of(p - center) {
                 put(data, x, y, [150, 145, 140]);
             }
-            s += step * 0.7;
         }
     }
     // Дома: тёмные квадраты по прямоугольнику.
@@ -459,6 +514,10 @@ fn draw_terrain(
         };
         let footprint = state.footprint();
         let half = state.kind.half_extents();
+        // Дом за краем карты не красит ни одного пикселя.
+        if footprint.center.distance(center) > RANGE + half.length() {
+            continue;
+        }
         let mut lx = -half.x;
         while lx <= half.x {
             let mut lz = -half.y;
@@ -496,7 +555,9 @@ fn draw_terrain(
         if corners.len() == 4 {
             for i in 0..4 {
                 let (a, b) = (corners[i], corners[(i + 1) % 4]);
-                let n = (a.distance(b) / (step * 0.7)).ceil() as usize;
+                // Угол кадра почти у горизонта даёт очень далёкую точку: точек — не больше, чем
+                // поместится на карте.
+                let n = ((a.distance(b) / (step * 0.7)).ceil() as usize).min(TEXTURE * 4);
                 for k in 0..=n {
                     if let Some((x, y)) = pixel_of(a.lerp(b, k as f32 / n.max(1) as f32) - center) {
                         put(data, x, y, [235, 235, 235]);
@@ -521,5 +582,18 @@ mod tests {
         let far = marker_offset(Vec2::new(-500.0, 500.0));
         assert!((far.length() - (RADIUS - MARKER)).abs() < 1e-3);
         assert!(far.x < 0.0 && far.y > 0.0);
+    }
+
+    #[test]
+    fn при_переполнении_аптечка_остаётся_а_уходят_далёкие_враги() {
+        let mut targets: Vec<(Vec2, Mark)> =
+            (0..POOL + 6).map(|i| (Vec2::new(i as f32 * 10.0, 0.0), Mark::Enemy)).collect();
+        targets.push((Vec2::new(5.0, 0.0), Mark::Medkit));
+        keep_important(&mut targets, Vec2::ZERO);
+        assert_eq!(targets.len(), POOL);
+        // Порядок отрисовки прежний: аптечка последней.
+        assert!(targets.last().is_some_and(|(_, mark)| *mark == Mark::Medkit));
+        // Ушли самые далёкие враги.
+        assert!(targets.iter().all(|(p, _)| p.x < (POOL - 1) as f32 * 10.0 + 1.0));
     }
 }
