@@ -411,6 +411,13 @@ cargo test                                  # тесты
   `--env SPACE_GUARD_GPU_LOST_TEST=<секунд>`). Лог-файл забирай после закрытия игры: пока она пишет, копия обрывается. meshoptimizer требует
   libc++ (`ios.rs`) и `IPHONEOS_DEPLOYMENT_TARGET=16.0` (скрипт). Бесплатная команда Apple: если с устройства
   удалить последнее её приложение, доверие разработчику пропадает и его надо дать заново в настройках.
+- Сборка под macOS для раздачи: `scripts/build-macos.sh` (`--arch=arm64|x86_64`, по умолчанию универсальная —
+  Apple Silicon и Intel в одном файле через `lipo`; `--fast`, `--run`) собирает `target/macos/SpaceGuard.app` (ассеты
+  в `Contents/MacOS/assets`, иконка из `android/icon/source.png`, macOS 11+) и zip рядом. Клиент Google вшивается из
+  окружения или `google-auth.txt`, сервер — константы VPS (`SPACE_GUARD_BUILD_*` скрипт сбрасывает). Подпись ad-hoc
+  без нотаризации: на чужом Mac первый запуск — «Конфиденциальность и безопасность → Всё равно открыть» или
+  `xattr -dr com.apple.quarantine SpaceGuard.app`. Нужны `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+  Для разработки по-прежнему `cargo run`.
 - Профили платформ — `src/profile.rs`, значения в `assets/platform/profiles.json` (вшит в сборку): плотность
   кадра, тени, MSAA, FXAA (там, где нет MSAA), bloom, предел кадров, обломки, огни и вспышки, упрощение моделей, размер текстур,
   прогрев, пулы потоков, ступень и ввод по умолчанию, «Выход» в меню, звук в фоне. Профиль наследует
