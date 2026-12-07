@@ -69,10 +69,10 @@
   к ней доступа не имеет.
 - Итог в карточке: «No data collected», «No data shared».
 
-### Выпуск с мультиплеером (ветка `uplink`)
+### Выпуск с мультиплеером (с 0.5.0)
 
-Пока в Play выпуски без сети, действуют ответы выше. Выпуск с «Мультиплеером» (вход Google, сервер комнат,
-ретранслятор; `PRIVACY.md` уже описывает его) меняет анкеты так:
+Ответы выше — для выпусков до 0.4.1, без сети. С 0.5.0 в игре «Мультиплеер» (вход Google, сервер комнат,
+ретранслятор; `PRIVACY.md` его описывает), и анкеты меняются так:
 
 - **App access** — «All or some functionality is restricted»: мультиплеер требует входа в любой аккаунт Google
   (вход по коду на google.com/device). Инструкция для проверки: «Multiplayer → Sign in with Google, enter the
@@ -89,7 +89,7 @@
   - Deletion — данные на сервере не хранятся после закрытия комнаты; на устройстве вход стирается выходом из
     аккаунта в «Мультиплеере» или удалением игры.
 - **Content rating** — «Users can interact» — **Yes**: совместная игра до 4 игроков без чата; другие игроки
-  видят только имя для рекордов (до 5 символов). Передачи местоположения и покупок нет.
+  видят только позывной (до 8 символов, игрок задаёт его сам). Передачи местоположения и покупок нет.
 - Карточка: теги — Shooter, Arcade, Action, **Multiplayer, Co-op**; последнюю строку описания «Fully offline…»
   заменить на «Single player works fully offline. Co-op multiplayer for up to 4 players needs a Google account.
   No ads, no in-app purchases, no data sold.» (`listing.md`).
@@ -125,7 +125,8 @@
 
 ## Выпуск
 
-1. Собрать AAB из `main`: `scripts/build-aab.sh`; сверить отпечаток сертификата в выводе.
+1. Собрать AAB из `main`: `source google-auth.txt && scripts/build-aab.sh` (без клиента Google «Мультиплеер»
+   в сборке пишет «не настроено»); сверить отпечаток сертификата в выводе.
 2. Closed testing (а позже Production) → Create new release → загрузить `target/android/space-guard.aab`.
 3. Release name — версия (например, `0.4.1 (482)`), release notes — из `listing.md`.
 4. Review release → Start rollout. Отчёт pre-launch (автотест на устройствах Firebase) приходит через ~час:

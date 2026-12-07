@@ -6759,7 +6759,7 @@ checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
 
 [[package]]
 name = "space_guard"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arboard",
  "bevy",

@@ -7,8 +7,8 @@
 Графика лежит рядом: значок `icon-512.png` (512×512), обложка `feature-graphic.png` (1024×500), снимки экрана
 `screenshots/*.jpg` (1920×1080, 7 штук; Play берёт от 2 до 8 для телефона). Сняты сборкой для компьютера с профилем `android-high` и `--touch` (`src/debug_shot.rs`).
 
-Категория: **Игры → Аркады** (Arcade). Теги: Shooter, Arcade, Action, Offline, Single player. Выпуск с
-мультиплеером (ветка `uplink`) меняет теги и последнюю строку описания — см. `play-console.md`, «Выпуск с мультиплеером».
+Категория: **Игры → Аркады** (Arcade). Теги: Shooter, Arcade, Action, Multiplayer, Co-op (с 0.5.0, где появился
+мультиплеер; до него — Offline, Single player). Анкеты под мультиплеер — `play-console.md`, «Выпуск с мультиплеером».
 
 ## App name (26 символов)
 
@@ -54,11 +54,27 @@ MADE FOR PHONES
 • Three difficulty levels with their own high-score tables, three graphics quality levels.
 • A dry-humoured HQ on the radio, with optional subtitles.
 
-Fully offline. No ads, no in-app purchases, no accounts, no data collection.
+Single player works fully offline. Co-op multiplayer for up to 4 players needs a Google account. No ads, no in-app purchases, no data sold.
 
 Made at Game Jam Karlsruhe 2026 by Nidzhat Guseynov, Ivan Tsarev and Sergei Zotov.
 
 Requires Android 10 or newer, a 64-bit (ARM64) device and a GPU with Vulkan 1.1.
+```
+
+## Release notes 0.5.0 (до 500 символов)
+
+```text
+<en-US>
+What's new in 0.5.0:
+• Co-op multiplayer for up to 4 players: sign in with Google, share a room code or join a quick match
+• Weapon bar with icons: tap a tile to switch, hold L1 on a gamepad for the weapon wheel
+• Stronger level 3 weapons: thermobaric rockets, faster mortar, wider laser
+• Rockets fly straight at your aim
+• Bigger train crashes
+• The drive stick stays under your thumb
+• Softer trees and smoother edges
+Please report crashes, freezes and stutters.
+</en-US>
 ```
 
 ## Release notes 0.4.1 (до 500 символов)
