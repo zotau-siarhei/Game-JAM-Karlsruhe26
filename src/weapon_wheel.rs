@@ -262,13 +262,15 @@ fn wheel_input(
     }
 }
 
-/// В одиночной игре колесо замедляет время. В команде время общее, его не трогаем.
+/// В одиночной игре колесо замедляет время. В команде время общее, его не трогаем. Открытое
+/// наведение авиаудара важнее гаснущего колеса: пока оно открыто, скорость времени ведёт оно.
 fn wheel_time(
     real: Res<Time<Real>>,
     count: Res<PlayerCount>,
     state: Res<State<GameState>>,
     mut wheel: ResMut<Wheel>,
     mut time: ResMut<Time<Virtual>>,
+    targeting: Query<&crate::airstrike::Targeting, With<LocalPlayer>>,
 ) {
     if count.team() || *state.get() == GameState::Paused {
         return;
@@ -276,6 +278,9 @@ fn wheel_time(
     let before = wheel.blend;
     let step = real.delta_secs() / BLEND_SECONDS;
     wheel.blend = if wheel.open { (before + step).min(1.0) } else { (before - step).max(0.0) };
+    if targeting.iter().any(|t| t.open) {
+        return;
+    }
     if wheel.blend > 0.0 {
         let k = wheel.blend * wheel.blend * (3.0 - 2.0 * wheel.blend);
         time.set_relative_speed(1.0 + (WHEEL_TIME - 1.0) * k);

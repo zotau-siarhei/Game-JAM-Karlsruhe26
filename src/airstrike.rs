@@ -170,7 +170,7 @@ impl Targeting {
     }
 }
 
-/// Отметка будущего удара в режиме наведения: пересоздаётся каждый кадр.
+/// Сегмент отметки будущего удара в режиме наведения: каждый кадр встаёт на новое место.
 #[derive(Component)]
 struct Preview;
 
@@ -392,15 +392,18 @@ fn reset_targeting(mut rebuilt: MessageReader<WorldRebuilt>, mut targeting: Quer
 /// Переход в режим наведения и обратно по реальному времени. В одиночной игре режим своего
 /// лунохода владеет скоростью времени, пока открыт или возвращается; в команде время не
 /// трогается: другие игроки продолжают бой в обычном темпе. Пауза и выход из забега закрывают
-/// режим без удара.
+/// режим без удара. Колесо оружия, открытое во время возврата, забирает скорость времени себе:
+/// иначе последний кадр возврата ставил обычную скорость под открытым колесом.
 fn blend_targeting(
     real: Res<Time<Real>>,
     state: Res<State<GameState>>,
     count: Res<PlayerCount>,
+    wheel: Option<Res<crate::weapon_wheel::Wheel>>,
     mut time: ResMut<Time<Virtual>>,
     mut rovers: Query<(&mut Targeting, Has<LocalPlayer>)>,
 ) {
     let owns_time = !count.team();
+    let wheel_open = wheel.is_some_and(|w| w.open);
     for (mut targeting, local) in &mut rovers {
         let owns_time = owns_time && local;
         if *state.get() != GameState::Playing {
@@ -421,45 +424,55 @@ fn blend_targeting(
         } else {
             (targeting.blend - step).max(0.0)
         };
-        if owns_time {
+        if owns_time && (targeting.open || !wheel_open) {
             let k = targeting.blend * targeting.blend * (3.0 - 2.0 * targeting.blend);
             time.set_relative_speed(1.0 + (TARGET_TIME - 1.0) * k);
         }
     }
 }
 
-/// Отметка будущего удара под прицелом: красная, если задевает луноход.
+/// Отметка будущего удара под прицелом: красная, если задевает луноход. Сегменты не пересоздаются
+/// каждый кадр, а переставляются: лишние удаляются, недостающие добавляются.
 #[allow(clippy::too_many_arguments)]
 fn preview_strike(
     mut commands: Commands,
     assets: Res<AirstrikeAssets>,
     terrain: Res<Terrain>,
     rover: Single<(&Transform, &Targeting, &crate::aim::AimPoint, &WeaponLevels), With<LocalPlayer>>,
-    shown: Query<Entity, With<Preview>>,
+    mut shown: Query<(Entity, &mut Transform, &mut MeshMaterial3d<StandardMaterial>), (With<Preview>, Without<LocalPlayer>)>,
 ) {
     let (rover, targeting, aim, levels) = *rover;
-    for entity in &shown {
-        commands.entity(entity).despawn();
-    }
-    if !targeting.open {
-        return;
-    }
-    let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
-    let dir = strike_dir(rover.translation, aim.position, targeting.turns);
-    let me = Vec2::new(rover.translation.x, rover.translation.z);
-    for (center, dir, _) in passes(level.pattern, aim.position, dir) {
-        let inside = footprint(center, dir, level.bombs).distance(me) < 1.5;
-        let material = if inside { &assets.danger } else { &assets.safe };
-        for transform in outline(&terrain, center, dir, level.bombs) {
-            commands.spawn((
-                Preview,
-                RunScoped,
-                NotShadowCaster,
-                Mesh3d(assets.cube.clone()),
-                MeshMaterial3d(material.clone()),
-                transform,
-            ));
+    let mut wanted = Vec::new();
+    if targeting.open {
+        let level = upgrades::airstrike(levels.level(CurrentWeapon::Airstrike));
+        let dir = strike_dir(rover.translation, aim.position, targeting.turns);
+        let me = Vec2::new(rover.translation.x, rover.translation.z);
+        for (center, dir, _) in passes(level.pattern, aim.position, dir) {
+            let inside = footprint(center, dir, level.bombs).distance(me) < 1.5;
+            let material = if inside { &assets.danger } else { &assets.safe };
+            wanted.extend(outline(&terrain, center, dir, level.bombs).into_iter().map(|t| (t, material)));
         }
+    }
+    let mut wanted = wanted.into_iter();
+    for (entity, mut transform, mut material) in &mut shown {
+        let Some((place, look)) = wanted.next() else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        transform.set_if_neq(place);
+        if material.0 != *look {
+            material.0 = look.clone();
+        }
+    }
+    for (transform, material) in wanted {
+        commands.spawn((
+            Preview,
+            RunScoped,
+            NotShadowCaster,
+            Mesh3d(assets.cube.clone()),
+            MeshMaterial3d(material.clone()),
+            transform,
+        ));
     }
 }
 
@@ -735,19 +748,24 @@ fn run_strikes(
         // Бомба сбрасывается над своей точкой отметки с упреждением на падение.
         let lead = PLANE_SPEED * fall_time();
         while strike.dropped < strike.bombs {
-            if flown + lead < bomb_offset(strike.dropped, strike.bombs) {
+            let drop_at = bomb_offset(strike.dropped, strike.bombs) - lead;
+            if flown < drop_at {
                 break;
             }
             strike.dropped += 1;
+            // Точка сброса пройдена посреди кадра: бомба уже падает столько, сколько самолёт летел
+            // от неё. Иначе в долгом кадре соседние бомбы падали из одной точки в одно место.
+            let since = (flown - drop_at) / PLANE_SPEED;
             commands.spawn((
                 Bomb {
-                    velocity: strike.dir * PLANE_SPEED,
+                    velocity: strike.dir * PLANE_SPEED - Vec3::Y * GRAVITY * since,
                     strike: entity,
                 },
                 RunScoped,
                 Mesh3d(assets.sphere.clone()),
                 MeshMaterial3d(assets.bomb.clone()),
-                Transform::from_translation(plane_pos - Vec3::Y).with_scale(Vec3::new(0.7, 0.7, 1.4)),
+                Transform::from_translation(plane_pos - Vec3::Y * (1.0 + 0.5 * GRAVITY * since * since))
+                    .with_scale(Vec3::new(0.7, 0.7, 1.4)),
             ));
         }
         if flown > approach {
