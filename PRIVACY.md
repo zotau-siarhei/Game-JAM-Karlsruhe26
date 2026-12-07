@@ -40,10 +40,10 @@ multiplayer, and only after you choose it in the "Multiplayer" menu.
   The relay only lets in signed-in players.
 - **Other players.** Players in your room see your callsign (up to eight letters or digits), your rover and what
   happens in the run. By default the callsign is made from the first word of your Google name or e-mail address;
-  you can change it at any time in the "Multiplayer" menu (CHANGE CALLSIGN). When the connection is direct, the
-  devices in a room learn each other's network (IP) addresses, as in any online game. Your full Google name and
-  e-mail address are not sent to other players. The callsign goes only to the players in your room, not to the
-  room server.
+  you can change it at any time in the "Multiplayer" menu (CHANGE CALLSIGN). To try a direct connection, the devices
+  in a room receive each other's network (IP) addresses through the rooms server, as in any online game — even if
+  the game then goes through the relay. Your full Google name and e-mail address are not sent to other players. The
+  callsign goes only to the players in your room, not to the room server.
 - **No data is sold or used for advertising.** Nothing is shared with third parties except Google for sign-in.
 
 ## Deleting your data
@@ -106,9 +106,10 @@ Space Guard не собирает, не передаёт и не продаёт 
   он только вошедших игроков.
 - **Другие игроки.** Игроки в комнате видят ваш позывной (до восьми букв или цифр), луноход и ход забега. По
   умолчанию позывной берётся из первого слова имени аккаунта Google или адреса почты; сменить его можно в любой
-  момент в меню «Мультиплеер» (CHANGE CALLSIGN). При прямом соединении устройства в комнате узнают сетевые (IP)
-  адреса друг друга, как в любой сетевой игре. Полное имя и почта вашего аккаунта Google другим игрокам не
-  отправляются. Позывной получают только игроки вашей комнаты, сервер комнат его не получает.
+  момент в меню «Мультиплеер» (CHANGE CALLSIGN). Чтобы попробовать прямое соединение, устройства в комнате получают
+  через сервер комнат сетевые (IP) адреса друг друга, как в любой сетевой игре, — даже если потом игра идёт через
+  ретранслятор. Полное имя и почта вашего аккаунта Google другим игрокам не отправляются. Позывной получают только
+  игроки вашей комнаты, сервер комнат его не получает.
 - **Данные не продаются и не используются для рекламы.** Третьим лицам ничего не передаётся, кроме Google для входа.
 
 ## Удаление данных

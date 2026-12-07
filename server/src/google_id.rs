@@ -19,8 +19,12 @@ const ISSUERS: [&str; 2] = ["accounts.google.com", "https://accounts.google.com"
 /// Запас на разницу часов сервера и Google, с.
 const CLOCK_SKEW: u64 = 300;
 
-/// Не перечитывать ключи из-за неизвестного `kid` чаще этого.
+/// Не перечитывать ключи чаще этого: ни из-за неизвестного `kid`, ни после неудачной загрузки — иначе
+/// при недоступном Google каждый вход ждал бы таймаута запроса.
 const REFETCH_PAUSE: Duration = Duration::from_secs(60);
+
+/// `id_token` Google — 1–2 КБ; длиннее — не токен, ключи ради него не качаются.
+const MAX_TOKEN: usize = 8 * 1024;
 
 /// Срок кэша ключей, если Google не прислал `Cache-Control: max-age`.
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
@@ -185,19 +189,28 @@ impl KeyCache {
         }
     }
 
-    /// Проверяет токен, при нужде скачивая ключи. Блокирует поток на запрос к Google.
+    /// Проверяет токен, при нужде скачивая ключи (не чаще [`REFETCH_PAUSE`]). Блокирует поток на запрос к Google.
     pub fn verify(&mut self, token: &str, audiences: &[&str]) -> Result<Identity, IdError> {
+        if token.len() > MAX_TOKEN || token.split('.').count() != 3 {
+            return Err(IdError::Malformed);
+        }
         let now = unix_now();
         let stale = self.valid_until.is_none_or(|until| Instant::now() >= until);
-        if stale {
+        if stale && self.may_fetch() {
             self.refresh()?;
         }
-        let result = self.keys.as_ref().ok_or(IdError::KeysUnavailable("нет ключей".into()))?.verify(token, audiences, now);
-        if result == Err(IdError::UnknownKey) && self.fetched_at.is_none_or(|at| at.elapsed() >= REFETCH_PAUSE) {
+        let unavailable = || IdError::KeysUnavailable("нет ключей Google".into());
+        let result = self.keys.as_ref().ok_or_else(unavailable)?.verify(token, audiences, now);
+        if result == Err(IdError::UnknownKey) && self.may_fetch() {
             self.refresh()?;
             return self.keys.as_ref().ok_or(IdError::UnknownKey)?.verify(token, audiences, now);
         }
         result
+    }
+
+    /// Прошлая загрузка (удачная или нет) была давно.
+    fn may_fetch(&self) -> bool {
+        self.fetched_at.is_none_or(|at| at.elapsed() >= REFETCH_PAUSE)
     }
 
     /// Скачивает ключи. Ошибка при непустом кэше не страшна: работаем на прежних ключах.

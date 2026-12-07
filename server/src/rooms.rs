@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use iroh::EndpointId;
 
 use crate::protocol::{
-    CODE_LENGTH, DeviceClass, FromService, MAX_PLAYERS, RoomError, ServiceError, ToService, parse_room_code,
+    CODE_LENGTH, DeviceClass, FromService, MAX_FRAME, MAX_PLAYERS, RoomError, ServiceError, ToService, parse_room_code,
     room_code_from,
 };
 
@@ -27,6 +27,10 @@ pub const LOBBY_LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub const MAX_ROOMS: usize = 500;
 /// Новых комнат в минуту с одного аккаунта не больше.
 pub const CREATIONS_PER_MINUTE: usize = 5;
+/// Неудачных входов по коду за минуту у аккаунта не больше: дальше — «не найдено» без поиска, код не подобрать.
+pub const FAILED_JOINS_PER_MINUTE: usize = 10;
+/// Контрольная точка в `YieldHost` не больше: вместе с адресом хоста `HostChanged` должен влезть в кадр.
+pub const MAX_CHECKPOINT: usize = MAX_FRAME - 16 * 1024;
 
 /// Номер соединения со службой.
 pub type SessionId = u64;
@@ -113,6 +117,8 @@ pub struct Rooms {
     by_sub: HashMap<String, SessionId>,
     rooms: HashMap<String, Room>,
     creations: HashMap<String, Vec<Instant>>,
+    /// Неудачные входы по коду за последнюю минуту, по `sub`.
+    failed_joins: HashMap<String, Vec<Instant>>,
     next_session: SessionId,
     random: Box<dyn FnMut() -> u64 + Send>,
     /// Смен хоста с запуска: в журнал идёт разница за минуту.
@@ -129,6 +135,7 @@ impl Rooms {
             by_sub: HashMap::new(),
             rooms: HashMap::new(),
             creations: HashMap::new(),
+            failed_joins: HashMap::new(),
             next_session: 1,
             random: Box::new(random),
             host_changes: 0,
@@ -249,14 +256,25 @@ impl Rooms {
                 out
             }
             ToService::JoinRoom { code } => {
+                let sub = self.sessions[&session].sub.clone();
+                let failed = self.failed_joins.entry(sub).or_default();
+                failed.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+                if failed.len() >= FAILED_JOINS_PER_MINUTE {
+                    return error(RoomError::NotFound);
+                }
                 let Some(code) = parse_room_code(&code) else {
+                    failed.push(now);
                     return error(RoomError::NotFound);
                 };
+                if !self.rooms.contains_key(&code) {
+                    failed.push(now);
+                    return error(RoomError::NotFound);
+                }
                 let mut out = self.leave(session, now);
                 out.extend(self.join(session, &code));
                 out
             }
-            ToService::Reconnect { code, player, session_token } => self.reconnect(session, &code, player, session_token),
+            ToService::Reconnect { code, player, session_token } => self.reconnect(session, &code, player, session_token, now),
             ToService::RunStarted => match self.hosted_room(session) {
                 Some(code) => {
                     if let Some(room) = self.rooms.get_mut(&code) {
@@ -279,7 +297,8 @@ impl Rooms {
                 None => error(RoomError::NotAllowed),
             },
             ToService::YieldHost { checkpoint } => match self.hosted_room(session) {
-                Some(code) => self.migrate(&code, now, Some(checkpoint)),
+                // Слишком большая точка не влезла бы в `HostChanged`: смена хоста идёт без неё.
+                Some(code) => self.migrate(&code, now, (checkpoint.len() <= MAX_CHECKPOINT).then_some(checkpoint)),
                 None => error(RoomError::NotAllowed),
             },
             // Подсказка клиента: решает служба по `Alive`.
@@ -376,7 +395,7 @@ impl Rooms {
         vec![Out::Send(session, joined(code, room, player))]
     }
 
-    fn reconnect(&mut self, session: SessionId, code: &str, player: u8, token: u64) -> Vec<Out> {
+    fn reconnect(&mut self, session: SessionId, code: &str, player: u8, token: u64, now: Instant) -> Vec<Out> {
         let not_found = vec![Out::Send(session, FromService::RoomError(RoomError::NotFound))];
         let Some(code) = parse_room_code(code) else {
             return not_found;
@@ -391,7 +410,15 @@ impl Rooms {
         if seat.token != token || seat.sub != sub {
             return not_found;
         }
+        // Место, которое это соединение уже держит в другой комнате (или другое в этой), освобождается:
+        // иначе за ушедшим игроком навсегда осталось бы «живое» место.
         let mut out = Vec::new();
+        if self.sessions[&session].seat.as_ref().is_some_and(|held| *held != (code.clone(), player)) {
+            out.extend(self.leave(session, now));
+        }
+        let Some(seat) = self.rooms.get(&code).and_then(|room| room.seats.get(&player)) else {
+            return not_found;
+        };
         if let Some(old) = seat.session
             && old != session
         {
@@ -504,6 +531,8 @@ impl Rooms {
             }
         }
         self.creations
+            .retain(|_, recent| recent.iter().any(|at| now.duration_since(*at) < Duration::from_secs(60)));
+        self.failed_joins
             .retain(|_, recent| recent.iter().any(|at| now.duration_since(*at) < Duration::from_secs(60)));
         out
     }
@@ -813,6 +842,46 @@ mod tests {
             world.send(late, ToService::Reconnect { code, player, session_token: token }, 38.0),
             vec![Out::Send(late, FromService::RoomError(RoomError::NotFound))]
         );
+    }
+
+    #[test]
+    fn возврат_в_другую_комнату_освобождает_прежнее_место() {
+        let mut world = World::new();
+        let host_a = world.player(1, DeviceClass::Computer);
+        let host_b = world.player(3, DeviceClass::Computer);
+        let guest = world.player(2, DeviceClass::Phone);
+        let (code_a, ..) = joined_code(&world.send(host_a, ToService::CreateRoom { difficulty: 1 }, 0.0));
+        let (code_b, ..) = joined_code(&world.send(host_b, ToService::CreateRoom { difficulty: 1 }, 0.0));
+        let (_, player, token) = joined_code(&world.send(guest, ToService::JoinRoom { code: code_a.clone() }, 0.0));
+        // Обрыв: место в A держится. Новым соединением гость садится в B, а потом возвращается в A по токену.
+        world.rooms.disconnect(guest, world.at(1.0));
+        let (back, _) = world.rooms.connect(endpoint(2), "sub2".into(), DeviceClass::Phone, vec![2], world.at(2.0));
+        joined_code(&world.send(back, ToService::JoinRoom { code: code_b }, 2.0));
+        joined_code(&world.send(back, ToService::Reconnect { code: code_a, player, session_token: token }, 3.0));
+        // Ушёл совсем: через 30 с за ним не остаётся ни одного места — ни в A, ни «живого» в B.
+        world.rooms.disconnect(back, world.at(4.0));
+        for host in [host_a, host_b] {
+            world.rooms.alive(host, 1, world.at(40.0));
+        }
+        world.rooms.tick(world.at(40.0));
+        assert_eq!(world.rooms.load().players, 2, "остались только хосты");
+    }
+
+    #[test]
+    fn подбор_кода_ограничен() {
+        let mut world = World::new();
+        let host = world.player(1, DeviceClass::Computer);
+        let (code, ..) = joined_code(&world.send(host, ToService::CreateRoom { difficulty: 1 }, 0.0));
+        let guest = world.player(2, DeviceClass::Phone);
+        for _ in 0..FAILED_JOINS_PER_MINUTE {
+            let reply = world.send(guest, ToService::JoinRoom { code: "ZZZZ".into() }, 1.0);
+            assert_eq!(reply, vec![Out::Send(guest, FromService::RoomError(RoomError::NotFound))]);
+        }
+        // Предел исчерпан: даже верный код — «не найдено», пока не пройдёт минута.
+        let reply = world.send(guest, ToService::JoinRoom { code: code.clone() }, 2.0);
+        assert_eq!(reply, vec![Out::Send(guest, FromService::RoomError(RoomError::NotFound))]);
+        world.rooms.alive(host, 1, world.at(62.0));
+        joined_code(&world.send(guest, ToService::JoinRoom { code }, 62.0));
     }
 
     #[test]

@@ -8,9 +8,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::google_id::{IdError, Verify};
@@ -32,10 +34,67 @@ const TICK: Duration = Duration::from_millis(250);
 /// Журнал нагрузки — раз в столько.
 const LOAD_LOG: Duration = Duration::from_secs(60);
 
-/// Что актёр велит соединению.
+/// Соединений всего не больше: дальше новые сразу получают отказ QUIC.
+const MAX_CONNECTIONS: usize = 1000;
+/// Соединений до входа (`Hello` и проверка `id_token`) одновременно не больше.
+const MAX_PENDING: usize = 64;
+/// Кадр `Hello`: `id_token` Google (1–2 КБ) и адрес узла.
+const MAX_HELLO: usize = 16 * 1024;
+/// Адрес узла игрока (`EndpointAddr` в `postcard`): ключ и несколько адресов.
+const MAX_ADDR: usize = 2 * 1024;
+/// Очередь событий актёру: полна — читатели соединений ждут (QUIC придерживает отправителя).
+const EVENT_QUEUE: usize = 1024;
+/// Ответов в очереди одного соединения не больше — и по числу, и по байтам: клиент, который не читает
+/// ответы, закрывается, а не копит их в памяти службы.
+const OUTBOX: usize = 64;
+const OUTBOX_BYTES: usize = 4 * MAX_FRAME;
+/// Запись одного ответа не дольше.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Кадров от игрока за [`RATE_WINDOW`] не больше (честная игра шлёт единицы), байт — не больше
+/// [`RATE_BYTES`] (контрольная точка при смене хоста — до 1 МиБ).
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+const RATE_FRAMES: u32 = 100;
+const RATE_BYTES: usize = 4 * MAX_FRAME;
+/// `Alive` одного соединения передаётся актёру не чаще (игра шлёт раз в 0,5 с).
+const ALIVE_GAP: Duration = Duration::from_millis(100);
+
+/// Что актёр велит соединению: готовый кадр или закрытие с причиной.
 enum Directive {
-    Send(FromService),
+    Send(Vec<u8>),
     Close(ServiceError),
+}
+
+/// Очередь ответов соединения у актёра.
+struct Outbox {
+    directives: mpsc::Sender<Directive>,
+    /// Байт в очереди: писатель вычитает записанное.
+    queued: Arc<AtomicUsize>,
+    connection: Connection,
+}
+
+impl Outbox {
+    /// Кадр в очередь; очередь полна — клиент не читает ответы, соединение закрывается.
+    fn send(&self, packet: &FromService) {
+        let Ok(frame) = encode_frame(packet) else { return };
+        if frame.len() > MAX_FRAME + 4 {
+            warn!("ответ {} байт больше предела кадра — не отправлен", frame.len());
+            return;
+        }
+        let queued = self.queued.fetch_add(frame.len(), Ordering::Relaxed) + frame.len();
+        if queued > OUTBOX_BYTES || self.directives.try_send(Directive::Send(frame)).is_err() {
+            self.connection.close(2u32.into(), b"too slow");
+        }
+    }
+
+    /// Причина и закрытие; если писатель занят медленным клиентом, соединение закрывается через 3 с само.
+    fn close(&self, reason: ServiceError) {
+        let _ = self.directives.try_send(Directive::Close(reason));
+        let connection = self.connection.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            connection.close(1u32.into(), b"closed");
+        });
+    }
 }
 
 /// Событие соединения для актёра.
@@ -45,7 +104,7 @@ enum Event {
         sub: String,
         device: DeviceClass,
         addr: Vec<u8>,
-        outbox: mpsc::UnboundedSender<Directive>,
+        outbox: Outbox,
         reply: oneshot::Sender<SessionId>,
     },
     Packet(SessionId, ToService),
@@ -69,6 +128,14 @@ pub async fn start(config: ServiceConfig) -> Result<Endpoint, String> {
     let transport = QuicTransportConfig::builder()
         .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().map_err(|_| "таймаут простоя")?))
         .keep_alive_interval(KEEP_ALIVE)
+        // Игрок открывает один двунаправленный поток; лишние потоки и их буферы не нужны.
+        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        // Буферы на соединение: кадр до 1 МиБ проходит частями, память на игрока ограничена.
+        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .receive_window(VarInt::from_u32(512 * 1024))
+        .send_window(2 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(16 * 1024))
         .build();
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(config.secret_key)
@@ -83,18 +150,32 @@ pub async fn start(config: ServiceConfig) -> Result<Endpoint, String> {
         .await
         .map_err(|error| format!("служба не запустилась: {error}"))?;
 
-    let (events, inbox) = mpsc::unbounded_channel();
+    let (events, inbox) = mpsc::channel(EVENT_QUEUE);
     tokio::spawn(run_actor(inbox, config.allowed, config.relay_bytes));
     let verifier = config.verifier;
     let accepting = endpoint.clone();
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let pending = Arc::new(Semaphore::new(MAX_PENDING));
     tokio::spawn(async move {
+        let mut refused = 0u64;
         while let Some(incoming) = accepting.accept().await {
+            // Сначала места: без них соединение отклоняется сразу, ещё до рукопожатия QUIC.
+            let (Ok(slot), Ok(entry)) = (connections.clone().try_acquire_owned(), pending.clone().try_acquire_owned()) else {
+                incoming.refuse();
+                refused += 1;
+                if refused.is_power_of_two() {
+                    warn!("служба занята: соединений отклонено {refused}");
+                }
+                continue;
+            };
             let events = events.clone();
             let verifier = verifier.clone();
             tokio::spawn(async move {
-                match incoming.await {
-                    Ok(connection) => serve(connection, events, verifier).await,
-                    Err(error) => warn!("соединение не установлено: {error}"),
+                let _slot = slot;
+                match tokio::time::timeout(HELLO_TIMEOUT, incoming).await {
+                    Ok(Ok(connection)) => serve(connection, events, verifier, entry).await,
+                    Ok(Err(error)) => warn!("соединение не установлено: {error}"),
+                    Err(_) => {}
                 }
             });
         }
@@ -102,22 +183,52 @@ pub async fn start(config: ServiceConfig) -> Result<Endpoint, String> {
     Ok(endpoint)
 }
 
-/// Читает кадр: длина `u32` LE и тело.
-async fn read_frame(recv: &mut RecvStream) -> Result<ToService, String> {
+/// Читает кадр не больше `limit`: длина `u32` LE и тело. Возвращает пакет и длину тела.
+async fn read_frame(recv: &mut RecvStream, limit: usize) -> Result<(ToService, usize), String> {
     let mut length = [0u8; 4];
     recv.read_exact(&mut length).await.map_err(|error| error.to_string())?;
     let length = u32::from_le_bytes(length) as usize;
-    if length > MAX_FRAME {
+    if length > limit {
         return Err(format!("кадр {length} байт больше предела"));
     }
     let mut body = vec![0u8; length];
     recv.read_exact(&mut body).await.map_err(|error| error.to_string())?;
-    decode(&body).map_err(|error| error.to_string())
+    let packet = decode(&body).map_err(|error| error.to_string())?;
+    Ok((packet, length))
 }
 
 async fn write_frame(send: &mut SendStream, packet: &FromService) -> Result<(), String> {
     let frame = encode_frame(packet).map_err(|error| error.to_string())?;
     send.write_all(&frame).await.map_err(|error| error.to_string())
+}
+
+/// Адрес узла годится: разбирается, не длиннее [`MAX_ADDR`] и принадлежит этому соединению —
+/// иначе игрок мог бы отдать другим чужой узел вместо себя.
+fn own_addr(addr: &[u8], endpoint: EndpointId) -> bool {
+    addr.len() <= MAX_ADDR && postcard::from_bytes::<EndpointAddr>(addr).is_ok_and(|parsed| parsed.id == endpoint)
+}
+
+/// Счёт кадров игрока за окно [`RATE_WINDOW`].
+struct Rate {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+}
+
+impl Rate {
+    fn new() -> Self {
+        Self { since: Instant::now(), frames: 0, bytes: 0 }
+    }
+
+    /// `false` — игрок шлёт больше, чем бывает в игре.
+    fn allow(&mut self, bytes: usize) -> bool {
+        if self.since.elapsed() >= RATE_WINDOW {
+            *self = Self::new();
+        }
+        self.frames += 1;
+        self.bytes += bytes;
+        self.frames <= RATE_FRAMES && self.bytes <= RATE_BYTES
+    }
 }
 
 /// Отказ до входа: причина, затем закрытие.
@@ -129,44 +240,65 @@ async fn refuse(connection: &Connection, send: &mut SendStream, reason: ServiceE
     connection.close(1u32.into(), b"refused");
 }
 
-/// Одно соединение игрока: `Hello`, проверка входа, затем пакеты в обе стороны.
-async fn serve(connection: Connection, events: mpsc::UnboundedSender<Event>, verifier: Arc<dyn Verify>) {
+/// Вход: поток, `Hello` и проверка `id_token` — всё вместе не дольше [`HELLO_TIMEOUT`].
+/// `Ok` — `sub` и пакет `Hello`; `Err` — причина отказа (`None` — молча закрыть).
+async fn sign_in(
+    connection: &Connection,
+    verifier: Arc<dyn Verify>,
+) -> Result<(SendStream, RecvStream, String, DeviceClass, Vec<u8>), (Option<SendStream>, ServiceError)> {
     let endpoint = connection.remote_id();
-    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HELLO_TIMEOUT, connection.accept_bi()).await else {
-        connection.close(1u32.into(), b"no stream");
-        return;
-    };
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut recv)).await;
-    let Ok(Ok(ToService::Hello { protocol, id_token, device_class, addr })) = hello else {
-        refuse(&connection, &mut send, ServiceError::BadRequest).await;
-        return;
+    let (send, mut recv) = connection.accept_bi().await.map_err(|_| (None, ServiceError::BadRequest))?;
+    let hello = read_frame(&mut recv, MAX_HELLO).await;
+    let Ok((ToService::Hello { protocol, id_token, device_class, addr }, _)) = hello else {
+        return Err((Some(send), ServiceError::BadRequest));
     };
     if protocol != PROTOCOL {
-        refuse(&connection, &mut send, ServiceError::WrongVersion).await;
-        return;
+        return Err((Some(send), ServiceError::WrongVersion));
     }
+    if !own_addr(&addr, endpoint) {
+        return Err((Some(send), ServiceError::BadRequest));
+    }
+    // Проверка блокирует поток (ключи Google по HTTPS); одновременно их не больше [`MAX_PENDING`].
     let verified = tokio::task::spawn_blocking(move || verifier.verify(&id_token)).await;
-    let sub = match verified {
-        Ok(Ok(sub)) => sub,
+    match verified {
+        Ok(Ok(sub)) => Ok((send, recv, sub, device_class, addr)),
         Ok(Err(IdError::KeysUnavailable(error))) => {
             warn!("ключи Google недоступны: {error}");
-            refuse(&connection, &mut send, ServiceError::ServerBusy).await;
+            Err((Some(send), ServiceError::ServerBusy))
+        }
+        Ok(Err(_)) => Err((Some(send), ServiceError::SignInRequired)),
+        Err(_) => Err((Some(send), ServiceError::ServerBusy)),
+    }
+}
+
+/// Одно соединение игрока: `Hello`, проверка входа, затем пакеты в обе стороны.
+async fn serve(connection: Connection, events: mpsc::Sender<Event>, verifier: Arc<dyn Verify>, entry: OwnedSemaphorePermit) {
+    let endpoint = connection.remote_id();
+    let signed = match tokio::time::timeout(HELLO_TIMEOUT, sign_in(&connection, verifier)).await {
+        Ok(result) => result,
+        Err(_) => Err((None, ServiceError::BadRequest)),
+    };
+    let (mut send, mut recv, sub, device, addr) = match signed {
+        Ok(signed) => signed,
+        Err((Some(mut send), reason)) => {
+            drop(entry);
+            refuse(&connection, &mut send, reason).await;
             return;
         }
-        Ok(Err(_)) => {
-            refuse(&connection, &mut send, ServiceError::SignInRequired).await;
-            return;
-        }
-        Err(_) => {
-            refuse(&connection, &mut send, ServiceError::ServerBusy).await;
+        Err((None, _)) => {
+            connection.close(1u32.into(), b"no hello");
             return;
         }
     };
+    // Вход проверен: место среди входящих свободно для следующего.
+    drop(entry);
 
-    let (outbox, mut directives) = mpsc::unbounded_channel();
+    let (directives_tx, mut directives) = mpsc::channel(OUTBOX);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let outbox = Outbox { directives: directives_tx, queued: queued.clone(), connection: connection.clone() };
     let (reply, session) = oneshot::channel();
-    let connected = Event::Connected { endpoint, sub, device: device_class, addr, outbox, reply };
-    if events.send(connected).is_err() {
+    let connected = Event::Connected { endpoint, sub, device, addr, outbox, reply };
+    if events.send(connected).await.is_err() {
         return;
     }
     let Ok(session) = session.await else {
@@ -178,17 +310,28 @@ async fn serve(connection: Connection, events: mpsc::UnboundedSender<Event>, ver
         let events = events.clone();
         let connection = connection.clone();
         tokio::spawn(async move {
+            let mut rate = Rate::new();
             loop {
-                match read_frame(&mut recv).await {
-                    Ok(packet) => {
-                        if events.send(Event::Packet(session, packet)).is_err() {
-                            break;
-                        }
+                let packet = match read_frame(&mut recv, MAX_FRAME).await {
+                    Ok((packet, length)) if rate.allow(length) => packet,
+                    Ok(_) => {
+                        warn!("игрок шлёт больше предела — соединение закрыто");
+                        connection.close(3u32.into(), b"too many requests");
+                        break;
                     }
                     Err(_) => {
                         connection.close(0u32.into(), b"stream ended");
                         break;
                     }
+                };
+                if let ToService::UpdateAddr { addr } = &packet
+                    && !own_addr(addr, endpoint)
+                {
+                    connection.close(1u32.into(), b"bad address");
+                    break;
+                }
+                if events.send(Event::Packet(session, packet)).await.is_err() {
+                    break;
                 }
             }
         })
@@ -197,11 +340,17 @@ async fn serve(connection: Connection, events: mpsc::UnboundedSender<Event>, ver
         let events = events.clone();
         let connection = connection.clone();
         tokio::spawn(async move {
+            let mut last = None::<Instant>;
             while let Ok(datagram) = connection.read_datagram().await {
-                if let Ok(ServiceDatagram::Alive { epoch }) = postcard::from_bytes(&datagram)
-                    && events.send(Event::Alive(session, epoch)).is_err()
-                {
-                    break;
+                if last.is_some_and(|at| at.elapsed() < ALIVE_GAP) {
+                    continue;
+                }
+                if let Ok(ServiceDatagram::Alive { epoch }) = postcard::from_bytes(&datagram) {
+                    last = Some(Instant::now());
+                    // Очередь полна — `Alive` не ждёт: следующий придёт через 0,5 с.
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = events.try_send(Event::Alive(session, epoch)) {
+                        break;
+                    }
                 }
             }
         })
@@ -211,8 +360,11 @@ async fn serve(connection: Connection, events: mpsc::UnboundedSender<Event>, ver
         tokio::spawn(async move {
             while let Some(directive) = directives.recv().await {
                 match directive {
-                    Directive::Send(packet) => {
-                        if write_frame(&mut send, &packet).await.is_err() {
+                    Directive::Send(frame) => {
+                        let written = tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&frame)).await;
+                        queued.fetch_sub(frame.len(), Ordering::Relaxed);
+                        if !matches!(written, Ok(Ok(()))) {
+                            connection.close(2u32.into(), b"write failed");
                             break;
                         }
                     }
@@ -229,18 +381,15 @@ async fn serve(connection: Connection, events: mpsc::UnboundedSender<Event>, ver
     reader.abort();
     datagrams.abort();
     writer.abort();
-    let _ = events.send(Event::Disconnected(session));
+    let _ = events.send(Event::Disconnected(session)).await;
 }
 
 /// Актёр: владеет комнатами, раздаёт ответы, обновляет допуск ретранслятора, пишет нагрузку.
-async fn run_actor(
-    mut inbox: mpsc::UnboundedReceiver<Event>,
-    allowed: Allowed,
-    relay_bytes: Option<Box<dyn Fn() -> u64 + Send>>,
-) {
+async fn run_actor(mut inbox: mpsc::Receiver<Event>, allowed: Allowed, relay_bytes: Option<Box<dyn Fn() -> u64 + Send>>) {
     let mut rooms = Rooms::new(rand::random::<u64>);
-    let mut outboxes: HashMap<SessionId, mpsc::UnboundedSender<Directive>> = HashMap::new();
+    let mut outboxes: HashMap<SessionId, Outbox> = HashMap::new();
     let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut load_log = tokio::time::interval(LOAD_LOG);
     load_log.tick().await;
     let mut host_changes = 0u64;
@@ -248,31 +397,22 @@ async fn run_actor(
 
     loop {
         let out = tokio::select! {
-            // Сначала события: после остановки процесса `Alive` в очереди раньше, чем суд о потере хоста.
+            // Таймер первым: под потоком событий проверки хостов и мест не откладываются. Но уже пришедшее
+            // разбирается до суда: после остановки процесса `Alive` в очереди раньше, чем суд о потере хоста.
             biased;
+            _ = tick.tick() => {
+                let mut out = Vec::new();
+                for _ in 0..EVENT_QUEUE {
+                    let Ok(event) = inbox.try_recv() else { break };
+                    out.extend(handle_event(&mut rooms, &mut outboxes, event));
+                }
+                out.extend(rooms.tick(Instant::now()));
+                out
+            }
             event = inbox.recv() => {
                 let Some(event) = event else { break };
-                let now = Instant::now();
-                match event {
-                    Event::Connected { endpoint, sub, device, addr, outbox, reply } => {
-                        let (session, out) = rooms.connect(endpoint, sub, device, addr, now);
-                        outboxes.insert(session, outbox);
-                        let _ = reply.send(session);
-                        out
-                    }
-                    Event::Packet(session, packet) => rooms.handle(session, packet, now),
-                    Event::Alive(session, epoch) => {
-                        rooms.alive(session, epoch, now);
-                        continue;
-                    }
-                    Event::Disconnected(session) => {
-                        rooms.disconnect(session, now);
-                        outboxes.remove(&session);
-                        Vec::new()
-                    }
-                }
+                handle_event(&mut rooms, &mut outboxes, event)
             }
-            _ = tick.tick() => rooms.tick(Instant::now()),
             _ = load_log.tick() => {
                 let load = rooms.load();
                 let relay = relay_bytes.as_ref().map_or(0, |bytes| bytes());
@@ -290,16 +430,48 @@ async fn run_actor(
             }
         };
         for out in out {
-            let (session, directive) = match out {
-                Out::Send(session, packet) => (session, Directive::Send(packet)),
-                Out::Close(session, reason) => (session, Directive::Close(reason)),
-            };
-            if let Some(outbox) = outboxes.get(&session) {
-                let _ = outbox.send(directive);
+            match out {
+                Out::Send(session, packet) => {
+                    if let Some(outbox) = outboxes.get(&session) {
+                        outbox.send(&packet);
+                    }
+                }
+                Out::Close(session, reason) => {
+                    if let Some(outbox) = outboxes.get(&session) {
+                        outbox.close(reason);
+                    }
+                }
             }
         }
-        if let Ok(mut set) = allowed.write() {
-            *set = rooms.relay_allowed();
+        // Допуск ретранслятора переписывается, только если состав узлов изменился.
+        let now_allowed = rooms.relay_allowed();
+        if allowed.read().is_ok_and(|set| *set != now_allowed)
+            && let Ok(mut set) = allowed.write()
+        {
+            *set = now_allowed;
+        }
+    }
+}
+
+/// Событие соединения → действия комнат.
+fn handle_event(rooms: &mut Rooms, outboxes: &mut HashMap<SessionId, Outbox>, event: Event) -> Vec<Out> {
+    let now = Instant::now();
+    match event {
+        Event::Connected { endpoint, sub, device, addr, outbox, reply } => {
+            let (session, out) = rooms.connect(endpoint, sub, device, addr, now);
+            outboxes.insert(session, outbox);
+            let _ = reply.send(session);
+            out
+        }
+        Event::Packet(session, packet) => rooms.handle(session, packet, now),
+        Event::Alive(session, epoch) => {
+            rooms.alive(session, epoch, now);
+            Vec::new()
+        }
+        Event::Disconnected(session) => {
+            rooms.disconnect(session, now);
+            outboxes.remove(&session);
+            Vec::new()
         }
     }
 }
@@ -356,7 +528,7 @@ mod tests {
                 protocol,
                 id_token: token.into(),
                 device_class: DeviceClass::Computer,
-                addr: endpoint.id().as_bytes().to_vec(),
+                addr: postcard::to_stdvec(&endpoint.addr()).unwrap(),
             };
             send.write_all(&encode_frame(&hello).unwrap()).await.unwrap();
             Self { endpoint, connection, send, recv }
@@ -393,7 +565,8 @@ mod tests {
         let FromService::RoomJoined { code, player: 0, .. } = host.receive().await else { panic!("комната") };
         guest.send(ToService::JoinRoom { code: code.to_lowercase() }).await;
         let FromService::RoomJoined { player: 1, host: 0, host_addr, .. } = guest.receive().await else { panic!("вход") };
-        assert_eq!(host_addr, host.endpoint.id().as_bytes().to_vec(), "клиент узнаёт адрес хоста");
+        let host_addr: EndpointAddr = postcard::from_bytes(&host_addr).unwrap();
+        assert_eq!(host_addr.id, host.endpoint.id(), "клиент узнаёт адрес хоста");
 
         // Хост жив, пока шлёт Alive.
         for _ in 0..6 {
@@ -419,6 +592,36 @@ mod tests {
         let mut old = Player::connect(&service, "test:old", PROTOCOL + 1).await;
         assert_eq!(old.receive().await, FromService::Refused(ServiceError::WrongVersion));
         assert!(allowed.read().unwrap().is_empty(), "ретранслятор не пускает невошедших");
+    }
+
+    #[tokio::test]
+    async fn чужой_адрес_и_огромный_hello_отклоняются() {
+        let (service, allowed) = service().await;
+        // Адрес другого узла вместо своего.
+        let other = SecretKey::generate().public();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let connection = endpoint.connect(service.addr(), ROOMS_ALPN).await.unwrap();
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        let hello = ToService::Hello {
+            protocol: PROTOCOL,
+            id_token: "test:spoof".into(),
+            device_class: DeviceClass::Computer,
+            addr: postcard::to_stdvec(&EndpointAddr::new(other)).unwrap(),
+        };
+        send.write_all(&encode_frame(&hello).unwrap()).await.unwrap();
+        let mut spoof = Player { endpoint, connection, send, recv };
+        assert_eq!(spoof.receive().await, FromService::Refused(ServiceError::BadRequest));
+        // Кадр `Hello` больше предела: отказ, без чтения тела.
+        let mut big = Player::connect(&service, &format!("test:{}", "x".repeat(MAX_HELLO)), PROTOCOL).await;
+        assert_eq!(big.receive().await, FromService::Refused(ServiceError::BadRequest));
+        assert!(!allowed.read().unwrap().contains(&other), "чужой узел не попал в допуск");
     }
 
     #[tokio::test]

@@ -115,6 +115,7 @@ fn service_key(data: &Path) -> Result<iroh::SecretKey, String> {
     match std::fs::read(&path) {
         Ok(bytes) => {
             let bytes: [u8; 32] = bytes.try_into().map_err(|_| format!("{}: не 32 байта", path.display()))?;
+            restrict(&path);
             Ok(iroh::SecretKey::from_bytes(&bytes))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -135,6 +136,23 @@ fn service_key(data: &Path) -> Result<iroh::SecretKey, String> {
     }
 }
 
+/// Закрытый ключ читает только владелец: восстановленный из копии файл мог прийти с правами 0644.
+fn restrict(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        if meta.permissions().mode() & 0o077 != 0 {
+            match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => tracing::warn!("{}: права были шире 0600 — поправлены", path.display()),
+                Err(error) => tracing::warn!("{}: права шире 0600, поправить не вышло: {error}", path.display()),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Клиенты Google игры: флаги, файл в каталоге данных, для отладки — клиент из `google-auth.txt`.
 fn google_clients(args: &[String], data: &Path) -> Vec<String> {
     let mut clients: Vec<String> = flag_values(args, "--google-client").into_iter().map(str::to_string).collect();
@@ -153,8 +171,10 @@ fn run(args: &[String]) -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                // Адреса и ключи узлов iroh пишет на debug/info: в журнал сервера — только warn.
-                "info,iroh=warn,iroh_relay=warn,iroh_base=warn,noq=warn,noq_proto=warn,portmapper=warn".into()
+                // Адреса и ключи узлов iroh пишет на debug/info: в журнал сервера — только warn. Текстовый кадр
+                // WebSocket (до проверки допуска) iroh-relay пишет на warn целиком — его не пишем.
+                "info,iroh=warn,iroh_relay=warn,iroh_relay::protos::streams=error,iroh_base=warn,noq=warn,noq_proto=warn,portmapper=warn"
+                    .into()
             }),
         )
         .init();
@@ -271,7 +291,7 @@ fn check_account(path: Option<PathBuf>) -> Result<(), String> {
 /// Игрок этого компьютера у запущенной службы: `Hello` со свежим `id_token`, новая комната, выход.
 fn probe(args: &[String]) -> Result<(), String> {
     use iroh::endpoint::presets;
-    use protocol::{DeviceClass, FromService, PROTOCOL, ROOMS_ALPN, ToService, encode_frame};
+    use protocol::{DeviceClass, FromService, MAX_FRAME, PROTOCOL, ROOMS_ALPN, ToService, encode_frame};
 
     let id: iroh::EndpointId = args.first().ok_or(USAGE)?.parse().map_err(|error| format!("EndpointId: {error}"))?;
     let addr: SocketAddr = args.get(1).ok_or(USAGE)?.parse().map_err(|error| format!("адрес: {error}"))?;
@@ -289,23 +309,31 @@ fn probe(args: &[String]) -> Result<(), String> {
         let (mut send, mut recv) = connection.open_bi().await.map_err(|error| fail(&error))?;
         let mut exchange = async |packet: ToService| -> Result<FromService, String> {
             send.write_all(&encode_frame(&packet).map_err(|error| fail(&error))?).await.map_err(|error| fail(&error))?;
-            let mut length = [0u8; 4];
-            recv.read_exact(&mut length).await.map_err(|error| fail(&error))?;
-            let mut body = vec![0u8; u32::from_le_bytes(length) as usize];
-            recv.read_exact(&mut body).await.map_err(|error| fail(&error))?;
-            protocol::decode(&body).map_err(|error| fail(&error))
+            let read = async {
+                let mut length = [0u8; 4];
+                recv.read_exact(&mut length).await.map_err(|error| fail(&error))?;
+                let length = u32::from_le_bytes(length) as usize;
+                if length > MAX_FRAME {
+                    return Err(format!("ответ {length} байт больше предела кадра"));
+                }
+                let mut body = vec![0u8; length];
+                recv.read_exact(&mut body).await.map_err(|error| fail(&error))?;
+                protocol::decode(&body).map_err(|error| fail(&error))
+            };
+            tokio::time::timeout(Duration::from_secs(20), read).await.map_err(|_| "служба не ответила за 20 с".to_string())?
         };
         let hello = ToService::Hello {
             protocol: PROTOCOL,
             id_token,
             device_class: DeviceClass::Computer,
-            addr: endpoint.id().as_bytes().to_vec(),
+            // Как игра: адрес своего узла; служба сверяет его ключ с ключом соединения.
+            addr: postcard::to_stdvec(&endpoint.addr()).map_err(|error| fail(&error))?,
         };
         let welcome = exchange(hello).await?;
-        println!("служба ответила на Hello: {welcome:?}");
         if welcome != FromService::Welcome {
-            return Err("вход не принят".into());
+            return Err(format!("вход не принят: {welcome:?}"));
         }
+        println!("служба приняла вход (Welcome)");
         match exchange(ToService::CreateRoom { difficulty: 1 }).await? {
             FromService::RoomJoined { code, player, epoch, .. } => {
                 println!("комната {code}: игрок {player}, хост, эпоха {epoch} (sub игрока в account.json: {stored_id})");

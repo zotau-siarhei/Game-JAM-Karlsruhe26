@@ -24,6 +24,8 @@ COPY --from=build /space_guard_server /usr/local/bin/space_guard_server
 COPY --chmod=644 server/docker/compose.yaml server/docker/.env.example /app/deploy/
 # Журнал без цветов ANSI: release.sh ищет в нём строку запуска службы.
 ENV NO_COLOR=1
+# Не root и без compose: compose.yaml ставит владельца папки (SG_UID), образ сам по себе — тот же 1000.
+USER 1000:1000
 # Внутри контейнера порты постоянные, снаружи — из .env (compose.yaml). HTTPS ретранслятора — 8443: порт ниже 1024
 # пользователю без root не открыть.
 EXPOSE 8443/tcp 7447/udp 7842/udp
