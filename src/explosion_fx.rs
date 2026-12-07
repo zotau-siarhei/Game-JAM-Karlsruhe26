@@ -18,8 +18,8 @@
 //! Полный эффект — пять систем частиц, поэтому одновременно их не больше [`MAX_FULL_FX`].
 //! Слабый, далёкий или сверх предела взрыв получает упрощённый эффект: огненный шар, огонь
 //! и грунт с третью частиц, без пыли, искр, дыма и кольца. Сверх [`MAX_FX`] остаётся только
-//! огненный шар, а взрыв дальше [`FX_RANGE`] от фокуса камеры не рисуется вовсе. Свет вспышки
-//! удаляется, как только она погасла.
+//! огненный шар, сверх [`MAX_FX_HARD`] и дальше [`FX_RANGE`] от фокуса камеры взрыв не рисуется
+//! вовсе. Свет вспышки удаляется, как только она погасла.
 
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -44,6 +44,11 @@ const LIGHT_FX_LIFETIME: f32 = 1.6;
 const MAX_FULL_FX: usize = 8;
 /// Сколько эффектов любого вида может жить одновременно; сверх него — только огненный шар.
 const MAX_FX: usize = 24;
+/// Сверх стольких живых эффектов взрыв не рисуется вовсе: у каждого огненного шара свой материал
+/// и несколько прозрачных сфер, а серия авиаударов и пачка взрывов из журнала дают их десятки.
+const MAX_FX_HARD: usize = 48;
+/// Сколько живёт корень эффекта из одного огненного шара, с: до последней сферы.
+const MINIMAL_FX_LIFETIME: f32 = FIREBALL_TIME + 0.1;
 /// Взрыв слабее этого получает упрощённый эффект: гибель врага (0,25), ракета (0,45),
 /// вражеская мортира (0,35), капсула (0,5).
 const LIGHT_POWER: f32 = 0.8;
@@ -164,7 +169,7 @@ pub enum FxTier {
 
 /// Подробность эффекта по мощности, расстоянию до фокуса камеры и числу живых эффектов.
 pub fn fx_tier(power: f32, distance: f32, full_alive: usize, alive: usize) -> FxTier {
-    if distance > FX_RANGE {
+    if distance > FX_RANGE || alive >= MAX_FX_HARD {
         FxTier::Hidden
     } else if alive >= MAX_FX {
         FxTier::Minimal
@@ -676,7 +681,11 @@ fn spawn_explosions(
             .spawn((
                 ExplosionFx {
                     age: 0.0,
-                    life: if full { FX_LIFETIME } else { LIGHT_FX_LIFETIME },
+                    life: match tier {
+                        FxTier::Full => FX_LIFETIME,
+                        FxTier::Light => LIGHT_FX_LIFETIME,
+                        FxTier::Minimal | FxTier::Hidden => MINIMAL_FX_LIFETIME,
+                    },
                     full,
                     center: e.position,
                     power,
@@ -1014,6 +1023,7 @@ mod tests {
         assert_eq!(fx_tier(1.4, FULL_RANGE + 1.0, 0, 0), FxTier::Light, "у края кадра — упрощённый");
         assert_eq!(fx_tier(1.4, 10.0, MAX_FULL_FX, MAX_FULL_FX), FxTier::Light);
         assert_eq!(fx_tier(1.4, 10.0, 0, MAX_FX), FxTier::Minimal);
+        assert_eq!(fx_tier(1.4, 10.0, 0, MAX_FX_HARD), FxTier::Hidden, "сверх жёсткого предела — ничего");
         assert_eq!(fx_tier(1.4, FX_RANGE + 1.0, 0, 0), FxTier::Hidden);
     }
 

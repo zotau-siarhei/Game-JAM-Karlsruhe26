@@ -71,6 +71,12 @@ fn shadow_size() -> f32 {
 /// не появляются: в авиаудар по посёлку мелочь не видна за крупными кусками.
 const MAX_FLYING: usize = 400;
 
+/// Сколько обломков любого размера может лететь одновременно: сверх этого не появляются и крупные.
+/// По пределу лежащих в профиле: на слабом телефоне 400, на телефоне 600, на компьютере 800.
+fn max_flying_any() -> usize {
+    max_resting().clamp(MAX_FLYING, 2 * MAX_FLYING)
+}
+
 /// Подключает обломки.
 pub struct DebrisPlugin;
 
@@ -357,8 +363,9 @@ fn spawn_debris(
     let mut burning_count = burning.iter().count();
     let mut flying_count = flying.iter().count();
     let mut trail_count = trails.iter().count();
+    let max_any = max_flying_any();
     for (i, request) in requests.read().enumerate() {
-        if flying_count >= MAX_FLYING && extent(&request.shape, request.size) < shadow_size() {
+        if flying_count >= max_any || (flying_count >= MAX_FLYING && extent(&request.shape, request.size) < shadow_size()) {
             continue;
         }
         flying_count += 1;
@@ -427,34 +434,58 @@ fn take_pieces(
     mut take: impl FnMut(&DebrisPiece) -> bool,
 ) -> Vec<DebrisPiece> {
     let mut taken = Vec::new();
+    if !center.is_finite() || !reach.is_finite() {
+        return taken;
+    }
     let low = chunk_coord_at(center.x - reach, center.z - reach);
     let high = chunk_coord_at(center.x + reach, center.z + reach);
-    for cz in low.y..=high.y {
-        for cx in low.x..=high.x {
-            let chunk = IVec2::new(cx, cz);
-            let Some(pieces) = store.chunks.get_mut(&chunk) else {
+    // Круг шире занятых участков (огромный радиус) — перебираются занятые, а не все участки круга.
+    let area = (i64::from(high.x) - i64::from(low.x) + 1) * (i64::from(high.y) - i64::from(low.y) + 1);
+    let chunks: Vec<IVec2> = if area > store.chunks.len() as i64 {
+        store
+            .chunks
+            .keys()
+            .filter(|c| (low.x..=high.x).contains(&c.x) && (low.y..=high.y).contains(&c.y))
+            .copied()
+            .collect()
+    } else {
+        (low.y..=high.y).flat_map(|cz| (low.x..=high.x).map(move |cx| IVec2::new(cx, cz))).collect()
+    };
+    for chunk in chunks {
+        let Some(pieces) = store.chunks.get_mut(&chunk) else {
+            continue;
+        };
+        let mut shown = store.shown.get_mut(&chunk);
+        let mut i = 0;
+        while i < pieces.len() {
+            let p = pieces[i].transform.translation;
+            if (p - center).with_y(0.0).length() > reach || !take(&pieces[i]) {
+                i += 1;
                 continue;
-            };
-            let mut shown = store.shown.get_mut(&chunk);
-            let mut i = 0;
-            while i < pieces.len() {
-                let p = pieces[i].transform.translation;
-                if (p - center).with_y(0.0).length() > reach || !take(&pieces[i]) {
-                    i += 1;
-                    continue;
-                }
-                taken.push(pieces.remove(i));
-                store.count = store.count.saturating_sub(1);
-                // Списки обломков участка и их сущностей идут в одном порядке.
-                if let Some(entities) = shown.as_mut()
-                    && i < entities.len()
-                {
-                    commands.entity(entities.remove(i)).try_despawn();
-                }
             }
+            taken.push(pieces.remove(i));
+            store.count = store.count.saturating_sub(1);
+            // Списки обломков участка и их сущностей идут в одном порядке.
+            if let Some(entities) = shown.as_mut()
+                && i < entities.len()
+            {
+                commands.entity(entities.remove(i)).try_despawn();
+            }
+        }
+        if pieces.is_empty() {
+            forget_chunk(store, commands, chunk);
         }
     }
     taken
+}
+
+/// Опустевший участок уходит из хранилища вместе со списком показанных сущностей: иначе записи
+/// всех участков, где что-то лежало, копились до конца забега.
+fn forget_chunk(store: &mut DebrisStore, commands: &mut Commands, chunk: IVec2) {
+    store.chunks.remove(&chunk);
+    for entity in store.shown.remove(&chunk).into_iter().flatten() {
+        commands.entity(entity).try_despawn();
+    }
 }
 
 /// Будит уснувшие обломки. Взрыв подбрасывает их от центра, и они падают в новый кратер.
@@ -608,37 +639,53 @@ fn fly_debris(
     limit_resting(&mut store, &mut commands, focus);
 }
 
-/// Держит число лежащих обломков не больше [`max_resting`]: убирает самый мелкий обломок
-/// в самом дальнем от фокуса участке, пока лишние не кончатся.
+/// Держит число лежащих обломков не больше [`max_resting`]: убирает самые мелкие обломки
+/// в самых дальних от фокуса участках, пока лишние не кончатся. Порядок участков считается
+/// один раз на пачку: в кадре, где легли сотни обломков, карта не перебирается на каждый.
 fn limit_resting(store: &mut DebrisStore, commands: &mut Commands, focus: Vec3) {
-    while store.count > max_resting() {
-        let far = store
-            .chunks
-            .iter()
-            .filter(|(_, pieces)| !pieces.is_empty())
-            .map(|(&chunk, pieces)| (chunk, pieces[0].transform.translation.with_y(0.0).distance_squared(focus.with_y(0.0))))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(chunk, _)| chunk);
-        let Some(chunk) = far else {
-            store.count = 0;
-            return;
+    let max = max_resting();
+    if store.count <= max {
+        return;
+    }
+    let focus = focus.xz();
+    let mut order: Vec<(IVec2, f32)> = store
+        .chunks
+        .iter()
+        .filter(|(_, pieces)| !pieces.is_empty())
+        .map(|(&chunk, pieces)| (chunk, pieces[0].transform.translation.xz().distance_squared(focus)))
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (chunk, _) in order {
+        let Some(pieces) = store.chunks.get_mut(&chunk) else {
+            continue;
         };
-        let pieces = store.chunks.get_mut(&chunk).expect("участок найден выше");
-        let smallest = pieces
-            .iter()
-            .enumerate()
-            .min_by(|a, b| extent(&a.1.shape, a.1.transform.scale).total_cmp(&extent(&b.1.shape, b.1.transform.scale)))
-            .map(|(i, _)| i)
-            .expect("участок не пустой");
-        pieces.remove(smallest);
-        store.count -= 1;
-        // Списки обломков участка и их сущностей идут в одном порядке.
-        if let Some(entities) = store.shown.get_mut(&chunk)
-            && smallest < entities.len()
-        {
-            commands.entity(entities.remove(smallest)).try_despawn();
+        while store.count > max {
+            let Some(smallest) = pieces
+                .iter()
+                .enumerate()
+                .min_by(|a, b| extent(&a.1.shape, a.1.transform.scale).total_cmp(&extent(&b.1.shape, b.1.transform.scale)))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            pieces.remove(smallest);
+            store.count -= 1;
+            // Списки обломков участка и их сущностей идут в одном порядке.
+            if let Some(entities) = store.shown.get_mut(&chunk)
+                && smallest < entities.len()
+            {
+                commands.entity(entities.remove(smallest)).try_despawn();
+            }
+        }
+        if pieces.is_empty() {
+            forget_chunk(store, commands, chunk);
+        }
+        if store.count <= max {
+            return;
         }
     }
+    // Все участки пусты, а счёт разошёлся с ними.
+    store.count = 0;
 }
 
 /// Облачка пыли от упавших обломков исчезают, когда частицы осели.
@@ -732,16 +779,32 @@ mod tests {
         let mut commands = world.commands();
         limit_resting(&mut store, &mut commands, Vec3::ZERO);
         assert_eq!(store.count, max_resting);
-        // Ушли оба дальних, ближние мелкие остались все.
+        // Ушли оба дальних, ближние мелкие остались все; опустевший участок забыт.
         assert_eq!(store.chunks[&near].len(), max_resting);
-        assert!(store.chunks[&far].is_empty());
+        assert!(!store.chunks.contains_key(&far));
 
-        store.chunks.get_mut(&far).unwrap().extend([piece(Vec3::new(500.0, 0.0, 0.0), 2.0), piece(Vec3::new(500.0, 0.0, 0.0), 0.5)]);
+        store.chunks.entry(far).or_default().extend([piece(Vec3::new(500.0, 0.0, 0.0), 2.0), piece(Vec3::new(500.0, 0.0, 0.0), 0.5)]);
         store.count += 1;
         let mut commands = world.commands();
         limit_resting(&mut store, &mut commands, Vec3::ZERO);
         // Из дальнего участка ушёл самый мелкий.
         assert_eq!(store.chunks[&far].len(), 1);
         assert_eq!(store.chunks[&far][0].transform.scale.x, 2.0);
+    }
+
+    #[test]
+    fn огромный_круг_перебирает_только_занятые_участки() {
+        let mut world = World::new();
+        let mut store = DebrisStore::default();
+        let at = Vec3::new(40.0, 0.0, 40.0);
+        store.chunks.insert(chunk_coord_at(at.x, at.z), vec![piece(at, 0.5)]);
+        store.count = 1;
+        let mut commands = world.commands();
+        let taken = take_pieces(&mut store, &mut commands, Vec3::ZERO, 1.0e9, |_| true);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(store.count, 0);
+        assert!(store.chunks.is_empty(), "опустевший участок забыт");
+        let mut commands = world.commands();
+        assert!(take_pieces(&mut store, &mut commands, Vec3::ZERO, f32::INFINITY, |_| true).is_empty());
     }
 }
