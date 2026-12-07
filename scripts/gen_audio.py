@@ -14,7 +14,7 @@
 
 Существующие файлы не трогаются, пока запись не названа в --only. Нужен только Python 3.
 """
-import argparse, json, os, sys, urllib.request, urllib.error
+import argparse, json, os, sys, tempfile, urllib.request, urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +25,28 @@ LISTS = {
 }
 # Длительность музыки, если в записи нет `seconds`.
 DEFAULT_MUSIC_SECONDS = 30
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Перенаправление не выполняется: urllib перенёс бы заголовок с ключом на другой хост."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def write_atomic(path, data):
+    """Файл целиком или прежний: пишется рядом и подменяет старый, обрыв записи его не портит."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 def load(kinds):
@@ -67,10 +89,11 @@ def call(path, body, key):
     req = urllib.request.Request(API + path, data=json.dumps(body).encode(),
                                  headers={"xi-api-key": key, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=300) as response:
+        with OPENER.open(req, timeout=300) as response:
             return response.read()
     except urllib.error.HTTPError as error:
-        raise RuntimeError(f"HTTP {error.code}: {error.read().decode(errors='replace')[:300]}")
+        text = error.read().decode(errors="replace")[:300].replace(key, "***")
+        raise RuntimeError(f"HTTP {error.code}: {text}") from None
 
 
 def cmd_plan(todo, args):
@@ -89,10 +112,10 @@ def cmd_gen(todo, args):
         print(f"[{number}/{len(todo)}] {kind} {entry['id']}", flush=True)
         try:
             audio = call(*request_for(kind, entry), key)
-            (directory / entry["file"]).write_bytes(audio)
+            write_atomic(directory / entry["file"], audio)
         except Exception as error:
             failed += 1
-            print("    ОШИБКА:", error)
+            print("    ОШИБКА:", str(error).replace(key, "***"))
     if failed:
         sys.exit(f"Не сгенерировано: {failed} из {len(todo)}.")
 

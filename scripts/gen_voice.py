@@ -12,7 +12,7 @@
 Исходники без эффектов лежат в assets/voice/raw/ (не коммитим), готовые файлы — в assets/voice/.
 Нужны Python 3 и ffmpeg. Сторонних библиотек нет.
 """
-import argparse, base64, json, os, re, subprocess, sys, urllib.request, urllib.error
+import argparse, base64, json, os, re, subprocess, sys, tempfile, urllib.request, urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +20,28 @@ VOICE = ROOT / "assets" / "voice"
 RAW = VOICE / "raw"
 API = "https://api.elevenlabs.io"
 FIRST = ("intro_", "run_start", "tut_", "first_crater", "crit_", "death", "weapon_", "boss_appears")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Перенаправление не выполняется: urllib перенёс бы заголовок с ключом на другой хост."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def write_atomic(path, data):
+    """Файл целиком или прежний: пишется рядом и подменяет старый, обрыв записи его не портит."""
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 def load():
@@ -36,10 +58,11 @@ def call(path, body, key):
     req = urllib.request.Request(API + path, data=json.dumps(body).encode(),
                                  headers={"xi-api-key": key, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with OPENER.open(req, timeout=120) as r:
             return r.read()
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+        text = e.read().decode(errors="replace")[:300].replace(key, "***")
+        raise RuntimeError(f"HTTP {e.code}: {text}") from None
 
 
 def strip_tags(text):
@@ -70,7 +93,17 @@ def apply_fx(line, cfg):
         parts.append(f"[{idx}:a]acrusher=bits=4:mix=1,volume=0.5,aformat=channel_layouts=mono[b]")
         labels.append("[b]")
     parts.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1,loudnorm=I=-16:TP=-1.5[o]")
-    ffmpeg([*inputs, "-filter_complex", ";".join(parts), "-map", "[o]", "-ac", "1", "-b:a", "96k", str(out)])
+    # ffmpeg пишет во временный файл рядом: готовая реплика подменяется только целиком.
+    fd, temporary = tempfile.mkstemp(dir=out.parent, prefix=f".{out.stem}.", suffix=".mp3")
+    os.close(fd)
+    try:
+        ffmpeg([*inputs, "-filter_complex", ";".join(parts), "-map", "[o]", "-ac", "1", "-b:a", "96k", temporary])
+        if os.path.getsize(temporary) == 0:
+            raise RuntimeError(f"ffmpeg оставил пустой файл для {out.name}")
+        os.replace(temporary, out)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 def synth(line, cfg, key):
@@ -118,11 +151,11 @@ def cmd_design(lines, cfg, args):
         text = (v["sample"] + " ") * 3  # для предпросмотра нужно не меньше 100 символов
         res = json.loads(call("/v1/text-to-voice/design", {"voice_description": v["prompt"], "text": text[:900]}, key))
         prev = res["previews"][0]
-        (RAW / f"_voice_{name}.mp3").write_bytes(base64.b64decode(prev["audio_base_64"]))
+        write_atomic(RAW / f"_voice_{name}.mp3", base64.b64decode(prev["audio_base_64"]))
         made = json.loads(call("/v1/text-to-voice", {"voice_name": v["name"], "voice_description": v["prompt"],
                                                       "generated_voice_id": prev["generated_voice_id"]}, key))
         v["voice_id"] = made["voice_id"]
-        (VOICE / "voices.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+        write_atomic(VOICE / "voices.json", (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode())
         print(f"  voice_id {made['voice_id']}, образец: assets/voice/raw/_voice_{name}.mp3")
 
 
@@ -130,13 +163,17 @@ def cmd_gen(lines, cfg, args):
     key = os.environ["ELEVENLABS_API_KEY"]
     RAW.mkdir(exist_ok=True)
     todo = select(lines, args)
+    failed = []
     for i, l in enumerate(todo, 1):
         print(f"[{i}/{len(todo)}] {l['id']}")
         try:
-            (RAW / f"{l['id']}.mp3").write_bytes(synth(l, cfg, key))
+            write_atomic(RAW / f"{l['id']}.mp3", synth(l, cfg, key))
             apply_fx(l, cfg)
         except Exception as e:
-            print("    ОШИБКА:", e)
+            failed.append(l["id"])
+            print("    ОШИБКА:", str(e).replace(key, "***"))
+    if failed:
+        sys.exit(f"Не озвучено {len(failed)} из {len(todo)}: {', '.join(failed)}")
 
 
 def cmd_fx(lines, cfg, args):
