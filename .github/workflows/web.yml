@@ -4,7 +4,9 @@
 # коммиты после последней успешной выкладки. Сборка — не чаще раза в 4 часа при любом запуске,
 # и ручном тоже (Actions → web → Run workflow): если с начала прошлой сборки прошло меньше
 # 3 ч 50 мин, запуск ничего не собирает (10 минут — допуск на неточность расписания GitHub).
-# Сборку делает тот же scripts/build-web.sh, что и локально.
+# Сборку делает тот же scripts/build-web.sh, что и локально. Выкладывается только main: запуск
+# с другой ветки ничего не собирает. Сторонние действия закреплены по SHA коммита (в комментарии —
+# тег): тег можно передвинуть, коммит — нет. Права токена — у каждой задачи свои, по минимуму.
 name: web
 
 on:
@@ -17,13 +19,8 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
-  # Чтение прошлых запусков: с какого коммита была последняя сборка.
-  actions: read
-  # Выкладка в Pages: права на Pages и OIDC.
-  pages: write
-  id-token: write
+# По умолчанию у задач нет прав: каждая перечисляет свои.
+permissions: {}
 
 concurrency:
   group: pages
@@ -32,7 +29,11 @@ concurrency:
 jobs:
   # Были ли изменения в main после последней успешной сборки.
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      # Чтение прошлых запусков: с какого коммита была последняя сборка.
+      actions: read
     outputs:
       changed: ${{ steps.compare.outputs.changed }}
     steps:
@@ -58,7 +59,7 @@ jobs:
               last_deployed=$(gh run view -R "$GITHUB_REPOSITORY" "$run" --json headSha --jq .headSha)
             fi
             [ -n "$last_built" ] && [ -n "$last_deployed" ] && break
-          done < <(gh run list -R "$GITHUB_REPOSITORY" --workflow web.yml --limit 30 \
+          done < <(gh run list -R "$GITHUB_REPOSITORY" --workflow web.yml --limit 100 \
             --json databaseId,createdAt --jq '.[] | "\(.databaseId) \(.createdAt)"')
 
           if [ "${{ inputs.force }}" = "true" ]; then
@@ -82,8 +83,13 @@ jobs:
     needs: check
     if: needs.check.outputs.changed == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Токен не остаётся в .git: шагам сборки он не нужен.
+          persist-credentials: false
 
       # Тулчейн из rust-toolchain.toml и цель WASM.
       - name: Rust
@@ -102,28 +108,33 @@ jobs:
         run: |
           version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
 
       # Кэш зависимостей: без него каждая сборка компилирует Bevy с нуля.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wasm-web
 
       - name: Сборка
         run: scripts/build-web.sh --release
 
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: target/web
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions:
+      # Выкладка в Pages: права на Pages и OIDC.
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
