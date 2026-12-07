@@ -203,7 +203,9 @@ fn switch_track(
     {
         player.sting = None;
         commands.entity(sting).try_despawn();
-        if player.current == Track::GameOver {
+        // Только если конец забега ещё нужен: слой, созданный в кадре смены трека, запрос `layers`
+        // ниже не видит, и он не затух бы, а звучал поверх нового трека.
+        if player.current == Track::GameOver && state.track == Track::GameOver {
             spawn_layer(&mut commands, &player, Track::GameOver, 1.0, gain);
         }
     }
