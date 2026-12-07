@@ -14,6 +14,9 @@
 //!   `SPACE_GUARD_GOOGLE_CLIENT_SECRET` или файл `google-auth.txt` в корне репозитория.
 //! - `space_guard_server probe ENDPOINT_ID IP:ПОРТ` — тот же вход у запущенной службы: `Hello` со
 //!   свежим `id_token`, новая комната, выход. Сквозная проверка службы с настоящим Google.
+//! - `space_guard_server --version` — версия сервера и номер протокола.
+//!
+//! Версия сервера своя, не версии игры: `version` в `server/Cargo.toml`, что в каждой — `server/CHANGELOG.md`.
 
 mod certs;
 mod google_id;
@@ -39,13 +42,16 @@ const DEFAULT_DATA: &str = "/var/lib/space-guard";
 const SERVICE_KEY: &str = "service.key";
 /// Клиенты Google игры, чьи `id_token` принимаются (`aud`).
 const GOOGLE_CLIENTS: &str = "google-clients.txt";
+/// Версия сервера (`server/Cargo.toml`), своя, не версии игры.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "использование:
   space_guard_server run [--data ПАПКА] [--service АДРЕС] [--https АДРЕС] [--http АДРЕС] [--quic АДРЕС] [--google-client ID]... [--no-relay] [--debug-accounts]
   space_guard_server make-root ПАПКА
   space_guard_server issue-cert IP --root ПАПКА [--data ПАПКА]
   space_guard_server check-account [путь/account.json]
-  space_guard_server probe ENDPOINT_ID IP:ПОРТ";
+  space_guard_server probe ENDPOINT_ID IP:ПОРТ
+  space_guard_server --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,6 +68,10 @@ fn main() -> ExitCode {
         Some("issue-cert") => issue_cert(&args[1..]),
         Some("check-account") => check_account(args.get(1).map(PathBuf::from)),
         Some("probe") => probe(&args[1..]),
+        Some("--version" | "-V" | "version") => {
+            println!("space_guard_server {VERSION} (протокол {})", protocol::PROTOCOL);
+            Ok(())
+        }
         _ => Err(USAGE.into()),
     };
     match result {
@@ -148,6 +158,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }),
         )
         .init();
+    tracing::info!("сервер Space Guard {VERSION}, протокол {}", protocol::PROTOCOL);
     let data = data_dir(args);
     let secret_key = service_key(&data)?;
     let clients = google_clients(args, &data);

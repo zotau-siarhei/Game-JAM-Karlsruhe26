@@ -140,6 +140,9 @@
   вне репозитория: `~/.config/space-guard/root` (корень) и `~/.config/space-guard/vps` (что лежит в `data/` сервера).
   Без Docker — `scripts/deploy-server.sh root@IP [--certs ПАПКА] [--google-client ID] [--firewall]`, юнит
   `server/space-guard-server.service`. Тесты — `cd server && cargo test` (сетевые на 127.0.0.1).
+  Версия сервера своя, не версия игры: `version` в `server/Cargo.toml`, что в каждой и правило подъёма — `server/CHANGELOG.md`.
+  Поднимается при мерже в `main`, если ветка меняла `server/` или `src/net/protocol.rs`, вместе с `server/Cargo.lock`
+  (образ собирается с `--locked`); видна в `space_guard_server --version`, первой строке журнала и имени образа.
   Закрытые ключи — ни один не в репозитории: `root.key` корня — только в папке `make-root` у владельца (вне
   сервера; с ним выпускаются новые сертификаты, его потеря — новый корень и новая сборка игры); `service.key` и
   `relay.key` — в `/var/lib/space-guard` на сервере, копия — у владельца вне сервера: потерянный `service.key`
