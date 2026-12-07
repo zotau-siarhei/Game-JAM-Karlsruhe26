@@ -146,14 +146,16 @@ pub struct Obstacle {
 /// Сетка препятствий в плане: ячейка — сущности, центр формы которых в ней лежит.
 ///
 /// Хранит только сущности: вызывающий берёт само препятствие из своего запроса, поэтому
-/// снятое в этом кадре препятствие уже не мешает, даже если сетка ещё не пересобрана.
-/// Препятствия не двигаются, сетка пересобирается целиком, когда препятствие появилось,
-/// изменилось или исчезло.
+/// снятое в этом кадре препятствие уже не мешает, даже если сетка ещё не обновлена.
+/// Препятствия не двигаются; появившееся, изменившееся или исчезнувшее препятствие переносится
+/// в сетке по отдельности, без обхода всех загруженных (кратер опускает верх деревьев вокруг).
 #[derive(Resource, Default)]
 pub struct ObstacleGrid {
     cells: HashMap<IVec2, Vec<Entity>>,
     /// Препятствия с описанной окружностью больше ячейки.
     large: Vec<Entity>,
+    /// Где лежит препятствие: ячейка или `None` — среди крупных.
+    slots: HashMap<Entity, Option<IVec2>>,
 }
 
 impl ObstacleGrid {
@@ -161,23 +163,49 @@ impl ObstacleGrid {
         (p / CELL).floor().as_ivec2()
     }
 
-    /// Ячейки, занятые в прошлый раз, остаются пустыми (память под списки переиспользуется), а
-    /// пустовавшие удаляются: иначе с каждым новым участком мира и каждым забегом таблица только росла.
-    fn clear(&mut self) {
-        self.cells.retain(|_, entities| {
-            let used = !entities.is_empty();
-            entities.clear();
-            used
-        });
-        self.large.clear();
+    /// Место препятствия в сетке: ячейка центра или `None` — крупнее ячейки.
+    fn slot_of(obstacle: &Obstacle) -> Option<IVec2> {
+        let (center, r) = obstacle.shape.bounds();
+        (r <= CELL).then(|| Self::cell_of(center))
     }
 
+    /// Кладёт препятствие в сетку или переносит на новое место. То же место (сменился только верх) —
+    /// ничего не делает.
     fn insert(&mut self, entity: Entity, obstacle: &Obstacle) {
-        let (center, r) = obstacle.shape.bounds();
-        if r > CELL {
-            self.large.push(entity);
-        } else {
-            self.cells.entry(Self::cell_of(center)).or_default().push(entity);
+        let slot = Self::slot_of(obstacle);
+        match self.slots.get(&entity) {
+            Some(old) if *old == slot => return,
+            Some(_) => self.remove(entity),
+            None => {}
+        }
+        self.slots.insert(entity, slot);
+        match slot {
+            Some(cell) => self.cells.entry(cell).or_default().push(entity),
+            None => self.large.push(entity),
+        }
+    }
+
+    /// Убирает препятствие из сетки. Опустевшая ячейка удаляется: иначе с каждым новым участком
+    /// мира и каждым забегом таблица только росла.
+    fn remove(&mut self, entity: Entity) {
+        let list = match self.slots.remove(&entity) {
+            Some(Some(cell)) => {
+                let Some(list) = self.cells.get_mut(&cell) else {
+                    return;
+                };
+                if let Some(i) = list.iter().position(|e| *e == entity) {
+                    list.swap_remove(i);
+                }
+                if list.is_empty() {
+                    self.cells.remove(&cell);
+                }
+                return;
+            }
+            Some(None) => &mut self.large,
+            None => return,
+        };
+        if let Some(i) = list.iter().position(|e| *e == entity) {
+            list.swap_remove(i);
         }
     }
 
@@ -226,19 +254,17 @@ fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     p.distance(a + ab * t)
 }
 
-/// Пересобирает сетку, если препятствия появились, изменились или исчезли.
+/// Обновляет сетку: исчезнувшие препятствия убирает, появившиеся и изменившиеся кладёт на место.
+/// Снятое и вновь поставленное за кадр препятствие сначала уходит, потом встаёт заново.
 pub(crate) fn index_obstacles(
     mut grid: ResMut<ObstacleGrid>,
-    changed: Query<(), Changed<Obstacle>>,
+    changed: Query<(Entity, &Obstacle), Changed<Obstacle>>,
     mut removed: RemovedComponents<Obstacle>,
-    obstacles: Query<(Entity, &Obstacle)>,
 ) {
-    let removed = removed.read().count() > 0;
-    if changed.is_empty() && !removed {
-        return;
+    for entity in removed.read() {
+        grid.remove(entity);
     }
-    grid.clear();
-    for (entity, obstacle) in &obstacles {
+    for (entity, obstacle) in &changed {
         grid.insert(entity, obstacle);
     }
 }
@@ -343,6 +369,11 @@ fn ram_obstacles(
         }
         let radius = collider.map_or(DEFAULT_VEHICLE_RADIUS, |c| c.radius);
         let mut p = Vec2::new(transform.translation.x, transform.translation.z);
+        // Неконечная точка проходит все сравнения расстояний («NaN больше» — ложь) и снесла бы
+        // крупные препятствия всего мира, хотя столкновения не было.
+        if !p.is_finite() {
+            continue;
+        }
         let near: Vec<Entity> = grid.near(p, radius).collect();
         for (entity, obstacle, health) in near.into_iter().filter_map(|e| obstacles.get(e).ok()) {
             if health.is_dead() {
@@ -352,7 +383,7 @@ fn ram_obstacles(
             if center.distance_squared(p) > (r + radius).powi(2) {
                 continue;
             }
-            let Some(push) = obstacle.shape.push_out(p, radius) else {
+            let Some(push) = obstacle.shape.push_out(p, radius).filter(|push| push.is_finite()) else {
                 continue;
             };
             // Доля выталкивания и поворот от препятствия растут с его размером.
@@ -403,6 +434,9 @@ fn push_vehicles_out(
     for (mut transform, collider) in &mut vehicles {
         let radius = collider.map_or(DEFAULT_VEHICLE_RADIUS, |c| c.radius);
         let mut p = Vec2::new(transform.translation.x, transform.translation.z);
+        if !p.is_finite() {
+            continue;
+        }
         // С запасом: выталкивание может сдвинуть машину к соседнему препятствию.
         near.clear();
         near.extend(grid.near(p, radius * 2.0 + 4.0).filter_map(|e| obstacles.get(e).ok()));
@@ -568,6 +602,32 @@ mod tests {
         // Отрезок далеко от всех мелких препятствий.
         let away: Vec<_> = grid.along(Vec3::new(0.0, 1.0, 100.0), Vec3::new(40.0, 1.0, 100.0)).collect();
         assert_eq!(away, vec![wide]);
+    }
+
+    #[test]
+    fn сетка_переносит_изменённое_и_убирает_снятое() {
+        let mut app = App::new();
+        app.init_resource::<ObstacleGrid>().add_systems(Update, index_obstacles);
+        let tree = app.world_mut().spawn(circle(3.0, 1.0, 0.4)).id();
+        let house = app.world_mut().spawn(circle(100.0, 0.0, 20.0)).id();
+        app.update();
+        let near = |app: &App, p: Vec2| app.world().resource::<ObstacleGrid>().near(p, 1.0).collect::<Vec<_>>();
+        assert!(near(&app, Vec2::ZERO).contains(&tree));
+        // Верх опустился: место то же, дерево в сетке один раз.
+        app.world_mut().get_mut::<Obstacle>(tree).unwrap().top = 1.0;
+        app.update();
+        assert_eq!(near(&app, Vec2::ZERO).iter().filter(|e| **e == tree).count(), 1);
+        // Перенесено в другую ячейку.
+        *app.world_mut().get_mut::<Obstacle>(tree).unwrap() = circle(40.0, 40.0, 0.4);
+        app.update();
+        assert!(!near(&app, Vec2::ZERO).contains(&tree));
+        assert!(near(&app, Vec2::new(40.0, 40.0)).contains(&tree));
+        // Снято и удалено.
+        app.world_mut().entity_mut(tree).remove::<Obstacle>();
+        app.world_mut().despawn(house);
+        app.update();
+        let grid = app.world().resource::<ObstacleGrid>();
+        assert!(grid.cells.is_empty() && grid.large.is_empty() && grid.slots.is_empty());
     }
 
     #[test]
