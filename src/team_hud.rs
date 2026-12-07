@@ -287,13 +287,16 @@ fn update_arrows(
     mates: Mates,
     camera: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
     window: Query<&Window>,
+    ui_scale: Res<UiScale>,
     mut arrows: Query<(&MateArrow, &mut Node, &mut UiTransform, &mut TextColor, &mut Visibility)>,
 ) {
     let list = sorted_mates(&mates);
     let (Ok((camera, camera_transform)), Ok(window)) = (camera.single(), window.single()) else {
         return;
     };
-    let size = window.size();
+    // Всё — в пикселях интерфейса: к `Val::Px` Bevy применяет `UiScale`.
+    let to_ui = |p: Vec2| crate::ui_scale::to_ui(p, &ui_scale);
+    let size = to_ui(window.size());
     let center = size * 0.5;
     let blink = (time.elapsed_secs() * 3.0).fract() < 0.7;
     for (arrow, mut node, mut ui, mut color, mut visibility) in &mut arrows {
@@ -302,7 +305,7 @@ fn update_arrows(
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
-        let screen = camera.world_to_viewport(camera_transform, transform.translation).ok();
+        let screen = camera.world_to_viewport(camera_transform, transform.translation).ok().map(to_ui);
         let inside = screen.is_some_and(|s| s.x > 0.0 && s.y > 0.0 && s.x < size.x && s.y < size.y);
         let (at, angle, scale) = match screen {
             Some(s) if inside => (s - Vec2::Y * ARROW_ABOVE, std::f32::consts::PI, ARROW_NEAR_SCALE),

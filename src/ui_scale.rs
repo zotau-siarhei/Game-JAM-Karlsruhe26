@@ -28,6 +28,13 @@ fn scale_for(size: Vec2) -> f32 {
     fit.clamp(MIN_SCALE, 1.0)
 }
 
+/// Точка окна в логических точках (`Camera::world_to_viewport`) — в пикселях интерфейса (`Val::Px`):
+/// к ним Bevy ещё применяет `UiScale`, и без перевода надпись у точки мира на телефоне уезжала бы
+/// к левому верхнему углу.
+pub fn to_ui(point: Vec2, ui_scale: &UiScale) -> Vec2 {
+    point / ui_scale.0.max(f32::EPSILON)
+}
+
 fn fit_ui(windows: Query<&Window, With<PrimaryWindow>>, mut ui_scale: ResMut<UiScale>) {
     let Ok(window) = windows.single() else {
         return;

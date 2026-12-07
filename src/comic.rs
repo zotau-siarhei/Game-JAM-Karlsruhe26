@@ -182,6 +182,7 @@ fn float_captions(
     mut commands: Commands,
     time: Res<Time>,
     camera: Query<(&Camera, &GlobalTransform), With<GameCamera>>,
+    ui_scale: Res<UiScale>,
     mut captions: Query<(Entity, &mut Caption, &mut Node, &mut TextColor, &mut UiTransform, &ComputedNode)>,
 ) {
     let Some((camera, camera_transform)) = camera.iter().next() else {
@@ -195,6 +196,7 @@ fn float_captions(
             continue;
         }
         if let Ok(screen) = camera.world_to_viewport(camera_transform, caption.world) {
+            let screen = crate::ui_scale::to_ui(screen, &ui_scale);
             let size = computed.size() * computed.inverse_scale_factor();
             node.left = Val::Px(screen.x - size.x * 0.5 + caption.drift * t);
             node.top = Val::Px(screen.y - size.y * 0.5 - 40.0 * t);

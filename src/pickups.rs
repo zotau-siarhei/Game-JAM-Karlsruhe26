@@ -639,9 +639,11 @@ fn collect(
     mut picked: MessageWriter<WeaponPicked>,
 ) {
     for (entity, transform, pickup, golden) in &items {
-        let Some((rover_entity, rover, _, mut inventory)) = rovers.iter_mut().find(|(_, rover, health, _)| {
+        // Обычный ящик берёт тот, кому он нужен: напарник с полным боезапасом рядом не мешает.
+        let Some((rover_entity, rover, _, mut inventory)) = rovers.iter_mut().find(|(_, rover, health, inventory)| {
             !health.is_dead()
                 && transform.translation.with_y(0.0).distance(rover.translation.with_y(0.0)) <= PICKUP_RADIUS
+                && (golden || !inventory.owns(pickup.weapon) || Inventory::clone(inventory).add(pickup.weapon, pickup.amount) > 0)
         }) else {
             continue;
         };
@@ -697,6 +699,7 @@ fn float_popups(
     mut commands: Commands,
     time: Res<Time>,
     camera: Single<(&Camera, &GlobalTransform), With<GameCamera>>,
+    ui_scale: Res<UiScale>,
     mut popups: Query<(Entity, &mut Popup, &mut Node, &mut TextColor)>,
 ) {
     let (camera, camera_transform) = *camera;
@@ -707,6 +710,7 @@ fn float_popups(
             continue;
         }
         if let Ok(screen) = camera.world_to_viewport(camera_transform, popup.world) {
+            let screen = crate::ui_scale::to_ui(screen, &ui_scale);
             node.left = Val::Px(screen.x - 60.0);
             node.top = Val::Px(screen.y - 40.0 - popup.elapsed * 50.0);
         }
