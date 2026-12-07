@@ -70,7 +70,7 @@ impl Plugin for WeaponWheelPlugin {
                 (
                     // После записи ввода: колесо гасит спуск и подставляет выбор.
                     wheel_input.after(crate::player::write_local_input).in_set(InputWrite),
-                    (wheel_time, update_card, update_wheel).chain().in_set(GameSet::Presentation),
+                    (close_outside_play, wheel_time, update_card, update_wheel).chain().in_set(GameSet::Presentation),
                 ),
             );
     }
@@ -259,6 +259,15 @@ fn wheel_input(
             input.select = Some(hover);
         }
         wheel.close();
+    }
+}
+
+/// Вне забега колесо закрыто. `wheel_input` на паузе и на экране конца забега не идёт: отпускание Q там
+/// прошло бы мимо, и колесо осталось бы открытым — время замедлено, спуск погашен.
+fn close_outside_play(state: Res<State<GameState>>, mut wheel: ResMut<Wheel>) {
+    if *state.get() != GameState::Playing && (wheel.open || wheel.l1.is_some()) {
+        wheel.close();
+        wheel.l1 = None;
     }
 }
 
@@ -561,6 +570,7 @@ fn update_card(
     mut denied: MessageReader<WeaponDenied>,
     mut upgraded: MessageReader<WeaponUpgraded>,
     mut last: Local<usize>,
+    mut written: Local<Option<(CurrentWeapon, [(u8, Option<u16>, bool); 6])>>,
     mut root: Query<&mut Visibility, (With<CardRoot>, Without<TileLevel>)>,
     mut card: Query<&mut BackgroundColor, (With<Card>, Without<Tile>, Without<TileLevel>)>,
     ui_scale: Res<UiScale>,
@@ -616,20 +626,27 @@ fn update_card(
         }
         color.set_if_neq(TextColor(s.color));
     }
-    let level = levels.level(weapon);
-    let level_label = format!("LV {level}");
-    for mut text in &mut texts.p1() {
-        if text.0 != level_label {
-            text.0.clone_from(&level_label);
+    // Надписи уровня и боезапаса — только когда изменились оружие, уровни или боезапас: строки не
+    // собираются заново каждый кадр.
+    let key = (weapon, CurrentWeapon::ALL.map(|w| (levels.level(w), inventory.ammo(w), inventory.owns(w))));
+    let texts_stale = *written != Some(key);
+    *written = Some(key);
+    if texts_stale {
+        let level = levels.level(weapon);
+        let level_label = format!("LV {level}");
+        for mut text in &mut texts.p1() {
+            if text.0 != level_label {
+                text.0.clone_from(&level_label);
+            }
         }
-    }
-    let ammo = inventory.ammo(weapon).unwrap_or(0);
-    let count = if weapon == CurrentWeapon::MachineGun { "∞".to_string() } else { format!("{ammo} / {}", s.limit) };
-    for (mut text, mut color) in &mut texts.p2() {
-        if text.0 != count {
-            text.0.clone_from(&count);
+        let ammo = inventory.ammo(weapon).unwrap_or(0);
+        let count = if weapon == CurrentWeapon::MachineGun { "∞".to_string() } else { format!("{ammo} / {}", s.limit) };
+        for (mut text, mut color) in &mut texts.p2() {
+            if text.0 != count {
+                text.0.clone_from(&count);
+            }
+            color.set_if_neq(TextColor(if low(weapon, ammo) { LOW } else { Color::WHITE }));
         }
-        color.set_if_neq(TextColor(if low(weapon, ammo) { LOW } else { Color::WHITE }));
     }
 
     // Под палец плитка не меньше 48 dp.
@@ -670,6 +687,9 @@ fn update_card(
         if image.color != color {
             image.color = color;
         }
+    }
+    if !texts_stale {
+        return;
     }
     for (badge, mut text, mut visibility) in &mut texts.p4() {
         let level = levels.level(badge.0);

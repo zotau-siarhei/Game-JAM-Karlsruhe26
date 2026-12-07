@@ -239,11 +239,13 @@ fn aim_with_stick(
         stick.shown_range = range;
     }
 
-    let alive: Vec<(Entity, Vec2)> = enemies
-        .iter()
-        .filter(|(_, _, health)| !health.is_dead())
-        .map(|(entity, transform, _)| (entity, Vec2::new(transform.translation.x, transform.translation.z) - me))
-        .collect();
+    // Живые враги смещениями от лунохода: список собирается только там, где нужен захват.
+    let alive = || {
+        enemies
+            .iter()
+            .filter(|(_, _, health)| !health.is_dead())
+            .map(|(entity, transform, _)| (entity, Vec2::new(transform.translation.x, transform.translation.z) - me))
+    };
     let tilt = input.aim.length();
     let previous = stick.locked;
 
@@ -268,9 +270,7 @@ fn aim_with_stick(
         };
         stick.locked = None;
         let offset = Vec2::from_angle(stick.shown_heading) * stick.shown_range;
-        let near_enemy = alive
-            .iter()
-            .any(|(_, enemy)| enemy.distance(offset) <= CURSOR_FRICTION_RADIUS);
+        let near_enemy = alive().any(|(_, enemy)| enemy.distance(offset) <= CURSOR_FRICTION_RADIUS);
         let moved = (offset + cursor_step(input.aim_world, dt * speed, near_enemy, assist) + input.cursor_shift)
             .clamp_length_max(range);
         let length = moved.length();
@@ -289,7 +289,7 @@ fn aim_with_stick(
             let target = Vec3::new(at.x, terrain.height_at(at.x, at.y) + TARGET_HEIGHT, at.y);
             steering::has_los(&terrain, obstacles.along(eye, target), eye, target)
         };
-        if let Some((entity, offset)) = nearest_visible(&alive, visible) {
+        if let Some((entity, offset)) = nearest_visible(&alive().collect::<Vec<_>>(), visible) {
             stick.locked = Some(entity);
             stick.heading = offset.to_angle();
             stick.shown_heading = stick.heading;
@@ -315,7 +315,7 @@ fn aim_with_stick(
             let target = Vec3::new(at.x, terrain.height_at(at.x, at.y) + TARGET_HEIGHT, at.y);
             steering::has_los(&terrain, obstacles.along(eye, target), eye, target)
         };
-        match pick_target(dir, &alive, stick.locked, assist, visible) {
+        match pick_target(dir, &alive().collect::<Vec<_>>(), stick.locked, assist, visible) {
             Some((entity, offset)) => {
                 stick.locked = Some(entity);
                 stick.heading = offset.to_angle();

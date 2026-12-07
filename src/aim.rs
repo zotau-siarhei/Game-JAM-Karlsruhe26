@@ -276,9 +276,14 @@ fn update_marker(
         return;
     }
     if let Some(mut mesh) = meshes.get_mut(&mesh.0) {
-        *mesh = marker_mesh(|offset| {
-            terrain.height_at(center.x + offset.x, center.z + offset.y) - center.y + MARKER_LIFT
-        });
+        // Меняются только высоты вершин: их места по x, z и треугольники те же, меш не собирается заново.
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+        {
+            for p in positions.iter_mut() {
+                p[1] = terrain.height_at(center.x + p[0], center.z + p[2]) - center.y + MARKER_LIFT;
+            }
+        }
         *drawn_at = Some(center);
     }
 }
