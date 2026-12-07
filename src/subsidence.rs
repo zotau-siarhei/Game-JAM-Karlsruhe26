@@ -77,12 +77,12 @@ fn sink_houses(
     mut changes: MessageReader<TerrainChanged>,
     terrain: Res<Terrain>,
     mut settlements: ResMut<Settlements>,
-    houses: Query<(Entity, &House, &Transform, &Health)>,
+    mut houses: Query<(Entity, &House, &Transform, &Health, Option<&mut Obstacle>)>,
     mut damage: MessageWriter<Damage>,
 ) {
     for change in changes.read() {
         let center = Vec2::new(change.center.x, change.center.z);
-        for (entity, house, transform, health) in &houses {
+        for (entity, house, transform, health, obstacle) in &mut houses {
             let Some(state) = settlements.house_mut(house.0) else {
                 continue;
             };
@@ -117,6 +117,13 @@ fn sink_houses(
             let to = Transform::from_xyz(transform.translation.x, ground, transform.translation.z)
                 .with_rotation(Quat::from_rotation_arc(Vec3::Y, normal) * Quat::from_rotation_y(state.yaw));
             state.status = HouseStatus::Sunk(to);
+            // Крыша опускается вместе с домом: пули над осевшим домом пролетают. Сдвиг — от прежнего
+            // положения покоя, поэтому второй кратер того же кадра его не повторяет.
+            if let Some(mut obstacle) = obstacle
+                && sink != 0.0
+            {
+                obstacle.top -= sink;
+            }
             commands.entity(entity).try_insert(Settling {
                 from: *transform,
                 to,
@@ -164,6 +171,8 @@ fn sink_props(
             if state.status != PropStatus::Intact {
                 continue;
             }
+            // Положение покоя до этого изменения: сам объект может быть ещё на полпути прошлого оседания.
+            let rest_y = state.transform.translation.y;
             let up = terrain.normal_at(p.x, p.z);
             // Деревья кренятся по склону кратера, камни ложатся на него. Крен ставится заново
             // от поворота вокруг вертикали, а не добавляется к прошлому: не копится от взрыва к взрыву.
@@ -178,9 +187,12 @@ fn sink_props(
                 scale: transform.scale,
             };
             state.transform = to;
-            // Верх препятствия опускается вместе с объектом: пули над ним пролетают.
-            if let Some(mut obstacle) = obstacle {
-                obstacle.top -= p.y - ground;
+            // Верх препятствия опускается вместе с объектом: пули над ним пролетают. Сдвиг — от
+            // положения покоя, а не от текущего: два кратера одного кадра не опускают верх дважды.
+            if let Some(mut obstacle) = obstacle
+                && rest_y != ground
+            {
+                obstacle.top -= rest_y - ground;
             }
             commands.entity(entity).try_insert(Settling {
                 from: *transform,
