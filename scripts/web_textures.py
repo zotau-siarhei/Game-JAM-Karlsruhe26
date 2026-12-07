@@ -14,6 +14,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 
 from PIL import Image
 
@@ -44,21 +45,44 @@ def shrink_image(data: bytes, limit: int) -> bytes | None:
 
 
 def shrink_glb(raw: bytes, limit: int) -> bytes | None:
-    """Модель с уменьшенными текстурами; `None` — в ней нечего уменьшать."""
-    magic, version, _ = struct.unpack_from("<III", raw, 0)
+    """Модель с уменьшенными текстурами; `None` — в ней нечего уменьшать.
+
+    Обрезанный или испорченный файл — `ValueError` с неверным диапазоном: срез Python молча
+    укоротился бы, и в сборку ушла бы модель без части вершин.
+    """
+    if len(raw) < 12:
+        raise ValueError(f"файл {len(raw)} байт: меньше заголовка glb")
+    magic, version, total = struct.unpack_from("<III", raw, 0)
     if magic != GLB_MAGIC or version != 2:
         return None
+    if total != len(raw):
+        raise ValueError(f"заголовок объявляет {total} байт, в файле {len(raw)}")
+    if len(raw) < 20:
+        raise ValueError("нет заголовка куска JSON")
     json_len, kind = struct.unpack_from("<II", raw, 12)
-    assert kind == JSON_CHUNK
-    doc = json.loads(raw[20:20 + json_len])
+    if kind != JSON_CHUNK:
+        raise ValueError(f"первый кусок не JSON: {kind:#x}")
     rest = 20 + json_len
-    if rest >= len(raw):
+    if rest > len(raw):
+        raise ValueError(f"кусок JSON 20..{rest} за концом файла ({len(raw)} байт)")
+    doc = json.loads(raw[20:rest])
+    if rest == len(raw):
         return None
+    if rest + 8 > len(raw):
+        raise ValueError(f"заголовок куска BIN {rest}..{rest + 8} за концом файла ({len(raw)} байт)")
     bin_len, kind = struct.unpack_from("<II", raw, rest)
-    assert kind == BIN_CHUNK
+    if kind != BIN_CHUNK:
+        raise ValueError(f"второй кусок не BIN: {kind:#x}")
+    if rest + 8 + bin_len > len(raw):
+        raise ValueError(f"кусок BIN {rest + 8}..{rest + 8 + bin_len} за концом файла ({len(raw)} байт)")
     binary = raw[rest + 8:rest + 8 + bin_len]
 
     views = doc.get("bufferViews", [])
+    for index, view in enumerate(views):
+        start = view.get("byteOffset", 0)
+        end = start + view.get("byteLength", 0)
+        if view.get("buffer", 0) != 0 or start < 0 or end > len(binary):
+            raise ValueError(f"bufferView {index}: {start}..{end} вне куска BIN ({len(binary)} байт)")
     replaced = {}
     for image in doc.get("images", []):
         index = image.get("bufferView")
@@ -110,10 +134,15 @@ def main() -> None:
             key = hashlib.sha256(raw + str(limit).encode()).hexdigest()[:24]
             cached = os.path.join(cache, key + (".png" if skin else ".glb"))
             if not os.path.exists(cached):
-                smaller = (shrink_image(raw, limit) if skin else shrink_glb(raw, limit)) or raw
-                with open(cached + ".tmp", "wb") as handle:
+                try:
+                    smaller = (shrink_image(raw, limit) if skin else shrink_glb(raw, limit)) or raw
+                except ValueError as error:
+                    sys.exit(f"{path}: {error}")
+                # Своё временное имя: две сборки сразу не пишут в один файл.
+                fd, temporary = tempfile.mkstemp(dir=cache, suffix=".tmp")
+                with os.fdopen(fd, "wb") as handle:
                     handle.write(smaller)
-                os.replace(cached + ".tmp", cached)
+                os.replace(temporary, cached)
             # Клон APFS заменяется копией: исходник в репозитории не меняется.
             os.remove(path)
             shutil.copyfile(cached, path)
