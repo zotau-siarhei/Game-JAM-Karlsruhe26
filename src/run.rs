@@ -1075,10 +1075,15 @@ struct PauseItem(usize);
 #[derive(Resource, Default)]
 struct PauseChoice(usize);
 
-/// Номер пункта после шага вверх или вниз: список замкнут в кольцо.
-fn moved_choice(current: usize, step: i32) -> usize {
-    (current as i32 + step).rem_euclid(PAUSE_ITEMS.len() as i32) as usize
+/// Номер пункта после шага вверх или вниз: список замкнут в кольцо. В сетевом забеге (`online`) пункта
+/// «заново» нет — его начинает хост из лобби.
+fn moved_choice(current: usize, step: i32, online: bool) -> usize {
+    let next = (current as i32 + step).rem_euclid(PAUSE_ITEMS.len() as i32) as usize;
+    if online && next == RESTART_ITEM { moved_choice(next, step, online) } else { next }
 }
+
+/// Пункт паузы «заново».
+const RESTART_ITEM: usize = 1;
 
 /// Забег встаёт на паузу по Esc и когда окно теряет фокус.
 fn pause_on_escape_or_blur(
@@ -1123,13 +1128,17 @@ fn resume_time(mut time: ResMut<Time<Virtual>>) {
     time.unpause();
 }
 
-fn show_pause(mut commands: Commands) {
+fn show_pause(mut commands: Commands, role: Res<crate::netplay::NetRole>) {
     commands
         .spawn((PauseScreen, screen_root(0.62), Appear::over(PAUSE_APPEAR)))
         .with_children(|screen| {
             screen.spawn(screen_line("PAUSED", 56.0, TITLE_COLOR));
             screen.spawn(screen_line("", 10.0, Color::NONE));
             for (index, (label, _, pad)) in PAUSE_ITEMS.iter().enumerate() {
+                // Сетевой забег заново не начинается: пункта, который ничего не делает, нет.
+                if role.online() && index == RESTART_ITEM {
+                    continue;
+                }
                 let touch = label.split(" - ").next().unwrap_or(label);
                 screen.spawn((PauseItem(index), hint_line_touch(*label, *pad, touch, 30.0, HINT_COLOR)));
             }
@@ -1165,10 +1174,10 @@ fn pause_input(
             crate::touch::nearest_row(point, scale, items.iter().map(|(item, node, t)| (item.0, node, t)))
         });
     if keys.any_just_pressed([KeyCode::ArrowUp, KeyCode::KeyW]) {
-        choice.0 = moved_choice(choice.0, -1);
+        choice.0 = moved_choice(choice.0, -1, role.online());
     }
     if keys.any_just_pressed([KeyCode::ArrowDown, KeyCode::KeyS]) {
-        choice.0 = moved_choice(choice.0, 1);
+        choice.0 = moved_choice(choice.0, 1, role.online());
     }
     let by_hint = PAUSE_ITEMS.iter().position(|(_, key, _)| keys.just_pressed(*key));
     let by_enter = keys
@@ -1289,9 +1298,12 @@ mod tests {
 
     #[test]
     fn pause_choice_wraps_around() {
-        assert_eq!(moved_choice(0, 1), 1);
-        assert_eq!(moved_choice(2, 1), 0);
-        assert_eq!(moved_choice(0, -1), 2);
+        assert_eq!(moved_choice(0, 1, false), 1);
+        assert_eq!(moved_choice(2, 1, false), 0);
+        assert_eq!(moved_choice(0, -1, false), 2);
+        // В сетевом забеге «заново» пропускается.
+        assert_eq!(moved_choice(0, 1, true), 2);
+        assert_eq!(moved_choice(2, -1, true), 0);
     }
 
     #[test]

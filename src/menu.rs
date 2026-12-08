@@ -595,7 +595,12 @@ fn menu_input(
             Item::Back if matches!(menu.page, MenuPage::JoinCode | MenuPage::Callsign) => {
                 next = Menu { page: MenuPage::Online, selected: 0 }
             }
-            Item::Back => next = back_to_main(menu.page),
+            Item::Back => {
+                if leaves_search(menu.page, &room) {
+                    room_requests.write(RoomRequest::Leave);
+                }
+                next = back_to_main(menu.page);
+            }
         }
     }
 
@@ -608,6 +613,9 @@ fn menu_input(
         } else if matches!(menu.page, MenuPage::JoinCode | MenuPage::Callsign) {
             next = Menu { page: MenuPage::Online, selected: 0 };
         } else {
+            if leaves_search(menu.page, &room) {
+                room_requests.write(RoomRequest::Leave);
+            }
             next = back_to_main(menu.page);
         }
         click = true;
@@ -619,6 +627,12 @@ fn menu_input(
     if click {
         sounds.write(PlaySound::new("ui_click"));
     }
+}
+
+/// Уход с экрана мультиплеера, пока идёт поиск или вход в комнату, отменяет их: иначе найденная комната
+/// перебросила бы в лобби с любой страницы меню (`rooms::client` открывает лобби по `RoomJoined`).
+fn leaves_search(page: MenuPage, room: &Room) -> bool {
+    page == MenuPage::Online && matches!(room, Room::Connecting | Room::InRoom { .. })
 }
 
 /// Знак кода комнаты по клавише: буквы и цифры (алфавит проверяется при входе).

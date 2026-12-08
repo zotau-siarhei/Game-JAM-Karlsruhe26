@@ -35,6 +35,7 @@ use crate::rooms::Room;
 use crate::rover::Rover;
 use crate::run::{self, GameState, HINT_COLOR, RunWorld, TITLE_COLOR};
 use crate::settings::Settings;
+use crate::touch::TapAction;
 
 /// Быстрая игра: хост начинает сам через столько секунд после второго игрока.
 pub const QUICK_START: f32 = 30.0;
@@ -498,11 +499,11 @@ fn arrange(rover: &mut EntityCommands, mine: bool) {
 
 /// Ввод лобби: хост меняет сложность стрелками и начинает забег, Esc выходит в меню без сети
 /// (выход из сети и комнаты — `rooms::client::leave_on_menu`). C копирует код комнаты, P в быстрой
-/// игре одного — одиночный забег.
+/// игре одного — одиночный забег. На касаниях это кнопки экрана (`draw_lobby`): они нажимают те же
+/// клавиши, а касание мимо кнопок ничего не делает — иначе промах мимо «MENU» начинал бы забег.
 #[allow(clippy::too_many_arguments)]
 fn lobby_input(
     keys: Res<ButtonInput<KeyCode>>,
-    tap: Res<crate::touch::TouchTap>,
     role: Res<NetRole>,
     link: Res<NetLink>,
     time: Res<Time<Real>>,
@@ -560,7 +561,7 @@ fn lobby_input(
     let shown = if quick || rematch.0 { left.map(|left| left.max(0.0).ceil() as u32) } else { None };
     countdown.set_if_neq(Countdown(shown));
     let auto = left.is_some_and(|left| left <= 0.0);
-    let pressed = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || tap.0.is_some();
+    let pressed = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]);
     if ready && (pressed || auto) {
         let seed = crate::terrain::RunSeed::from_clock().0;
         let lobby = &view.lobby;
@@ -682,7 +683,7 @@ fn draw_lobby(
                 HINT_COLOR,
             ));
             if touch {
-                screen.spawn(run::touch_key(crate::touch::TapAction::Key(KeyCode::KeyC), "COPY", 110.0, &ui_scale, Color::WHITE));
+                screen.spawn(run::touch_key(TapAction::Key(KeyCode::KeyC), "COPY", 110.0, &ui_scale, Color::WHITE));
             }
         }
         screen.spawn(run::screen_line("", 8.0, Color::NONE));
@@ -714,26 +715,39 @@ fn draw_lobby(
             }
             screen.spawn(run::screen_line("", 8.0, Color::NONE));
             let difficulty = Difficulty::ALL.get(view.lobby.difficulty as usize).copied().unwrap_or_default();
-            let line = if *role == NetRole::Host && !quick {
-                format!("DIFFICULTY  < {} >", difficulty.title())
+            let choose = *role == NetRole::Host && !quick;
+            if choose && touch {
+                let gap = Val::Px(crate::touch::dp_to_ui(12.0, &ui_scale));
+                screen
+                    .spawn(Node { column_gap: gap, align_items: AlignItems::Center, ..default() })
+                    .with_children(|row| {
+                        row.spawn(run::touch_key(TapAction::Key(KeyCode::ArrowLeft), "<", 56.0, &ui_scale, Color::WHITE));
+                        row.spawn(run::screen_line(format!("DIFFICULTY  {}", difficulty.title()), 26.0, HINT_COLOR));
+                        row.spawn(run::touch_key(TapAction::Key(KeyCode::ArrowRight), ">", 56.0, &ui_scale, Color::WHITE));
+                    });
             } else {
-                format!("DIFFICULTY  {}", difficulty.title())
-            };
-            screen.spawn(run::screen_line(line, 26.0, HINT_COLOR));
+                let line = if choose {
+                    format!("DIFFICULTY  < {} >", difficulty.title())
+                } else {
+                    format!("DIFFICULTY  {}", difficulty.title())
+                };
+                screen.spawn(run::screen_line(line, 26.0, HINT_COLOR));
+            }
             screen.spawn(run::screen_line("", 8.0, Color::NONE));
             if quick && alone {
                 screen.spawn(run::screen_line("LOOKING FOR TEAMMATES...", 32.0, HINT_COLOR));
-                screen.spawn(run::hint_line("P - PLAY ALONE", "P - PLAY ALONE", 22.0, Color::WHITE));
-                if touch {
-                    screen.spawn(run::touch_key(crate::touch::TapAction::Key(KeyCode::KeyP), "PLAY ALONE", 170.0, &ui_scale, Color::WHITE));
+                if !touch {
+                    screen.spawn(run::hint_line("P - PLAY ALONE", "P - PLAY ALONE", 22.0, Color::WHITE));
                 }
             } else if let Some(left) = countdown.0 {
                 screen.spawn(run::screen_line(format!("THE RUN STARTS IN {left} S"), 32.0, TITLE_COLOR));
-                if can_start(*role, &view.lobby) {
-                    screen.spawn(run::hint_line_touch("ENTER - START NOW", "{A} - START NOW", "TAP - START NOW", 22.0, HINT_COLOR));
+                if can_start(*role, &view.lobby) && !touch {
+                    screen.spawn(run::hint_line("ENTER - START NOW", "{A} - START NOW", 22.0, HINT_COLOR));
                 }
             } else if can_start(*role, &view.lobby) {
-                screen.spawn(run::hint_line_touch("ENTER - START", "{A} - START", "TAP - START", 32.0, TITLE_COLOR));
+                if !touch {
+                    screen.spawn(run::hint_line("ENTER - START", "{A} - START", 32.0, TITLE_COLOR));
+                }
             } else if *role == NetRole::Host {
                 screen.spawn(run::screen_line("WAITING FOR PLAYERS", 32.0, HINT_COLOR));
                 screen.spawn(run::screen_line("START (NEEDS TWO PLAYERS)", 22.0, Color::srgb(0.45, 0.45, 0.48)));
@@ -744,7 +758,23 @@ fn draw_lobby(
             }
         }
         screen.spawn(run::screen_line("", 8.0, Color::NONE));
-        screen.spawn(run::hint_line("ESC - MENU", "{B} - MENU", 20.0, HINT_COLOR));
+        if !touch {
+            screen.spawn(run::hint_line("ESC - MENU", "{B} - MENU", 20.0, HINT_COLOR));
+            return;
+        }
+        // Касания: кнопки вместо клавиш — главное действие экрана и выход в меню (всегда, в том числе пока
+        // идёт соединение с хостом или оно не удалось).
+        let gap = Val::Px(crate::touch::dp_to_ui(16.0, &ui_scale));
+        screen.spawn(Node { column_gap: gap, ..default() }).with_children(|buttons| {
+            let failed = matches!(session.status, NetStatus::Failed(_));
+            if !failed && quick && alone {
+                buttons.spawn(run::touch_key(TapAction::Key(KeyCode::KeyP), "PLAY ALONE", 170.0, &ui_scale, Color::WHITE));
+            } else if !failed && can_start(*role, &view.lobby) {
+                let label = if countdown.0.is_some() { "START NOW" } else { "START" };
+                buttons.spawn(run::touch_key(TapAction::Key(KeyCode::Enter), label, 150.0, &ui_scale, TITLE_COLOR));
+            }
+            buttons.spawn(run::touch_key(TapAction::Key(KeyCode::Escape), "MENU", 130.0, &ui_scale, Color::WHITE));
+        });
     });
 }
 

@@ -199,6 +199,9 @@ fn main() {
             // iOS: полоска «Домой» скрыта, свайп снизу сначала только показывает её — левый стик у
             // нижнего края не сворачивает игру.
             prefers_home_indicator_hidden: cfg!(target_os = "ios"),
+            // Вёрстка телефона на компьютере: `SPACE_GUARD_WINDOW=919x411` — окно этих логических размеров
+            // (A059 в альбомной ориентации), вместе с `--touch`.
+            resolution: debug_window().unwrap_or_default(),
             preferred_screen_edges_deferring_system_gestures: if cfg!(target_os = "ios") {
                 bevy::window::ScreenEdge::Bottom
             } else {
@@ -439,4 +442,12 @@ fn spawn_light(mut commands: Commands) {
         // Солнце видит и слой силуэтов для тени (`lod::SHADOW_LAYER`), камера — только обычный.
         bevy::camera::visibility::RenderLayers::from_layers(&[0, lod::SHADOW_LAYER]),
     ));
+}
+
+/// `SPACE_GUARD_WINDOW=ШxВ`: окно этих логических размеров (масштаб 1) — проверка вёрстки телефона.
+fn debug_window() -> Option<bevy::window::WindowResolution> {
+    let text = std::env::var("SPACE_GUARD_WINDOW").ok()?;
+    let (width, height) = text.split_once('x')?;
+    let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
+    Some(bevy::window::WindowResolution::new(width, height).with_scale_factor_override(1.0))
 }
