@@ -1069,6 +1069,10 @@ fn draw_callsign(screen: &mut ChildSpawnerCommands, typed: &str, list: &[Item], 
     }
     spacer(screen, 4.0);
     for (row, item) in list.iter().enumerate() {
+        // На касаниях «сохранить» — клавиша экранной клавиатуры: строка повторяла бы её и не влезала на телефон.
+        if touch && *item != Item::Back {
+            continue;
+        }
         let label = if *item == Item::Back { "BACK" } else { "SAVE" };
         spawn_row(screen, row, label, None, None);
     }
@@ -1096,6 +1100,10 @@ fn draw_join_code(screen: &mut ChildSpawnerCommands, code: &str, list: &[Item], 
     }
     spacer(screen, 4.0);
     for (row, item) in list.iter().enumerate() {
+        // На касаниях «войти» — клавиша экранной клавиатуры: строка повторяла бы её и не влезала на телефон.
+        if touch && *item != Item::Back {
+            continue;
+        }
         let label = if *item == Item::Back { "BACK" } else { "JOIN" };
         spawn_row(screen, row, label, None, None);
     }
