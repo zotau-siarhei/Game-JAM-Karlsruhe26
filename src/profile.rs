@@ -285,6 +285,22 @@ impl PlatformProfile {
         if !finite(self.prewarm.hold_limit) || !(0.0..=300.0).contains(&self.prewarm.hold_limit) {
             return Err(format!("prewarm.hold_limit {}: нужно от 0 до 300 с", self.prewarm.hold_limit));
         }
+        // Кадров до прогрева: пока они не прошли, меню под занавесом не принимает ввод (`prewarm::covered`).
+        if self.prewarm.start_frames > 600 {
+            return Err(format!("prewarm.start_frames {}: нужно от 0 до 600", self.prewarm.start_frames));
+        }
+        /// Больше источников света ни одной ступени не нужно. Пул огня ставится при запуске целиком, по
+        /// высокой ступени (`fire.rs`): опечатка в переопределении не должна создать миллионы источников.
+        const MAX_LIGHTS: usize = 64;
+        if self.lights.fire.0.iter().any(|&fire| fire > MAX_LIGHTS) || self.lights.flashes > MAX_LIGHTS {
+            return Err(format!(
+                "lights: огней {:?}, вспышек {} — нужно не больше {MAX_LIGHTS}",
+                self.lights.fire.0, self.lights.flashes
+            ));
+        }
+        if self.debris.max_resting > 100_000 {
+            return Err(format!("debris.max_resting {}: нужно не больше 100000", self.debris.max_resting));
+        }
         if !finite(self.debris.shadow_min_size) || self.debris.shadow_min_size < 0.0 {
             return Err(format!("debris.shadow_min_size {}: нужно от 0", self.debris.shadow_min_size));
         }
@@ -882,10 +898,16 @@ fn url_parameter(key: &str) -> Option<String> {
     let search = js_sys::Reflect::get(&location, &"search".into())
         .ok()?
         .as_string()?;
+    // Как у `URLSearchParams` страницы: `+` — пробел, раскодируются и имя, и значение (`[1,+1.5,+2]`).
+    let decode = |text: &str| -> Option<String> {
+        js_sys::decode_uri_component(&text.replace('+', " ")).ok()?.as_string()
+    };
     search.trim_start_matches('?').split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
-        let value = js_sys::decode_uri_component(value).ok()?.as_string()?;
-        (name == key && !value.is_empty()).then_some(value)
+        if decode(name)? != key {
+            return None;
+        }
+        decode(value).filter(|value| !value.is_empty())
     })
 }
 
@@ -1306,6 +1328,11 @@ mod tests {
             ("density", "inf"),
             ("threads.compute", "10000"),
             ("compute", "10000"),
+            ("lights.fire", "1000000000"),
+            ("lights.fire", "[1, 2, 100000]"),
+            ("lights.flashes", "100000"),
+            ("prewarm.start_frames", "4000000000"),
+            ("debris.max_resting", "1000000000"),
         ];
         let base = build("android", &[]);
         for (key, value) in bad {
@@ -1313,6 +1340,7 @@ mod tests {
             assert_eq!(p.rejected.len(), 1, "{key} = {value}");
             assert!(p.overrides.is_empty(), "{key} = {value}");
             assert_eq!((&p.render, &p.models, &p.threads), (&base.render, &base.models, &base.threads), "{key} = {value}");
+            assert_eq!((&p.lights, &p.prewarm, &p.debris), (&base.lights, &base.prewarm, &base.debris), "{key} = {value}");
         }
         // Пределы, которые имеют смысл, принимаются.
         let p = build("android", &[("render.frame_limit", "0"), ("models.texture_max", "null"), ("threads.async_compute", "[1, 1]")]);
