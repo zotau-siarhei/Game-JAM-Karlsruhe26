@@ -91,9 +91,11 @@ struct WindowSizes {
     scaled: UVec2,
 }
 
-/// Уменьшает окно, камеры на окне и их интерфейс. Передача кадра каждый раз пишет полные размеры
-/// (окну — только когда его размер изменился), поэтому полный размер окна помнится здесь, а флаг
-/// изменения размера пересчитывается, чтобы цепочка кадров не пересоздавалась каждый кадр.
+/// Уменьшает окно, камеры на окне и их интерфейс. Передача кадра сравнивает размер окна с оставленным
+/// здесь уменьшенным и, если он другой, пишет полный — то есть размер, пришедший сюда, всегда полный: и
+/// при неизменном окне, и у окна, пересозданного после возврата Android из фона, и у окна, ставшего ровно
+/// прежнего уменьшенного размера. Флаг изменения размера пересчитывается по уменьшенному, чтобы цепочка
+/// кадров не пересоздавалась каждый кадр; пересозданное окно — как новое.
 fn shrink_views(
     scale: Option<Res<RenderScale>>,
     mut windows: Query<(Entity, &mut ExtractedWindow)>,
@@ -104,11 +106,8 @@ fn shrink_views(
     let k = scale.map_or(1.0, |s| s.0);
     for (entity, mut window) in &mut windows {
         let current = UVec2::new(window.physical_width, window.physical_height);
-        let before = sizes.get(&entity).copied();
-        let full = match before {
-            Some(sizes) if !window.size_changed => sizes.full,
-            _ => current,
-        };
+        let before = if window.is_added() { None } else { sizes.get(&entity).copied() };
+        let full = current;
         let size = scaled(full, k);
         window.physical_width = size.x;
         window.physical_height = size.y;
