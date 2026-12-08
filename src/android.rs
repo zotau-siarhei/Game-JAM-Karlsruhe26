@@ -245,12 +245,15 @@ impl Load {
 /// не больше 30 кадров (`profile::heat_from_headroom`), назад — с запасом на остывание. Запас 1,0 по
 /// определению — порог статуса SEVERE, поэтому статус нагрева нужен только там, где запаса нет
 /// (Android 11, система не умеет его считать): MODERATE — кадр реже, SEVERE и выше — 30 кадров.
-/// NaN — система не успела посчитать (слишком частый опрос, сбой HAL): остаётся прежний уровень.
-fn watch_thermal(time: Res<Time<Real>>, mut next: Local<f32>, mut load: ResMut<Load>) {
+/// NaN — система не успела посчитать (слишком частый опрос, сбой HAL): остаётся прежний уровень, но не
+/// дольше [`STALE_HEADROOM`] опросов подряд — дальше решает статус нагрева, пока запас не вернётся.
+fn watch_thermal(time: Res<Time<Real>>, mut next: Local<f32>, mut misses: Local<u32>, mut load: ResMut<Load>) {
     use crate::profile::Heat;
     /// `ATHERMAL_STATUS_MODERATE`, `ATHERMAL_STATUS_SEVERE`.
     const MODERATE: i32 = 2;
     const SEVERE: i32 = 3;
+    /// Столько опросов подряд без запаса (30 с) прежний уровень по запасу ещё держится.
+    const STALE_HEADROOM: u32 = 3;
     let now = time.elapsed_secs();
     if now < *next {
         return;
@@ -263,17 +266,23 @@ fn watch_thermal(time: Res<Time<Real>>, mut next: Local<f32>, mut load: ResMut<L
     let manager = ndk.thermal_manager as *mut c_void;
     // SAFETY: менеджер получен у системы и не освобождается; сигнатура — из `android/thermal.h`.
     let raw = ndk.thermal_headroom.map(|get_headroom| unsafe { get_headroom(manager, 0) });
-    let (headroom, status) = if let Some(raw) = raw.filter(|raw| raw.is_finite()) {
+    let raw = raw.filter(|raw| raw.is_finite());
+    *misses = if raw.is_some() { 0 } else { misses.saturating_add(1) };
+    let (headroom, status) = if let Some(raw) = raw {
         let was = load.headroom.unwrap_or(Heat::Cool);
         (Some(crate::profile::heat_from_headroom(raw, was)), None)
-    } else if load.headroom.is_some() {
+    } else if load.headroom.is_some() && *misses < STALE_HEADROOM {
         // Запас уже приходил числом: случайный NaN держит прежний уровень, а не сбрасывает его.
         return;
     } else if let Some(get_status) = ndk.thermal_status {
         // Запаса нет совсем: функция есть с Android 12 (API 31), но без прогноза в HAL устройства
-        // всегда отдаёт NaN. Тогда — статус нагрева.
+        // всегда отдаёт NaN. Тогда — статус нагрева; он же — когда запас пропал надолго.
         // SAFETY: то же.
         let raw = unsafe { get_status(manager) };
+        // `ATHERMAL_STATUS_ERROR` (-1): статус тоже не прочитан — остаётся прежняя оценка.
+        if raw < 0 {
+            return;
+        }
         let heat = match raw {
             s if s >= SEVERE => Heat::Overheated,
             s if s >= MODERATE => Heat::Throttled,
@@ -457,7 +466,8 @@ fn restart_on_render_error(error: &RenderError, main_world: &mut World, _: &mut 
         std::process::abort();
     }
     if restart_once() {
-        error!("Ошибка рендера {:?}: игра открывается заново", error.ty);
+        // Система может молча отклонить запуск из фона: перезапуск только запрошен.
+        error!("Ошибка рендера {:?}: запрошен перезапуск игры", error.ty);
     } else {
         error!("Ошибка рендера {:?}: игра закрывается", error.ty);
     }
@@ -488,7 +498,7 @@ pub fn install_panic_hook() {
         }
         crate::trail::fail(&format!("panic: {message}"));
         if device_lost_panic(&message) && restart_once() {
-            error!("Паника: видеокарта потеряна, игра открывается заново: {message}");
+            error!("Паника: видеокарта потеряна, запрошен перезапуск игры: {message}");
             return;
         }
         // Не перезапуск (или второй за минуту) — падение с отчётом, а не игра без рендера.
@@ -604,7 +614,8 @@ fn with_activity<T>(
 }
 
 /// Запускает свою активность заново в новой задаче, прежнюю закрывает; `safe` — безопасный запуск.
-/// `false` — не вышло.
+/// `false` — не вышло. `true` значит лишь, что запуск передан системе: из фона Android может отклонить его
+/// без исключения, тогда игра откроется заново только по иконке.
 fn relaunch(safe: bool) -> bool {
     use jni::objects::JValue;
     with_activity(|env, activity| {

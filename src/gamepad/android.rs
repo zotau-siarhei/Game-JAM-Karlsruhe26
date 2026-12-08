@@ -136,7 +136,8 @@ fn filter(event: &InputEvent<'_>) -> bool {
             true
         }
         InputEvent::KeyEvent(key) if key.key_code() == Keycode::Back => {
-            if key.action() == KeyAction::Down {
+            // Только первое нажатие: автоповтор удерживаемой кнопки «назад» свернул бы игру из подменю.
+            if key.action() == KeyAction::Down && key.repeat_count() == 0 {
                 BACK.store(true, Ordering::Relaxed);
             }
             true
