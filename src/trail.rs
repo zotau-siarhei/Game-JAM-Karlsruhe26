@@ -138,10 +138,20 @@ pub fn mark_prewarm(step: Option<String>) {
 }
 
 /// Записывает причину выхода: паника, ошибка рендера, молчаливый выход. Пишется и в чистый след, с этапом;
-/// вторая причина дописывается к первой. Может звать обработчик паник, поэтому занятый замок не ждёт.
+/// вторая причина дописывается к первой. Может звать обработчик паник, поэтому занятый замок ждёт недолго:
+/// его может держать сам паникующий поток, а другой поток отпускает его за доли миллисекунды.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn fail(reason: &str) {
-    let Ok(mut guard) = TRAIL.try_lock() else {
+    let deadline = Instant::now() + std::time::Duration::from_millis(50);
+    let mut guard = None;
+    while guard.is_none() && Instant::now() < deadline {
+        match TRAIL.try_lock() {
+            Ok(locked) => guard = Some(locked),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => guard = Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    let Some(mut guard) = guard else {
         return;
     };
     let Some(trail) = guard.as_mut() else {
@@ -240,8 +250,12 @@ fn line(stage: &str) -> String {
 
 fn write(path: Option<&PathBuf>, text: &str) {
     if let Some(path) = path {
+        // Через временный файл и переименование: оборвись запись посередине, прежний след остаётся целым.
         // Без fsync: запись уходит в кэш системы и переживает гибель процесса.
-        let _ = std::fs::write(path, text);
+        let temporary = path.with_extension("tmp");
+        if std::fs::write(&temporary, text).is_err() || std::fs::rename(&temporary, path).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
     }
 }
 

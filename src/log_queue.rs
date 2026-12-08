@@ -88,22 +88,26 @@ impl Drop for Entry {
             let _ = std::io::stderr().write_all(&line);
             return;
         };
+        // Сначала сама строка, потом сводка о потерях: освободившееся место достаётся сообщению, а не
+        // сводке, иначе при медленном выводе в лог шли бы одни сводки.
+        match queue.sender.try_send(Message::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                queue.lost.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(TrySendError::Disconnected(Message::Line(line))) => {
+                let _ = std::io::stderr().write_all(&line);
+                return;
+            }
+            Err(TrySendError::Disconnected(Message::Flush(_))) => return,
+        }
         let lost = queue.lost.swap(0, Ordering::Relaxed);
         if lost > 0 {
             let note = format!("лог: очередь была полна, потеряно строк: {lost}\n").into_bytes();
             if queue.sender.try_send(Message::Line(note)).is_err() {
                 queue.lost.fetch_add(lost, Ordering::Relaxed);
             }
-        }
-        match queue.sender.try_send(Message::Line(line)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                queue.lost.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(Message::Line(line))) => {
-                let _ = std::io::stderr().write_all(&line);
-            }
-            Err(TrySendError::Disconnected(Message::Flush(_))) => {}
         }
     }
 }
