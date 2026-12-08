@@ -91,6 +91,7 @@ mod browser {
     struct Playing {
         element: HtmlAudioElement,
         gain: GainNode,
+        looped: bool,
         /// Обработчик `ended`: живёт, пока живёт звук.
         _ended: Closure<dyn FnMut()>,
     }
@@ -105,6 +106,8 @@ mod browser {
         visibility: Option<Closure<dyn FnMut()>>,
         /// Обработчик отказа `play()`: без него браузер пишет в консоль необработанную ошибку.
         ignore: Option<Closure<dyn FnMut(wasm_bindgen::JsValue)>>,
+        /// Обработчик жестов игрока: запускает заново музыку, которой браузер отказал без жеста.
+        gestures: Option<Closure<dyn FnMut()>>,
     }
 
     thread_local! {
@@ -144,6 +147,43 @@ mod browser {
         state.visibility = Some(hook);
     }
 
+    /// Музыка, которой браузер отказал в `play()` (Safari разрешает звук аудиоэлементу только после
+    /// жеста), начинается заново на следующем касании или нажатии: тем же жестом страница будит звук.
+    fn watch_gestures(state: &mut State) {
+        if state.gestures.is_some() {
+            return;
+        }
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+            return;
+        };
+        let hook = Closure::<dyn FnMut()>::new(|| {
+            let hidden = web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden());
+            if hidden {
+                return;
+            }
+            STATE.with_borrow(|state| {
+                for playing in state.playing.values() {
+                    if playing.looped && playing.element.paused() {
+                        play(state, &playing.element);
+                    }
+                }
+            });
+        });
+        for event in ["pointerup", "touchend", "keydown"] {
+            let _ = document.add_event_listener_with_callback(event, hook.as_ref().unchecked_ref());
+        }
+        state.gestures = Some(hook);
+    }
+
+    /// Разовый звук, который браузер не играет: отказ `play()` без жеста или файл не загрузился.
+    /// Вкладка видна, а элемент на паузе или без источника — звук не начнётся сам.
+    fn refused(playing: &Playing) -> bool {
+        let element = &playing.element;
+        !playing.looped
+            && (element.network_state() == web_sys::HtmlMediaElement::NETWORK_NO_SOURCE
+                || (element.paused() && !element.ended()))
+    }
+
     fn play(state: &State, element: &HtmlAudioElement) {
         if let (Ok(promise), Some(ignore)) = (element.play(), &state.ignore) {
             let _ = promise.catch(ignore);
@@ -164,6 +204,7 @@ mod browser {
                 return;
             };
             watch_visibility(state);
+            watch_gestures(state);
             state.ignore.get_or_insert_with(|| Closure::new(|_| {}));
             for (entity, sound) in &sounds {
                 let Some(path) = asset_server.get_path(sound.source.id()) else {
@@ -203,7 +244,7 @@ mod browser {
         let ended = ended.clone();
         let on_ended = Closure::<dyn FnMut()>::new(move || ended.borrow_mut().push(entity));
         element.set_onended(Some(on_ended.as_ref().unchecked_ref()));
-        Some(Playing { element, gain, _ended: on_ended })
+        Some(Playing { element, gain, looped: sound.looped, _ended: on_ended })
     }
 
     /// Громкость звучащих звуков.
@@ -220,10 +261,15 @@ mod browser {
         });
     }
 
-    /// Доигравшие звуки удаляют свою сущность.
+    /// Доигравшие звуки удаляют свою сущность. Разовый звук, который браузер отказался играть,
+    /// тоже считается доигравшим: иначе отклонённая реплика до 15 с держала бы штаб «говорящим».
     pub fn finish(mut commands: Commands) {
+        let hidden = web_sys::window().and_then(|window| window.document()).is_some_and(|doc| doc.hidden());
         STATE.with_borrow_mut(|state| {
-            let ended: Vec<Entity> = state.ended.borrow_mut().drain(..).collect();
+            let mut ended: Vec<Entity> = state.ended.borrow_mut().drain(..).collect();
+            if !hidden {
+                ended.extend(state.playing.iter().filter(|(_, playing)| refused(playing)).map(|(entity, _)| *entity));
+            }
             for entity in ended {
                 if let Some(playing) = state.playing.remove(&entity) {
                     release(playing);
