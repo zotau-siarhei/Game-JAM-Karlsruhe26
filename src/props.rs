@@ -99,7 +99,11 @@ impl Plugin for PropsPlugin {
                     // У клиента — только качание деревьев: мелочь и деревья рушит хост (`PropBroken`).
                     shockwave_props.in_set(GameSet::Damage),
                     (remember_prop_health, break_props).chain().in_set(GameSet::Death),
-                    props_from_host.run_if(crate::netplay::client).in_set(GameSet::SimulationShared),
+                    // После домов хоста: ключ у региона, заменённого в этом кадре, ждёт перестройки участков.
+                    props_from_host
+                        .after(crate::buildings::HostHouses)
+                        .run_if(crate::netplay::client)
+                        .in_set(GameSet::SimulationShared),
                     // До подгрузки: участки, построенные заново, появятся в этом же кадре.
                     rebuild_replaced.run_if(crate::netplay::client).in_set(GameSet::Streaming).before(stream_props),
                     remove_dead_props.in_set(GameSet::Cleanup),
@@ -193,6 +197,9 @@ pub struct Props {
     seed: Option<u32>,
     masks: Option<Masks>,
     chunks: HashMap<IVec2, Vec<PropState>>,
+    /// Клиент: ключи разрушений у региона, заменённого расстановкой хоста в этом кадре, — до
+    /// перестройки его участков (`rebuild_replaced`), иначе ключ искался бы в старой расстановке.
+    deferred: Vec<PropBroken>,
 }
 
 impl Props {
@@ -200,7 +207,7 @@ impl Props {
         Self {
             seed: Some(seed),
             masks: Some(Masks::new(seed)),
-            chunks: HashMap::new(),
+            ..default()
         }
     }
 
@@ -227,6 +234,20 @@ impl Props {
     /// участок у клиента построился иначе (рельеф под порогом уклона успел измениться), — ближайший
     /// объект того же вида не дальше [`KEY_TOLERANCE`]. Участок строится сейчас, если его ещё нет.
     pub fn locate(&mut self, key: &PropBroken, terrain: &Terrain, settlements: &mut Settlements) -> Option<usize> {
+        // Основание лежит в своём участке (с допуском сверки и округлением пакета), номер — не больше
+        // объектов участка: ошибочный ключ не строит участки и посёлки ради поиска.
+        let coord_ok = |c: i32| c.unsigned_abs() < (i32::MAX / CHUNK_SIZE) as u32;
+        if !(coord_ok(key.chunk.x) && coord_ok(key.chunk.y)) {
+            return None;
+        }
+        let low = chunk_origin(key.chunk) - Vec2::splat(KEY_TOLERANCE);
+        let high = chunk_origin(key.chunk) + Vec2::splat(CHUNK_SIZE as f32 + KEY_TOLERANCE);
+        let base = key.base.xz();
+        if !self.chunks.contains_key(&key.chunk)
+            && (key.index as usize >= MAX_CHUNK_PROPS || !(base.cmpge(low).all() && base.cmple(high).all()))
+        {
+            return None;
+        }
         let states = self.chunk(key.chunk, terrain, settlements);
         let gap = |s: &PropState| s.transform.translation.xz().distance(key.base.xz());
         let fits = |s: &PropState| s.kind == key.kind && gap(s) < KEY_TOLERANCE;
@@ -270,19 +291,7 @@ impl Props {
         let (Some(seed), Some(masks)) = (self.seed, self.masks.as_ref()) else {
             return Vec::new();
         };
-        // Участок задевают дома регионов в 20 м от его края (`nearby_houses`).
-        let margin = 20.0 + CHUNK_SIZE as f32;
-        let center = region.as_vec2() * REGION_SIZE;
-        let reach = REGION_SIZE * 0.5 + margin;
-        let coords: Vec<IVec2> = self
-            .chunks
-            .keys()
-            .copied()
-            .filter(|c| {
-                let mid = chunk_origin(*c) + Vec2::splat(CHUNK_SIZE as f32 * 0.5);
-                (mid - center).abs().max_element() < reach
-            })
-            .collect();
+        let coords: Vec<IVec2> = self.chunks.keys().copied().filter(|c| near_region(region, *c)).collect();
         for &coord in &coords {
             let old = self.chunks.remove(&coord).unwrap_or_default();
             let mut fresh = generate_chunk(seed, masks, coord, terrain, settlements);
@@ -297,6 +306,15 @@ impl Props {
         }
         coords
     }
+}
+
+/// Участок задевают дома региона: они в 20 м от его края (`nearby_houses`). В `f32`: координата
+/// участка из сети может быть любой.
+fn near_region(region: IVec2, coord: IVec2) -> bool {
+    let margin = 20.0 + CHUNK_SIZE as f32;
+    let center = region.as_vec2() * REGION_SIZE;
+    let mid = (coord.as_vec2() + 0.5) * CHUNK_SIZE as f32;
+    (mid - center).abs().max_element() < REGION_SIZE * 0.5 + margin
 }
 
 /// Клиент: участки у заменённого региона построены заново, их сущности убираются — `stream_props`
@@ -322,6 +340,9 @@ fn rebuild_replaced(
 
 /// Насколько основание объекта у клиента может отстоять от основания у хоста, м.
 const KEY_TOLERANCE: f32 = 1.5;
+
+/// Больше объектов в участке не бывает: ячейки сетки и забор, столбы и антенны домов рядом.
+const MAX_CHUNK_PROPS: usize = (CELLS * CELLS) as usize + 200;
 
 /// Объект поверхности разрушен у хоста — по ключу участка и номера (`net-coop` 6.2): клиент рушит его
 /// сразу, а выгруженный — в хранилище, и при подгрузке участка он встаёт пнём и стволом или не
@@ -598,11 +619,20 @@ impl SpawnedProps {
     fn near(&self, center: Vec3, radius: f32) -> impl Iterator<Item = Entity> + '_ {
         let low = chunk_coord_at(center.x - radius, center.z - radius);
         let high = chunk_coord_at(center.x + radius, center.z + radius);
-        (low.x..=high.x)
-            .flat_map(move |x| (low.y..=high.y).map(move |z| IVec2::new(x, z)))
-            .filter_map(|coord| self.0.get(&coord))
+        // Квадрат больше загруженной области (огромный радиус взрыва из сети): обходятся загруженные
+        // участки, а не все его клетки.
+        let cells = (i64::from(high.x) - i64::from(low.x) + 1) * (i64::from(high.y) - i64::from(low.y) + 1);
+        let wide = cells > self.0.len() as i64;
+        let square = (!wide)
+            .then(move || (low.x..=high.x).flat_map(move |x| (low.y..=high.y).map(move |z| IVec2::new(x, z))))
+            .into_iter()
             .flatten()
-            .copied()
+            .filter_map(|coord| self.0.get(&coord));
+        let loaded = wide
+            .then(|| self.0.iter().filter(move |(c, _)| c.cmpge(low).all() && c.cmple(high).all()).map(|(_, list)| list))
+            .into_iter()
+            .flatten();
+        square.chain(loaded).flatten().copied()
     }
 }
 
@@ -1513,6 +1543,7 @@ impl Ruin<'_, '_, '_, '_, '_> {
 fn props_from_host(
     mut commands: Commands,
     mut events: MessageReader<PropBroken>,
+    mut replaced: MessageReader<crate::buildings::RegionReplaced>,
     mut props: ResMut<Props>,
     mut spawned: ResMut<SpawnedProps>,
     mut settlements: ResMut<Settlements>,
@@ -1524,9 +1555,18 @@ fn props_from_host(
 ) {
     if props.seed.is_none() || settlements.seed().is_none() {
         events.clear();
+        replaced.clear();
         return;
     }
-    for event in events.read() {
+    let regions: Vec<IVec2> = replaced.read().map(|r| r.0).collect();
+    let mut queue = std::mem::take(&mut props.deferred);
+    queue.extend(events.read().copied());
+    for event in &queue {
+        // Участки у заменённого региона перестроятся в этом кадре: ключ — в следующем.
+        if regions.iter().any(|&region| near_region(region, event.chunk)) {
+            props.deferred.push(*event);
+            continue;
+        }
         let Some(index) = props.locate(event, &terrain, &mut settlements) else {
             warn!("Сеть: разрушенного объекта {:?} №{} у {:?} у клиента нет", event.kind, event.index, event.base);
             continue;

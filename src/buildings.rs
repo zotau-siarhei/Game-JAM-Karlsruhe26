@@ -77,7 +77,11 @@ impl Plugin for BuildingsPlugin {
                     wobble_houses.in_set(GameSet::SimulationShared),
                     (break_doors, blast_houses, react_to_hits).chain().run_if(crate::netplay::authority).in_set(GameSet::Damage),
                     (remember_house_health, destroy_houses).chain().in_set(GameSet::Death),
-                    (houses_from_host, ruin_from_host).chain().run_if(crate::netplay::client).in_set(GameSet::SimulationShared),
+                    (houses_from_host, ruin_from_host)
+                        .chain()
+                        .run_if(crate::netplay::client)
+                        .in_set(GameSet::SimulationShared)
+                        .in_set(HostHouses),
                     report_regions.after(stream_houses).in_set(GameSet::Streaming),
                     remove_destroyed_houses.in_set(GameSet::Cleanup),
                     stream_houses.after(terrain::stream_chunks).in_set(GameSet::Streaming),
@@ -86,6 +90,11 @@ impl Plugin for BuildingsPlugin {
             );
     }
 }
+
+/// Клиент: расстановка и разрушение домов по ключам хоста. После неё — ключи объектов (`props`):
+/// регион, заменённый расстановкой хоста, уже известен.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostHouses;
 
 /// Сущность дома и адрес его состояния в [`Settlements`].
 #[derive(Component, Debug, Clone, Copy)]
@@ -811,7 +820,12 @@ fn ruin_from_host(
     mut collapse: MessageWriter<CollapseHouse>,
 ) {
     for event in ruined.read() {
-        // Регион хоста уже построен; у клиента — строится сейчас из того же сида.
+        // Регион хоста уже построен; у клиента — строится сейчас из того же сида. Номер больше домов
+        // посёлка — ошибочный ключ: регион ради него не строится.
+        if settlements.house(event.id).is_none() && event.id.index >= crate::settlements::MAX_HOUSES {
+            warn!("Сеть: разрушенного дома {:?} у клиента нет", event.id);
+            continue;
+        }
         let _ = settlements.region(event.id.region, &terrain);
         let Some(state) = settlements.house_mut(event.id) else {
             warn!("Сеть: разрушенного дома {:?} у клиента нет", event.id);

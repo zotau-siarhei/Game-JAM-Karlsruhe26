@@ -28,6 +28,9 @@ const HOUSES_PER_SETTLEMENT: (u32, u32) = (4, 9);
 /// Сколько домов в посёлке у старта.
 const START_HOUSES: (u32, u32) = (5, 8);
 
+/// Больше домов в посёлке не бывает.
+pub const MAX_HOUSES: usize = (if HOUSES_PER_SETTLEMENT.1 > START_HOUSES.1 { HOUSES_PER_SETTLEMENT.1 } else { START_HOUSES.1 }) as usize;
+
 /// Меньше домов у старта не бывает: иначе посёлок ищется в другом направлении.
 const START_MIN_HOUSES: usize = 3;
 
