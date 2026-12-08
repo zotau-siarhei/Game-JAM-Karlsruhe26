@@ -57,6 +57,8 @@ const SETTLE_FRAMES: u8 = 3;
 const SHOW_MESHES: usize = 8;
 /// Столько эффектов частиц прогрева рисует один кадр.
 const SHOW_EFFECTS: usize = 2;
+/// Столько поздних конвейеров кадра сравнивается с прогретыми для лога: сравнение перебирает кэш.
+const LATE_DETAILS: usize = 3;
 /// Столько кадров прогрев ждёт перед началом (`prewarm.start_frames` профиля платформы: на телефонах 3).
 /// На Android при сборке кадры не рисуются: без ожидания всё это время был бы чёрный экран, а не экран
 /// загрузки. Поэтому там считаются нарисованные кадры.
@@ -211,12 +213,13 @@ fn compile_pipelines(
 ) {
     let start = Instant::now();
     let frame = gate.last.replace(start).map_or(0.0, |last| start.duration_since(last).as_secs_f32());
+    let prewarm = &crate::profile::get().prewarm;
     cache.process_queue();
+    start_queued(&mut cache, prewarm);
     let creating = |cache: &PipelineCache| {
         cache.pipelines().filter(|p| matches!(p.state, CachedPipelineState::Creating(_))).count()
     };
     mark_compiling(&cache, gate.drawn_compiling);
-    let prewarm = &crate::profile::get().prewarm;
     let (warm, hold) = {
         let state = watch.lock();
         (state.warm, state.hold)
@@ -228,6 +231,7 @@ fn compile_pipelines(
             std::thread::sleep(std::time::Duration::from_millis(1));
             cache.process_queue();
         }
+        start_queued(&mut cache, prewarm);
         let waited = start.elapsed().as_secs_f32();
         if waited > 0.25 {
             let left = creating(&cache);
@@ -268,7 +272,11 @@ fn compile_pipelines(
     if fresh > 0 && state.warm {
         let all: Vec<&PipelineDescriptor> = cache.pipelines().map(|p| &p.descriptor).collect();
         let (old, new) = all.split_at(state.total.min(all.len()));
-        let labels: Vec<String> = new.iter().map(|d| format!("{} [{}]", label(d), difference(d, old))).collect();
+        let labels: Vec<String> = new
+            .iter()
+            .enumerate()
+            .map(|(i, d)| if i < LATE_DETAILS { format!("{} [{}]", label(d), difference(d, old)) } else { label(d) })
+            .collect();
         warn!("Поздний конвейер: {} за {ms:.1} мс", labels.join(", "));
         state.late += fresh;
         state.late_ms += ms;
@@ -279,6 +287,16 @@ fn compile_pipelines(
     state.fresh = fresh;
     state.total = total;
     state.waiting = cache.waiting_pipelines().count();
+}
+
+/// Где кадр ждёт сборки (`prewarm.wait_pipelines`), сборку начинает только эта система, до решения о кадре.
+/// Конвейер, ждавший шейдера, проход очереди лишь возвращает в очередь (`Queued`), а начал бы его сборку
+/// проход Bevy в `RenderSystems::Render` — уже после решения, и кадр рисовался бы при сборке. Тот проход
+/// после этого может только вернуть в очередь, начнёт сборку следующий кадр здесь.
+fn start_queued(cache: &mut PipelineCache, prewarm: &crate::profile::Prewarm) {
+    if prewarm.wait_pipelines && cache.pipelines().any(|p| matches!(p.state, CachedPipelineState::Queued)) {
+        cache.process_queue();
+    }
 }
 
 /// Отметка следа (`trail.rs`): сколько конвейеров собирается, метки первых из них и сколько кадров
@@ -482,7 +500,7 @@ fn add_templates(mut materials: ResMut<Assets<StandardMaterial>>, mut templates:
 }
 
 /// Что уже стоит в прогреве.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Warmed {
     Pair(LayoutClass, MaterialClass),
     Flame(LayoutClass),
@@ -532,11 +550,13 @@ pub struct Prewarm {
     pipelines_before: usize,
     /// Кадров до начала повторного прогрева: сначала на экран выходит занавес с надписью.
     hold: u8,
-    /// Ступень качества сейчас и ступени, уже прогретые за этот запуск: их конвейеры в кэше,
-    /// и повторный прогрев проходит без занавеса (`quiet_restart`).
+    /// Ступень качества сейчас и ступени, уже прогретые за этот запуск, с тем, что в них стояло: их
+    /// конвейеры в кэше, и повторный прогрев проходит без занавеса (`quiet_restart`) и ставит только новое.
     quality: Option<Quality>,
-    warmed_qualities: Vec<Quality>,
+    warmed_qualities: Vec<(Quality, HashSet<Warmed>)>,
     quiet_restart: bool,
+    /// Прогрев вышел по пределу времени: поставленное могло не собраться, и такой набор ступени не запоминается.
+    timed_out: bool,
     stage: Stage,
     /// Меши и модели, эффекты показа и объекты текущей части.
     show_meshes: Vec<Entity>,
@@ -576,7 +596,8 @@ fn restart_on_quality(
     }
     info!("Прогрев шейдеров заново: качество {:?}", *quality);
     // Ступень уже была прогрета: собирать нечего, занавес только мелькнул бы.
-    prewarm.quiet_restart = prewarm.warmed_qualities.contains(&*quality);
+    let warmed_before = prewarm.warmed_qualities.iter().find(|(q, _)| *q == *quality).map(|(_, set)| set.clone());
+    prewarm.quiet_restart = warmed_before.is_some();
     if let Some((meshes, effects)) = prewarm.roots.take() {
         commands.entity(meshes).despawn();
         commands.entity(effects).despawn();
@@ -596,7 +617,10 @@ fn restart_on_quality(
     prewarm.shown.clear();
     WARMING.store(true, Ordering::Relaxed);
     prewarm.done = false;
-    prewarm.warmed.clear();
+    // Пары прогретой ступени уже в кэше: заново ставятся только классы, появившиеся после её прогрева, а не
+    // весь набор с моделями разом.
+    prewarm.warmed = warmed_before.unwrap_or_default();
+    prewarm.timed_out = false;
     prewarm.quiet = 0;
     prewarm.started = None;
     let mut state = watch.lock();
@@ -762,6 +786,7 @@ fn warm(
         return;
     }
     if timed_out {
+        prewarm.timed_out = true;
         warn!(
             "Прогрев шейдеров не закончился за {timeout} с: ждут {} конвейеров, грузится моделей {}",
             state.waiting,
@@ -887,10 +912,13 @@ fn finish(commands: &mut Commands, prewarm: &mut Prewarm, watch: &PipelineWatch)
     prewarm.shown.clear();
     prewarm.done = true;
     prewarm.quiet_restart = false;
-    if let Some(quality) = prewarm.quality
-        && !prewarm.warmed_qualities.contains(&quality)
-    {
-        prewarm.warmed_qualities.push(quality);
+    if let Some(quality) = prewarm.quality {
+        // После выхода по времени при возврате на ступень набор ставится заново целиком, как прежде.
+        let warmed = if prewarm.timed_out { HashSet::new() } else { std::mem::take(&mut prewarm.warmed) };
+        match prewarm.warmed_qualities.iter_mut().find(|(q, _)| *q == quality) {
+            Some((_, set)) => *set = warmed,
+            None => prewarm.warmed_qualities.push((quality, warmed)),
+        }
     }
     if let Some((meshes, effects)) = prewarm.roots.take() {
         commands.entity(meshes).despawn();
