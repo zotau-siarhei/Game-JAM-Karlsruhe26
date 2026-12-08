@@ -381,16 +381,20 @@ impl RecordsTable {
     }
 
     /// Правка таблицы уровня с записью файла. Перед правкой в таблицу вливается файл: вторая копия
-    /// игры (две сетевые копии на одном компьютере) могла дописать в него свои рекорды.
+    /// игры (две сетевые копии на одном компьютере) могла дописать в него свои рекорды. Таблица,
+    /// которую правка не изменила (результат не попал в неё), не переписывается.
     fn change(&mut self, difficulty: Difficulty, edit: impl FnOnce(&mut Records) -> Option<usize>) -> Option<usize> {
         let index = difficulty.index();
         let table = &mut self.tables[index];
         let path = self.paths[index].as_deref();
-        if let Some(stored) = path.and_then(Records::read) {
-            table.merge(&stored);
+        let stored = path.and_then(Records::read);
+        if let Some(stored) = &stored {
+            table.merge(stored);
         }
+        let before = table.clone();
         let place = edit(table);
         if let Some(path) = path
+            && (*table != before || stored.as_ref() != Some(&*table))
             && let Err(error) = table.save(path)
         {
             warn!("Рекорды: не записан {}: {error}", path.display());
