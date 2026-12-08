@@ -142,6 +142,8 @@ pub struct TrackDamage {
     opened: HashSet<LinkKey>,
     /// Порванные в этом кадре: уходят сообщением [`LinkBroken`].
     fresh: Vec<(LinkKey, Team)>,
+    /// Порванные мимо перекладки звеньев (лава): их звенья в сцене ещё целые, `report_links` перекладывает.
+    redraw: Vec<LinkKey>,
 }
 
 impl TrackDamage {
@@ -166,8 +168,13 @@ impl TrackDamage {
     }
 
     /// Отмечает звено разрушенным без виновника (лава, обвал); `true`, если раньше оно было целым.
+    /// Звено в сцене перекладывается разорванным в конце набора `Damage` (`report_links`).
     pub fn break_link(&mut self, key: LinkKey) -> bool {
-        self.break_link_by(key, Team::Neutral)
+        let fresh = self.break_link_by(key, Team::Neutral);
+        if fresh {
+            self.redraw.push(key);
+        }
+        fresh
     }
 
     /// Отмечает звено разрушенным атакой команды `team`. Виновник — тот, кто порвал первым.
@@ -212,6 +219,12 @@ fn rail_height(terrain: &Terrain, line: LineId, p: Vec2) -> f32 {
 fn link_samples(a: Vec2, b: Vec2) -> impl Iterator<Item = Vec2> {
     let n = (a.distance(b) / SAG_STEP).ceil().max(1.0) as usize;
     (0..=n).map(move |k| a.lerp(b, k as f32 / n as f32))
+}
+
+/// Рельеф под звеном просел ниже уровня путей. Проверяется по всей длине звена: траншея лазера
+/// между концами тоже рвёт путь.
+fn sagged(terrain: &Terrain, line: LineId, a: Vec2, b: Vec2) -> bool {
+    link_samples(a, b).any(|p| terrain.height_at(p.x, p.y) < terrain.track_level(line, Lines::param(line, p)) - BREAK_SAG)
 }
 
 /// Звено в сцене: адрес, концы в плане и сущность.
@@ -385,11 +398,13 @@ fn links_in_chunk(lines: &Lines, coord: IVec2) -> Vec<(LinkKey, Vec2, Vec2)> {
 }
 
 /// Создаёт звенья участков, появившихся в сцене, и убирает звенья выгруженных.
+#[allow(clippy::too_many_arguments)]
 fn stream_links(
+    role: Option<Res<crate::netplay::NetRole>>,
     mut commands: Commands,
     mut spawned: ResMut<SpawnedLinks>,
     terrain: Res<Terrain>,
-    damage: Res<TrackDamage>,
+    mut damage: ResMut<TrackDamage>,
     visible: Res<VisibleChunks>,
     chunks: Query<&ChunkMesh>,
     assets: Res<RailAssets>,
@@ -397,6 +412,8 @@ fn stream_links(
     if !visible.is_changed() && spawned.refresh.is_empty() && !spawned.pending {
         return;
     }
+    let authority = role.is_none_or(|role| role.authority());
+    let mut newly = HashSet::new();
     let spawned = &mut *spawned;
     // Участки со вскрытым туннелем пересоздаются целиком.
     for coord in std::mem::take(&mut spawned.refresh) {
@@ -457,12 +474,19 @@ fn stream_links(
                     portals.push(spawn_portal(&mut commands, &assets, at, toward, level));
                 }
             }
+            // Воронка, вырытая, пока звена не было в сцене (у границы подгрузки), рвёт его сейчас:
+            // иначе оно легло бы целым над ямой. Рвёт хост, клиентам уходит `LinkBroken`.
+            if authority && !damage.broken.contains_key(&key) && sagged(&terrain, line, a, b) {
+                damage.break_link_by(key, Team::Neutral);
+                newly.insert(key);
+            }
             let entity = spawn_link(&mut commands, &assets, &terrain, key, a, b, &damage);
             links.push(SpawnedLink { key, a, b, entity });
         }
         spawned.links.insert(coord, links);
         spawned.portals.insert(coord, portals);
     }
+    relay_links(&mut commands, spawned, &terrain, &assets, &damage, &newly, false);
 }
 
 /// Портал туннеля: каменная арка с тёмным проёмом, вплотную к склону, и коллайдер.
@@ -659,6 +683,14 @@ fn open_from_host(
         if damage.opened.contains(&(o.line, o.segment)) {
             continue;
         }
+        // Вскрывается только туннель, который есть по сиду, как у хоста (`open_tunnels`): иначе
+        // ошибочный ключ срезал бы рельеф там, где туннеля нет, и строил бы для этого чужие участки.
+        // Линия — из семейств мира, участок — в пределах, где профиль считается без переполнения.
+        let s_mid = (o.segment as f32 + 0.5) * TUNNEL_SEGMENT;
+        if !Lines::exists(o.line) || s_mid.abs() > crate::railway::MAX_PARAM || !terrain.is_tunnel(o.line, s_mid) {
+            warn!("Сеть: вскрытого туннеля {:?} №{} у клиента нет", o.line, o.segment);
+            continue;
+        }
         open_segment(&mut commands, &mut terrain, &mut damage, &mut dirty, &mut debris, &assets, o.line, o.segment);
     }
     for coord in dirty {
@@ -750,8 +782,8 @@ fn spawn_link(
     let lift = Vec3::Y * 0.15;
     let section = Vec2::new(0.1, 0.14);
     let mut parts: Vec<(Handle<StandardMaterial>, Transform)> = Vec::new();
-    for (end, from, inward, neighbor) in [(0u32, a, dir, index - 1), (1, b, -dir, index + 1)] {
-        if damage.broken.contains_key(&(line, neighbor)) {
+    for (end, from, inward, neighbor) in [(0u32, a, dir, index.checked_sub(1)), (1, b, -dir, index.checked_add(1))] {
+        if neighbor.is_some_and(|k| damage.broken.contains_key(&(line, k))) {
             continue;
         }
         for (r, x) in [-GAUGE_HALF, GAUGE_HALF].into_iter().enumerate() {
@@ -805,14 +837,25 @@ fn spawn_link(
         .id()
 }
 
-/// Порванные за кадр звенья — сообщением: хост перешлёт их клиентам.
-fn report_links(mut damage: ResMut<TrackDamage>, mut broken: MessageWriter<LinkBroken>) {
+/// Порванные за кадр звенья — сообщением: хост перешлёт их клиентам. Звенья, порванные мимо
+/// перекладки (лава), перекладываются здесь вместе с разрушенными соседями.
+fn report_links(
+    mut commands: Commands,
+    mut damage: ResMut<TrackDamage>,
+    mut spawned: ResMut<SpawnedLinks>,
+    terrain: Res<Terrain>,
+    assets: Res<RailAssets>,
+    mut broken: MessageWriter<LinkBroken>,
+) {
+    let redraw: HashSet<LinkKey> = damage.redraw.drain(..).collect();
+    relay_links(&mut commands, &mut spawned, &terrain, &assets, &damage, &redraw, true);
     for ((line, index), team) in damage.fresh.drain(..) {
         broken.write(LinkBroken { line, index, team });
     }
 }
 
 /// Клиент: звено, порванное у хоста, рвётся и здесь; лежащее в сцене перекладывается свисающим.
+/// Пачка разрывов (вернувшемуся — весь журнал) перекладывает звенья одним обходом.
 fn links_from_host(
     mut commands: Commands,
     mut broken: MessageReader<LinkBroken>,
@@ -821,17 +864,12 @@ fn links_from_host(
     terrain: Res<Terrain>,
     assets: Res<RailAssets>,
 ) {
-    for event in broken.read() {
-        let key = (event.line, event.index);
-        if !damage.break_link_by(key, event.team) {
-            continue;
-        }
-        for link in spawned.links.values_mut().flatten().filter(|link| link.key == key) {
-            commands.entity(link.entity).try_despawn();
-            link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, &damage);
-        }
-        respawn_neighbors(&mut commands, &mut spawned, &terrain, &assets, &damage, &[key]);
-    }
+    let newly: HashSet<LinkKey> = broken
+        .read()
+        .filter(|event| damage.break_link_by((event.line, event.index), event.team))
+        .map(|event| (event.line, event.index))
+        .collect();
+    relay_links(&mut commands, &mut spawned, &terrain, &assets, &damage, &newly, true);
 }
 
 /// Рвёт звенья взрывами и просадкой рельефа и перекладывает звенья в изменённом месте. У клиента
@@ -870,7 +908,7 @@ fn break_links(
         (a + ab * t).distance(c)
     };
     let near = |list: &[(Vec2, f32)], a: Vec2, b: Vec2| list.iter().any(|&(c, r)| reach(c, a, b) <= r);
-    let mut newly = Vec::new();
+    let mut newly = HashSet::new();
     // Чей взрыв задел звено; кратер шире радиуса взрыва, поэтому с запасом. Траншея и прочее — ничьё.
     let culprit = |a: Vec2, b: Vec2| {
         all_blasts
@@ -886,44 +924,42 @@ fn break_links(
             if !blasted && !moved {
                 continue;
             }
-            let (line, _) = link.key;
-            // Просадка проверяется по всей длине звена: траншея лазера между концами тоже рвёт путь.
-            let sagged = link_samples(link.a, link.b).any(|p| {
-                let s = Lines::param(line, p);
-                terrain.height_at(p.x, p.y) < terrain.track_level(line, s) - BREAK_SAG
-            });
+            let sank = sagged(&terrain, link.key.0, link.a, link.b);
             // Звено перекладывается на новый рельеф: целое — ровно, разрушенное — обрывками.
             let was_broken = damage.broken.contains_key(&link.key);
-            if (blasted || sagged) && role.as_ref().is_none_or(|role| role.authority()) {
+            if (blasted || sank) && role.as_ref().is_none_or(|role| role.authority()) {
                 damage.break_link_by(link.key, culprit(link.a, link.b));
             }
             if !was_broken && damage.broken.contains_key(&link.key) {
-                newly.push(link.key);
+                newly.insert(link.key);
             }
             commands.entity(link.entity).try_despawn();
             link.entity = spawn_link(&mut commands, &assets, &terrain, link.key, link.a, link.b, &damage);
         }
     }
-    respawn_neighbors(&mut commands, &mut spawned, &terrain, &assets, &damage, &newly);
+    relay_links(&mut commands, &mut spawned, &terrain, &assets, &damage, &newly, false);
 }
 
-/// Соседи только что порванных звеньев перерисовываются: у разрушенного соседа обрывок со
-/// стороны нового разрыва пропадает.
-fn respawn_neighbors(
+/// Перекладывает звенья в сцене после новых разрывов `keys`: сами эти звенья (если `own`) и
+/// разрушенных соседей — у них пропадает обрывок со стороны нового разрыва. Одним обходом.
+fn relay_links(
     commands: &mut Commands,
     spawned: &mut SpawnedLinks,
     terrain: &Terrain,
     assets: &RailAssets,
     damage: &TrackDamage,
-    newly: &[LinkKey],
+    keys: &HashSet<LinkKey>,
+    own: bool,
 ) {
-    if newly.is_empty() {
+    if keys.is_empty() {
         return;
     }
     for link in spawned.links.values_mut().flatten() {
         let (line, i) = link.key;
-        let touched = newly.iter().any(|&(l, k)| l == line && (k - i).abs() == 1);
-        if touched && damage.broken.contains_key(&link.key) {
+        // Номер из сети может быть любым: соседи — без переполнения.
+        let neighbour = || [i.checked_sub(1), i.checked_add(1)].into_iter().flatten().any(|k| keys.contains(&(line, k)));
+        let touched = (own && keys.contains(&link.key)) || (damage.broken.contains_key(&link.key) && neighbour());
+        if touched {
             commands.entity(link.entity).try_despawn();
             link.entity = spawn_link(commands, assets, terrain, link.key, link.a, link.b, damage);
         }

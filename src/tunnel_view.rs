@@ -134,7 +134,8 @@ fn stream_linings(
         return;
     }
     for open in fresh {
-        for segment in [open.segment - 1, open.segment + 1] {
+        // Номер из сети может быть любым: соседи — без переполнения.
+        for segment in [open.segment.checked_sub(1), open.segment.checked_add(1)].into_iter().flatten() {
             if let Some(root) = linings.built.remove(&(open.line, segment)) {
                 commands.entity(root).try_despawn();
             }
@@ -241,7 +242,7 @@ fn spawn_lining(
             if link_hash((line, rib), 7 + side as u32) < 0.3 {
                 continue;
             }
-            let top = level + block_height(line, block, side).min(block_height(line, block - 1, side));
+            let top = level + block_height(line, block, side).min(block_height(line, block.saturating_sub(1), side));
             let foot = world(p + n * side * WALL_OFFSET, top - 0.2);
             let reach = 1.0 + link_hash((line, rib), 11) * 1.2;
             let tip = world(p + n * side * (WALL_OFFSET - reach), top + 0.4 + reach * 0.35);
@@ -287,7 +288,7 @@ fn spawn_lining(
     }
 
     // Срезы трубы там, где за границей участка туннель не вскрыт.
-    let ends = [(segment - 1, s0, -1.0), (segment + 1, s0 + TUNNEL_SEGMENT, 1.0)];
+    let ends = [(segment.saturating_sub(1), s0, -1.0), (segment.saturating_add(1), s0 + TUNNEL_SEGMENT, 1.0)];
     for (neighbor, boundary, sign) in ends {
         let neighbor_mid = (neighbor as f32 + 0.5) * TUNNEL_SEGMENT;
         if !damage.in_tunnel(terrain, line, neighbor_mid) {
