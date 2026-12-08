@@ -442,11 +442,12 @@ fn receive_corrections(
     for message in controls.read() {
         let Control::ForceCorrection { pos, .. } = message.control else { continue };
         let Ok((entity, transform)) = rover.single() else { continue };
-        let offset = (Vec3::from_array(pos) - transform.translation).with_y(0.0);
-        // Поправка — число и в пределах мира: иначе `NaN` попал бы в свой луноход.
-        if !offset.is_finite() || offset.length() > WORLD_LIMIT {
+        // Поправка — точка в пределах мира: иначе `NaN` или далёкая точка попали бы в свой луноход.
+        let target = Vec3::from_array(pos);
+        if !target.is_finite() || target.abs().max_element() >= WORLD_LIMIT {
             continue;
         }
+        let offset = (target - transform.translation).with_y(0.0);
         commands.entity(entity).insert(Correction { offset, left: CORRECTION_TIME });
     }
 }
