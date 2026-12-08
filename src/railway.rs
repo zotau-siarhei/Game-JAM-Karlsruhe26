@@ -141,6 +141,17 @@ fn hash(seed: u32, a: i32, b: u32) -> f32 {
     ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// Параметр пути по модулю не больше этого, м: 10 000 км, дальше `f32` теряет метры. Ключи из сети
+/// за пределом отбрасываются: номера узлов профиля у края `i32` переполнились бы.
+pub const MAX_PARAM: f32 = 1.0e7;
+
+/// Номера трёх линий семейства у поперечной координаты `across`. Огромная или бесконечная
+/// координата (ошибочная позиция из сети) насыщает номер: соседи без переполнения, кандидатов три.
+fn candidates(across: f32) -> std::ops::RangeInclusive<i32> {
+    let k = ((across / LINE_SPACING).round() as i32).clamp(i32::MIN + 1, i32::MAX - 1);
+    k - 1..=k + 1
+}
+
 impl Lines {
     pub fn new(seed: u32) -> Self {
         Self {
@@ -148,6 +159,11 @@ impl Lines {
             bend: Perlin::new(seed.wrapping_add(BEND_SEED)),
             profile: Mutex::default(),
         }
+    }
+
+    /// Есть ли в мире линии этого семейства (ключ из сети может назвать любое).
+    pub fn exists(line: LineId) -> bool {
+        FAMILIES.contains(&line.family)
     }
 
     /// Поперечная координата оси линии на параметре `s`: `z` для линий вдоль X, `x` для линий вдоль Z.
@@ -189,22 +205,38 @@ impl Lines {
 
     /// Ближайшая линия к точке плана.
     pub fn nearest(&self, p: Vec2) -> Nearest {
+        self.nearest_with(p, |line, s| self.axis(line, s))
+    }
+
+    /// [`Self::nearest`] для многих точек: ось линии на параметре запоминается в `cache`. У линий
+    /// вдоль X параметр — `x`, поэтому столбец точек с одним `x` считает шум один раз, а не в
+    /// каждой точке. Результат тот же.
+    pub fn nearest_cached(&self, p: Vec2, cache: &mut HashMap<(LineId, u32), (f32, f32)>) -> Nearest {
+        self.nearest_with(p, |line, s| *cache.entry((line, s.to_bits())).or_insert_with(|| self.axis(line, s)))
+    }
+
+    /// Поперечная координата оси на параметре `s` и модуль доли касательной вдоль оси семейства.
+    fn axis(&self, line: LineId, s: f32) -> (f32, f32) {
+        let t = self.tangent(line, s);
+        let along_axis = match line.family {
+            Family::AlongX => t.x,
+            Family::AlongZ => t.y,
+        };
+        (self.cross(line, s), along_axis.abs())
+    }
+
+    fn nearest_with(&self, p: Vec2, mut axis: impl FnMut(LineId, f32) -> (f32, f32)) -> Nearest {
         let mut best: Option<Nearest> = None;
         for family in FAMILIES {
             let (s, across) = match family {
                 Family::AlongX => (p.x, p.y),
                 Family::AlongZ => (p.y, p.x),
             };
-            let k = (across / LINE_SPACING).round() as i32;
-            for index in k - 1..=k + 1 {
+            for index in candidates(across) {
                 let line = LineId { family, index };
                 // Поперечное расстояние, поправленное на наклон оси.
-                let t = self.tangent(line, s);
-                let along_axis = match family {
-                    Family::AlongX => t.x,
-                    Family::AlongZ => t.y,
-                };
-                let distance = (across - self.cross(line, s)).abs() * along_axis.abs();
+                let (cross, along_axis) = axis(line, s);
+                let distance = (across - cross).abs() * along_axis;
                 if best.is_none_or(|b| distance < b.distance) {
                     best = Some(Nearest { line, s, distance });
                 }
@@ -221,15 +253,10 @@ impl Lines {
                 Family::AlongX => (p.x, p.y),
                 Family::AlongZ => (p.y, p.x),
             };
-            let k = (across / LINE_SPACING).round() as i32;
-            for index in k - 1..=k + 1 {
+            for index in candidates(across) {
                 let line = LineId { family, index };
-                let t = self.tangent(line, s);
-                let along_axis = match family {
-                    Family::AlongX => t.x,
-                    Family::AlongZ => t.y,
-                };
-                let distance = (across - self.cross(line, s)).abs() * along_axis.abs();
+                let (cross, along_axis) = self.axis(line, s);
+                let distance = (across - cross).abs() * along_axis;
                 if distance < radius {
                     found.push(Nearest { line, s, distance });
                 }

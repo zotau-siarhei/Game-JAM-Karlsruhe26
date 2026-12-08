@@ -16,9 +16,9 @@ use bevy::prelude::*;
 use crate::frame::GameSet;
 use crate::props::{PropKind, PropStatus, Props};
 use crate::run::WorldRebuilt;
-use crate::settlements::{HouseState, Settlements, region_of};
+use crate::settlements::{Footprint, HouseState, Settlements, region_of};
 use crate::sound_list::Dice;
-use crate::terrain::{self, CHUNK_SIZE, ChunkMesh, Terrain, VisibleChunks, chunk_origin};
+use crate::terrain::{self, CHUNK_SIZE, ChunkMesh, LOAD_RADIUS, Terrain, VisibleChunks, chunk_origin};
 
 /// Ширина тропинки, м.
 const TRAIL_WIDTH: f32 = 1.6;
@@ -39,6 +39,9 @@ const TREE_CLEAR: f32 = 2.5;
 const PROP_CLEAR: f32 = 0.6;
 /// Цвет натоптанной земли.
 const PATH_COLOR: Color = Color::srgb(0.66, 0.55, 0.38);
+/// Сторона сетки посёлка не больше этого, м: у настоящего посёлка около 100. Дома дальше друг от
+/// друга (ошибочная расстановка из сети) не выделяют сетку на всю рамку между ними.
+const MAX_GRID_SIDE: f32 = 256.0;
 /// Шаг точек графа прогулки и расстояние, на котором точки разных тропинок связываются, м.
 const NODE_STEP: f32 = 2.0;
 const JOIN: f32 = 1.5;
@@ -63,6 +66,7 @@ impl Plugin for PathsPlugin {
                     .after(crate::puddles::place_puddles)
                     .before(terrain::rebuild_dirty_chunks)
                     .in_set(GameSet::Streaming),
+                plan_ahead.after(paint_paths).in_set(GameSet::Streaming),
             ),
         );
     }
@@ -171,6 +175,44 @@ fn reset_paths(mut rebuilt: MessageReader<WorldRebuilt>, mut paths: ResMut<Villa
     }
     paths.regions.clear();
     paths.painted.clear();
+}
+
+/// Прокладывает тропинки регионов у границы подгрузки заранее, не больше одного региона за кадр и не
+/// в кадре, где появились участки: прокладка (сетка и A*) не ложится на кадр подгрузки, а участок,
+/// вошедший в сцену, красится по готовым тропинкам. Не успела — регион проложит `paint_paths`, как раньше.
+fn plan_ahead(
+    mut paths: ResMut<VillagePaths>,
+    terrain: Res<Terrain>,
+    mut settlements: ResMut<Settlements>,
+    visible: Res<VisibleChunks>,
+    added: Query<(), Added<ChunkMesh>>,
+) {
+    if settlements.seed().is_none() || !added.is_empty() {
+        return;
+    }
+    // Как у домов (`buildings::stream_houses`): регионы в двух участках за границей подгрузки.
+    let reach = ((LOAD_RADIUS + 2) * CHUNK_SIZE) as f32;
+    let mut next: Option<(f32, IVec2)> = None;
+    for center in visible.centers() {
+        let center = (center.as_vec2() + 0.5) * CHUNK_SIZE as f32;
+        let low = region_of(center - Vec2::splat(reach));
+        let high = region_of(center + Vec2::splat(reach));
+        for rz in low.y..=high.y {
+            for rx in low.x..=high.x {
+                let coord = IVec2::new(rx, rz);
+                if paths.regions.contains_key(&coord) {
+                    continue;
+                }
+                let d = (coord.as_vec2() * crate::settlements::REGION_SIZE).distance_squared(center);
+                if next.is_none_or(|(best, _)| d < best) {
+                    next = Some((d, coord));
+                }
+            }
+        }
+    }
+    if let Some((_, coord)) = next {
+        paths.region(coord, &terrain, &mut settlements);
+    }
 }
 
 /// Клиент: дома региона заменены расстановкой хоста — тропинки региона прокладываются заново при
@@ -290,7 +332,10 @@ pub fn plan(houses: &[HouseState], terrain: &Terrain) -> Vec<Trail> {
     if houses.is_empty() {
         return Vec::new();
     }
-    let mut grid = Grid::new(houses, terrain);
+    let Some(mut grid) = Grid::new(houses, terrain) else {
+        warn!("Тропинки: дома посёлка не в числах или разбросаны шире {MAX_GRID_SIDE} м — без тропинок");
+        return Vec::new();
+    };
     let mut trails = Vec::new();
     let mut nodes = Vec::new();
     for house in houses {
@@ -434,21 +479,35 @@ struct Grid {
     blocked: Vec<bool>,
     height: Vec<f32>,
     trodden: Vec<bool>,
+    /// Рабочие массивы A*, одни на все поиски посёлка: цена пути до клетки, откуда пришли и ключ
+    /// очереди, с которым клетка положена последней.
+    cost: Vec<f32>,
+    came: Vec<usize>,
+    queued: Vec<u32>,
 }
 
 impl Grid {
-    fn new(houses: &[HouseState], terrain: &Terrain) -> Self {
+    /// `None` — положение дома не конечно или рамка домов шире [`MAX_GRID_SIDE`].
+    fn new(houses: &[HouseState], terrain: &Terrain) -> Option<Self> {
+        if !houses.iter().all(|h| h.position.is_finite() && h.yaw.is_finite()) {
+            return None;
+        }
+        let footprints: Vec<Footprint> = houses.iter().map(HouseState::footprint).collect();
         let mut min = Vec2::splat(f32::MAX);
         let mut max = Vec2::splat(f32::MIN);
-        for house in houses {
-            for c in house.footprint().corners() {
+        for footprint in &footprints {
+            for c in footprint.corners() {
                 min = min.min(c);
                 max = max.max(c);
             }
         }
         let min = (min - Vec2::splat(GRID_MARGIN)).floor();
         let max = (max + Vec2::splat(GRID_MARGIN)).ceil();
-        let size = (max - min).as_ivec2() + IVec2::ONE;
+        let extent = max - min;
+        if !(extent.cmpge(Vec2::ZERO).all() && extent.max_element() <= MAX_GRID_SIDE) {
+            return None;
+        }
+        let size = extent.as_ivec2() + IVec2::ONE;
         let count = (size.x * size.y) as usize;
         let mut grid = Self {
             min,
@@ -456,21 +515,24 @@ impl Grid {
             blocked: vec![false; count],
             height: vec![0.0; count],
             trodden: vec![false; count],
+            cost: vec![f32::MAX; count],
+            came: vec![usize::MAX; count],
+            queued: vec![u32::MAX; count],
         };
         let fences: Vec<(Vec2, Vec2)> = houses.iter().flat_map(crate::props::front_fence).collect();
+        let lines = terrain.lines();
+        // Ось линии вдоль X зависит только от `x`: столбец сетки считает её шум один раз.
+        let mut axes = HashMap::new();
         for i in 0..count {
             let p = grid.point(i);
-            grid.height[i] = terrain.height_at(p.x, p.y);
-            let house = houses
-                .iter()
-                .any(|h| h.footprint().distance(p) < HOUSE_CLEAR);
-            let fence = fences
-                .iter()
-                .any(|(a, b)| segment_distance(p, *a, *b) < FENCE_CLEAR);
-            let rail = terrain.lines().nearest(p).distance < crate::railway::TRACK_BAND;
-            grid.blocked[i] = house || fence || rail;
+            // Клетки — в целых метрах, на вершинах рельефа: та же высота, что у `height_at`, но без
+            // четырёх выборок шума на каждую клетку ещё не построенного участка.
+            grid.height[i] = terrain.vertex_height(p.x as i32, p.y as i32);
+            grid.blocked[i] = lines.nearest_cached(p, &mut axes).distance < crate::railway::TRACK_BAND
+                || footprints.iter().any(|f| f.distance(p) < HOUSE_CLEAR)
+                || fences.iter().any(|(a, b)| segment_distance(p, *a, *b) < FENCE_CLEAR);
         }
-        grid
+        Some(grid)
     }
 
     fn point(&self, i: usize) -> Vec2 {
@@ -494,14 +556,21 @@ impl Grid {
         let goal = self.cell(to)?;
         let target = self.point(goal);
         let heuristic = |p: Vec2| target.distance(p) * TRODDEN;
-        let count = self.blocked.len();
-        let mut cost = vec![f32::MAX; count];
-        let mut came = vec![usize::MAX; count];
+        self.cost.fill(f32::MAX);
+        self.came.fill(usize::MAX);
+        self.queued.fill(u32::MAX);
         let mut open = BinaryHeap::new();
-        cost[start] = 0.0;
-        open.push((Reverse((heuristic(from) * 100.0) as u32), start));
+        self.cost[start] = 0.0;
+        let first = (heuristic(from) * 100.0) as u32;
+        self.queued[start] = first;
+        open.push((Reverse(first), start));
         let mut reached = false;
-        while let Some((_, i)) = open.pop() {
+        while let Some((Reverse(key), i)) = open.pop() {
+            // Клетку после этой записи положили дешевле, и та запись уже раскрыта (ключ меньше):
+            // повторное раскрытие с той же ценой ничего бы не изменило.
+            if key > self.queued[i] {
+                continue;
+            }
             if i == goal {
                 reached = true;
                 break;
@@ -535,12 +604,13 @@ impl Grid {
                 if self.trodden[j] {
                     w *= TRODDEN;
                 }
-                let next = cost[i] + w;
-                if next < cost[j] {
-                    cost[j] = next;
-                    came[j] = i;
-                    let f = next + heuristic(self.point(j));
-                    open.push((Reverse((f * 100.0) as u32), j));
+                let next = self.cost[i] + w;
+                if next < self.cost[j] {
+                    self.cost[j] = next;
+                    self.came[j] = i;
+                    let key = ((next + heuristic(self.point(j))) * 100.0) as u32;
+                    self.queued[j] = key;
+                    open.push((Reverse(key), j));
                 }
             }
         }
@@ -550,7 +620,7 @@ impl Grid {
         let mut i = goal;
         let mut cells = vec![i];
         while i != start {
-            i = came[i];
+            i = self.came[i];
             cells.push(i);
         }
         cells.reverse();
