@@ -233,8 +233,12 @@ pub(crate) fn follow_output_device(
     if current.is_none() && audio_output.stream.is_none() {
         return;
     }
-    // The old stream goes first: some backends refuse a second stream on the same device.
-    close_stream(audio_output.stream.take());
+    // The old stream goes first: some backends refuse a second stream on the same device. Its
+    // sinks go with it, also when no device opens now: looping sounds wait for the next stream,
+    // the others stop instead of keeping a dead sink until a later reopen.
+    if close_stream(audio_output.stream.take()) {
+        release_sinks(&mut commands, &sinks);
+    }
     let flag = audio_output.lost.clone();
     let (stream, device) = open_default(&flag);
     audio_output.device = device;
@@ -244,7 +248,6 @@ pub(crate) fn follow_output_device(
     };
     audio_output.stream = stream;
     info!("Audio output reopened on the current default device.");
-    release_sinks(&mut commands, &sinks);
 }
 
 /// Space Guard: closes the stream; `true` if there was one. `ndk` 0.9 closes an AAudio stream with
