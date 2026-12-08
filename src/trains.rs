@@ -33,7 +33,7 @@ use crate::debris::{DebrisShape, SpawnDebris};
 use crate::debris_forms::FormKind;
 use crate::fragments::{Breaker, Burst};
 use crate::models::{ModelBank, ModelShade, Models};
-use crate::obstacles::{Obstacle, Shape};
+use crate::obstacles::{NearObstacles, Obstacle, Shape};
 use crate::pickups::{SpawnLoot, crate_weapons};
 use crate::rails::{LINK_LENGTH, TrackDamage};
 use crate::residents::Resident;
@@ -146,6 +146,11 @@ const WALL_STEP: f32 = 1.5;
 /// Поезд ставится, только если путь свободен от разрывов и остовов на столько вперёд от лунохода
 /// по ходу поезда: вся дорога до его ухода, м.
 const CLEAR_AHEAD: f32 = 260.0;
+/// Длина самого длинного состава, м, с запасом: локомотив 12 м и 7 вагонов до 11 м со сцепками.
+const MAX_TRAIN_LENGTH: f32 = 100.0;
+/// Сошедший вагон дольше этого ложится остовом, даже если ещё дрожит: на долгих кадрах отскок от
+/// земли не гаснет, а активный вагон каждый кадр в попарном расталкивании, с.
+const WRECK_ACTIVE_LIMIT: f32 = 30.0;
 
 /// Плагин поездов.
 pub struct TrainsPlugin;
@@ -167,6 +172,7 @@ impl Plugin for TrainsPlugin {
                 (
                     reset_trains.in_set(GameSet::Reset),
                     (
+                        drop_orphan_cars,
                         run_schedule,
                         move_trains,
                         place_cars,
@@ -410,12 +416,11 @@ impl WreckStore {
 /// Свободен ли путь между параметрами `from` и `to`: нет разрывов и остовов на оси.
 fn line_clear(terrain: &Terrain, damage: &TrackDamage, store: &WreckStore, line: LineId, from: f32, to: f32) -> bool {
     let (lo, hi) = (from.min(to), from.max(to));
-    let mut s = lo;
-    while s <= hi + LINK_LENGTH {
-        if damage.is_broken(line, s) {
-            return false;
-        }
-        s += LINK_LENGTH;
+    // Звенья — по номеру шага, а не прибавлением к `s`: на огромной координате `s + 4` уже не меняет
+    // `f32`, и цикл не кончался бы. Шагов не больше предела: на такой координате и разность неточна.
+    let steps = ((hi + LINK_LENGTH - lo) / LINK_LENGTH).floor();
+    if steps >= 0.0 && (0..=steps.min(1024.0) as i32).any(|j| damage.is_broken(line, lo + j as f32 * LINK_LENGTH)) {
+        return false;
     }
     !store.on_line(terrain, line, lo, hi)
 }
@@ -652,9 +657,11 @@ fn run_schedule(
     schedule.timer = None;
     let first = if dice.range(0.0, 1.0) < 0.5 { 1.0 } else { -1.0 };
     let rover_s = Lines::param(near.line, p);
+    // Свободен и путь под вагонами за головой: хвост не появляется на разрыве или остове.
+    let tail = SPAWN_BEHIND + MAX_TRAIN_LENGTH;
     let Some(dir) = [first, -first]
         .into_iter()
-        .find(|&dir| line_clear(&terrain, &damage, &store, near.line, rover_s - dir * SPAWN_BEHIND, rover_s + dir * CLEAR_AHEAD))
+        .find(|&dir| line_clear(&terrain, &damage, &store, near.line, rover_s - dir * tail, rover_s + dir * CLEAR_AHEAD))
     else {
         // Путь порван в обе стороны: следующая попытка — после новой паузы.
         return;
@@ -708,6 +715,7 @@ fn spawn_train(
         cars.push(car);
         offset += kind.size().0 + COUPLING;
     }
+    debug_assert!(offset <= MAX_TRAIN_LENGTH, "состав {offset} м длиннее MAX_TRAIN_LENGTH");
     commands.entity(train).insert(Train { line, head, dir, cars });
 }
 
@@ -780,6 +788,15 @@ fn spawn_car(commands: &mut Commands, assets: &TrainAssets, models: &mut Models,
         });
     });
     entity.id()
+}
+
+/// Новый хост сетевой игры: вагоны прежнего хоста — реплики без состава, схода и остова (их состояние
+/// по сети не переносится). Двигать их нечем: они убираются, клиенты получают их исчезновение, а
+/// расписание ставит новый поезд. У хоста и в одиночной игре у вагона всегда одно из трёх.
+fn drop_orphan_cars(mut commands: Commands, orphans: Query<Entity, (With<Car>, Without<OnTrack>, Without<Wreck>, Without<Obstacle>)>) {
+    for entity in &orphans {
+        commands.entity(entity).try_despawn();
+    }
 }
 
 /// Двигает составы по пути и убирает ушедшие далеко.
@@ -936,6 +953,8 @@ fn car_footprint(transform: &Transform, kind: CarKind) -> Footprint {
 ///
 /// Вагон — стена для машин: каждый кадр машина выталкивается из кузова на свою сторону пути,
 /// поэтому состав нельзя проехать насквозь. Удар — урон, отброс от пути и остановка лунохода.
+/// Машину на стыке двух вагонов бьёт только первый: задержка удара ставится командой, позже.
+/// Препятствия — из сетки рядом с вагоном, а не все в загруженной области.
 #[allow(clippy::type_complexity)]
 fn hit_vehicles(
     mut commands: Commands,
@@ -944,9 +963,12 @@ fn hit_vehicles(
         (Entity, &mut Transform, &Collider, Option<&TrainHitCooldown>, Option<&mut RoverMotion>),
         (Or<(With<Rover>, With<GroundVehicle>)>, Without<Car>),
     >,
-    obstacles: Query<(Entity, &Obstacle, &Health), Without<Car>>,
+    obstacles: NearObstacles,
+    healths: Query<&Health, Without<Car>>,
     mut damage: MessageWriter<Damage>,
+    mut hit: Local<Vec<Entity>>,
 ) {
+    hit.clear();
     for (transform, car, visibility) in &cars {
         if *visibility == Visibility::Hidden {
             continue;
@@ -965,9 +987,10 @@ fn hit_vehicles(
                 vehicle.translation.x += push.x;
                 vehicle.translation.z += push.y;
             }
-            if cooldown.is_some() {
+            if cooldown.is_some() || hit.contains(&entity) {
                 continue;
             }
+            hit.push(entity);
             let local = footprint.to_local(p);
             let side = footprint.to_world(Vec2::new(local.x.signum(), 0.0)) - footprint.center;
             let away = side.normalize_or(Vec2::X);
@@ -989,7 +1012,11 @@ fn hit_vehicles(
                 by: None,
             });
         }
-        for (entity, obstacle, health) in &obstacles {
+        // Центр задетого препятствия не дальше полудиагонали кузова и половины своего радиуса.
+        for (entity, obstacle) in obstacles.near(footprint.center, footprint.half.length()) {
+            let Ok(health) = healths.get(entity) else {
+                continue;
+            };
             if health.is_dead() {
                 continue;
             }
@@ -1534,7 +1561,8 @@ fn settle_wrecks(
         } else {
             wreck.still = 0.0;
         }
-        if wreck.still < 0.5 || wreck.age < 1.5 || (!wreck.exploded && wreck.due < f32::MAX) {
+        let settled = wreck.still >= 0.5 || wreck.age >= WRECK_ACTIVE_LIMIT;
+        if !settled || wreck.age < 1.5 || (!wreck.exploded && wreck.due < f32::MAX) {
             continue;
         }
         car_destroyed(&mut car, transform.translation, wreck.cause, survival.0, &mut dice, &mut alarm, &mut loot);
