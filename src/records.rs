@@ -55,6 +55,18 @@ fn is_one(players: &u8) -> bool {
     *players == 1
 }
 
+/// Насколько могут разойтись времена одной записи, с. `serde_json` читает число из файла не бит в бит
+/// (26.866647720336914 → 26.86664772033691), поэтому запись из файла и та же запись в памяти
+/// сравниваются с допуском; разных забегов с временем ближе миллисекунды не бывает.
+const SAME_TIME: f64 = 1e-3;
+
+impl Record {
+    /// Та же запись: имя, число игроков и время с точностью [`SAME_TIME`].
+    fn same(&self, name: &str, seconds: f64, players: u8) -> bool {
+        self.name == name && self.players == players && (self.seconds - seconds).abs() < SAME_TIME
+    }
+}
+
 /// Таблица рекордов, отсортированная от лучшего времени к худшему.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Records {
@@ -116,6 +128,14 @@ impl Records {
             .retain(|record| is_valid_name(&record.name) && record.seconds.is_finite() && record.seconds >= 0.0);
         self.records
             .sort_by(|left, right| right.seconds.total_cmp(&left.seconds));
+        // Копии одной записи (в файлах 0.6.0 и раньше она могла записаться дважды) — одна строка.
+        let mut kept: Vec<Record> = Vec::with_capacity(self.records.len());
+        for record in self.records.drain(..) {
+            if !kept.iter().any(|other| other.same(&record.name, record.seconds, record.players)) {
+                kept.push(record);
+            }
+        }
+        self.records = kept;
         self.records.truncate(MAX_RECORDS);
     }
 
@@ -123,7 +143,7 @@ impl Records {
     /// другой копией игры, и записанные в память, когда файл не сохранился.
     pub fn merge(&mut self, other: &Records) {
         for record in &other.records {
-            if !self.records.contains(record) {
+            if !self.records.iter().any(|own| own.same(&record.name, record.seconds, record.players)) {
                 self.records.push(record.clone());
             }
         }
@@ -183,7 +203,7 @@ impl Records {
         let found = self
             .records
             .iter()
-            .position(|record| record.name == from && record.seconds == seconds && record.players == players);
+            .position(|record| record.same(from, seconds, players));
         match found {
             Some(place) if is_valid_name(&to) => {
                 self.records[place].name.clone_from(&to);
@@ -338,6 +358,23 @@ pub fn records_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn запись_из_файла_не_дублируется_при_слиянии_и_переименовании() {
+        // Время, которое serde_json читает из файла не бит в бит.
+        let seconds = f64::from(26.866648_f32);
+        let mut table = Records::default();
+        table.insert("ROVER", seconds).unwrap();
+        let stored = Records::parse(&table.to_json()).unwrap();
+        table.merge(&stored);
+        assert_eq!(table.records.len(), 1);
+        assert_eq!(table.rename("ROVER", "IVAN", seconds, 1), Some(0));
+        assert_eq!(table.records.len(), 1);
+        assert_eq!(table.records[0].name, "IVAN");
+        // Двойная запись в старом файле читается одной строкой.
+        let doubled = r#"{"records":[{"name":"ROVER","seconds":26.866647720336914},{"name":"ROVER","seconds":26.86664772033691}]}"#;
+        assert_eq!(Records::parse(doubled).unwrap().records.len(), 1);
+    }
 
     fn table_with(count: usize) -> Records {
         let mut table = Records::default();

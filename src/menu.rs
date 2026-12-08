@@ -725,10 +725,14 @@ fn spawn_switch_row(parent: &mut ChildSpawnerCommands, row: usize, label: &str) 
     parent
         .spawn((
             MenuRow(row),
+            // Касание левой половины строки — назад, правой — вперёд, как у значения настройки. Поля по
+            // краям: палец на «>» у самого края строки тоже попадает в неё.
+            RowValue(row),
             Hovered::default(),
             Node {
                 column_gap: Val::Px(18.0),
                 align_items: AlignItems::Center,
+                padding: UiRect::horizontal(Val::Px(24.0)),
                 ..default()
             },
         ))
@@ -942,7 +946,7 @@ fn draw_menu(
                     screen,
                     "LEFT, RIGHT - DIFFICULTY     ESC - BACK",
                     "LEFT, RIGHT - DIFFICULTY     {B} - BACK",
-                    "SWIPE OR TAP THE TITLE - DIFFICULTY",
+                    "SWIPE OR TAP < OR > - DIFFICULTY",
                 );
             }
             MenuPage::Online => draw_online(screen, online, &list),

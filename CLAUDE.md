@@ -453,7 +453,8 @@ cargo test                                  # тесты
   статус нагрева, а также `ActivityManager.getMemoryInfo` (`onLowMemory` с Android 14 не приходит) —
   обломков вдвое меньше. Game Mode (`android/res/xml/game_mode_config.xml`) читается при запуске и
   возврате: «экономия батареи» — 30 кадров. Функции NDK новее minSdk 29 — через `dlsym`. Проверка на
-  эмуляторе: `adb shell cmd thermalservice override-status 4` (сброс — `reset`), `adb shell cmd game mode
+  эмуляторе: `adb shell cmd thermalservice override-status 4` (сброс — `reset`; статус читается, только когда система не
+  даёт запаса, а эмулятор Android 36 запас даёт — там статус ничего не меняет), `adb shell cmd game mode
   battery io.github.zotausiarhei.spaceguard`. При возврате Bevy 0.20 шлёт `AppLifecycle::Running`, при
   уходе — `Suspended`: `WillResume` и `WillSuspend` сообщением не приходят.
 - Браузерная версия выкладывается на GitHub Pages: https://zotau-siarhei.github.io/Game-JAM-Karlsruhe26/

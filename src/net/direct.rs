@@ -386,10 +386,13 @@ fn host_control(link: &NetLink, session: &mut Session, peer: PeerId, control: Co
         refuse(link, peer, Refusal::RunInProgress);
         return None;
     }
-    let free = |number: &u8| session.players.values().all(|taken| taken.player != *number);
+    // Своё место хоста занято: после смены хоста (`net::migrate`) хост — не игрок 0, и место 0 может
+    // достаться новому игроку.
+    let me = session.me.unwrap_or(0);
+    let free = |number: &u8| *number != me && session.players.values().all(|taken| taken.player != *number);
     // Место от службы комнат, если свободно; иначе — первое свободное.
-    let wanted = seat.filter(|number| (1..MAX_PLAYERS).contains(number) && free(number));
-    let Some(player) = wanted.or_else(|| (1..MAX_PLAYERS).find(free)) else {
+    let wanted = seat.filter(|number| *number < MAX_PLAYERS && free(number));
+    let Some(player) = wanted.or_else(|| (0..MAX_PLAYERS).find(free)) else {
         info!("Сеть: отказ «{name}»: уже {MAX_PLAYERS} игрока");
         refuse(link, peer, Refusal::Full);
         return None;
@@ -429,7 +432,9 @@ fn rejoin(
     }
     info!("Сеть: игрок {player} «{}» вернулся, последнее событие у него {last_event_id}", back.name);
     link.send(peer, &Control::Welcome { player, session_token: back.session_token });
-    back.ready = true;
+    // Готов к реваншу он станет, вернувшись в лобби (`Ready`): с готовностью сразу хост начал бы реванш,
+    // пока вернувшийся ещё на экране конца забега, и тот пропустил бы старт.
+    back.ready = false;
     session.players.insert(peer, back);
     Some(Control::Rejoin { player, session_token: token, last_event_id })
 }

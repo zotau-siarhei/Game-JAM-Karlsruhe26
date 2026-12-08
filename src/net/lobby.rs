@@ -180,13 +180,26 @@ fn restore_solo_rovers(
         return;
     }
     info!("Сеть: меню после сетевой игры — луноходы одиночной игры ({})", solo.0);
+    let all: Vec<Entity> = rovers.iter().map(|(entity, ..)| entity).collect();
+    spawn_solo_rovers(&mut commands, solo.0, &mut count, &terrain, all);
+}
+
+/// Луноходы одиночной игры вместо сетевых: все прежние убираются, свой — первый, остальные (`--players`)
+/// ведёт бот. Новые спрятаны, как в меню: показывает их начало забега.
+fn spawn_solo_rovers(
+    commands: &mut Commands,
+    solo: u8,
+    count: &mut ResMut<PlayerCount>,
+    terrain: &crate::terrain::Terrain,
+    old: impl IntoIterator<Item = Entity>,
+) {
     commands.insert_resource(crate::player_stats::PlayerNames::default());
-    for (entity, ..) in &rovers {
+    for entity in old {
         commands.entity(entity).despawn();
     }
-    count.set_if_neq(PlayerCount(solo.0));
-    for index in 0..solo.0 {
-        let rover = crate::rover::spawn_player_rover(&mut commands, &terrain, Player(index));
+    count.set_if_neq(PlayerCount(solo));
+    for index in 0..solo {
+        let rover = crate::rover::spawn_player_rover(commands, terrain, Player(index));
         let mut rover = commands.entity(rover);
         rover.insert(Visibility::Hidden);
         if index == 0 {
@@ -212,9 +225,11 @@ fn host_lobby(
     if *role != NetRole::Host || !(in_lobby || *state.get() == GameState::GameOver) {
         return;
     }
+    // Свой номер: после смены хоста (`net::migrate`) хост — не игрок 0, а тот, кого назначила служба.
+    let me = session.me.unwrap_or(0);
     let mut players = vec![LobbyPlayer {
         ready: in_lobby,
-        player: 0,
+        player: me,
         name: net_name.0.clone(),
         device_class: super::device_class(&crate::profile::get().name),
     }];
@@ -226,9 +241,9 @@ fn host_lobby(
     remote.sort_by_key(|p| p.player);
     players.extend(remote);
     let lobby = Lobby { difficulty: settings.difficulty.index() as u8, players };
-    if view.lobby != lobby || view.me != Some(0) {
+    if view.lobby != lobby || view.me != Some(me) {
         view.lobby = lobby.clone();
-        view.me = Some(0);
+        view.me = Some(me);
         for peer in session.players.keys() {
             link.send(*peer, &Control::Lobby(lobby.clone()));
         }
@@ -513,7 +528,7 @@ fn lobby_input(
     room: Res<Room>,
     (mut copied, mut countdown, mut together): (ResMut<Copied>, ResMut<Countdown>, ResMut<Together>),
     mut leave: MessageWriter<crate::rooms::LeaveNetwork>,
-    rematch: Res<Rematch>,
+    (rematch, solo): (Res<Rematch>, Res<SoloPlayers>),
     mut start: StartParams,
 ) {
     if start.world.busy() {
@@ -540,6 +555,10 @@ fn lobby_input(
         // Играть одному: из комнаты — в одиночный забег той же сложности.
         info!("Сеть: быстрая игра — играть одному");
         start.difficulty.set_if_neq(RunDifficulty(settings.difficulty));
+        // После сетевого забега (лобби реванша, напарник ушёл) луноходы ещё сетевые: без замены
+        // одиночный забег шёл бы с неуправляемым «напарником». Заменяются всегда — это дёшево.
+        let old: Vec<Entity> = start.rovers.iter().map(|(entity, _)| entity).collect();
+        spawn_solo_rovers(&mut start.commands, solo.0, &mut start.count, start.world.terrain(), old);
         start.world.start_run();
         leave.write(crate::rooms::LeaveNetwork);
         return;
@@ -580,7 +599,7 @@ fn lobby_input(
         for player in session.players.values_mut() {
             player.ready = false;
         }
-        begin_run(&mut start, seed, lobby.difficulty, &lobby.players, 0);
+        begin_run(&mut start, seed, lobby.difficulty, &lobby.players, session.me.unwrap_or(0));
     }
 }
 
@@ -692,9 +711,10 @@ fn draw_lobby(
         } else if *role == NetRole::Client && session.status != NetStatus::Joined {
             screen.spawn(run::screen_line("CONNECTING TO THE HOST...", 30.0, HINT_COLOR));
         } else {
-            for player in &view.lobby.players {
+            // Хост в списке первый (`host_lobby`); после смены хоста его номер не 0.
+            for (index, player) in view.lobby.players.iter().enumerate() {
                 let mut label = format!("{:<8}  {}", player.name, device_label(player.device_class));
-                if player.player == 0 {
+                if index == 0 {
                     label.push_str("  HOST");
                 }
                 if view.me == Some(player.player) {
