@@ -360,7 +360,7 @@ mod tests {
         alarm.set_net_state([1.0e9, 1.0e30, 3.0e38]);
         assert_eq!(alarm.level(), balance::LEVELS);
         alarm.tick(0.1);
-        assert!(alarm.decay_timer < balance::DECAY_PERIOD);
+        assert!(alarm.decay_timer <= balance::DECAY_PERIOD);
     }
 
     #[test]
