@@ -120,9 +120,11 @@ const DISH_SPIN: f32 = 2.5;
 /// Луноход в дальности, но закрыт: видимость проверяется снова не раньше чем через столько секунд.
 const LOS_RETRY: f32 = 0.2;
 
-/// Уезжающая машина занимает место в пределе [`balance::MAX_VEHICLES`] не дольше этого, с: обычно
-/// она скрывается за кадром за несколько секунд.
-const LEAVE_SLOT_TIME: f32 = 15.0;
+/// Уезжающая машина, застрявшая на выезде дольше этого, убирается, как только она за кадром, с:
+/// обычно она скрывается за несколько секунд, а до того занимает место в пределе машин.
+const LEAVE_TIMEOUT: f32 = 15.0;
+/// Дальше этого от всех луноходов машина за кадром, м: кадр видит около 30 м.
+const OUT_OF_VIEW: f32 = 35.0;
 
 /// Реплик машин Службы у клиента не больше: у хоста их не больше [`balance::MAX_VEHICLES`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -392,16 +394,13 @@ fn call_service(
     let rover = &rover;
     let wanted = composition(level);
 
-    // Уезжающие тоже на месте, пока не скрылись: всего машин не больше предела. Застрявшая на выезде
-    // машина место не держит дольше [`LEAVE_SLOT_TIME`].
+    // Уезжающие тоже на месте, пока не скрылись: всего машин не больше предела. Застрявшую на выезде
+    // убирает `remove_service` через [`LEAVE_TIMEOUT`].
     let dt = time.delta_secs();
-    let mut total = 0;
+    let total = vehicles.iter().count();
     for (_, mut vehicle) in &mut vehicles {
         if vehicle.leaving {
             vehicle.leaving_for += dt;
-        }
-        if !vehicle.leaving || vehicle.leaving_for < LEAVE_SLOT_TIME {
-            total += 1;
         }
     }
     // Лишние машины уезжают: сначала самые дальние.
@@ -972,7 +971,8 @@ fn remove_service(
             .fold(f32::INFINITY, f32::min);
         let lagging = distance > balance::DESPAWN_DISTANCE
             && center.is_none_or(|center| transform.translation.distance(center) > balance::DESPAWN_DISTANCE);
-        if lagging || (vehicle.leaving && distance > balance::LEAVE_DISTANCE) {
+        let stuck = vehicle.leaving && vehicle.leaving_for > LEAVE_TIMEOUT && distance > OUT_OF_VIEW;
+        if lagging || stuck || (vehicle.leaving && distance > balance::LEAVE_DISTANCE) {
             commands.entity(entity).try_despawn();
         }
     }

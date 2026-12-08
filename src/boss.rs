@@ -62,9 +62,9 @@ const RADIUS: f32 = 4.2;
 /// Стену дома босс сносит, подойдя к ней ближе радиуса с этим запасом, м: выталкивание держит его
 /// ровно на радиусе от стены.
 const CRUSH_MARGIN: f32 = 0.5;
-/// Клиент: падающий босс через столько секунд после конца падения у хоста считается стоящим, даже если
-/// по высоте над центром кажется висящим (ноги держат его на краю воронки высадки), с.
-const LAND_GRACE: f32 = 0.5;
+/// Клиент: падающий босс сел, когда ступни или низ туловища ближе этого к земле, м.
+#[cfg(not(target_arch = "wasm32"))]
+const LAND_GAP: f32 = 0.6;
 /// Реплик босса у клиента не больше: у хоста босс на поле один.
 #[cfg(not(target_arch = "wasm32"))]
 const REPLICA_LIMIT: usize = 2;
@@ -527,9 +527,10 @@ fn spawn_replica(world: &mut World, spawn: &crate::netplay::SpawnReplica) -> Opt
     }))
 }
 
-/// Клиент сетевой игры: падающий босс встал на землю (по снимкам) — ноги разгибаются, он идёт. Время
-/// падения идёт и у клиента: воронка высадки под центром глубже, чем под ступнями, и по высоте над
-/// центром стоящий на ногах босс казался бы падающим весь бой.
+/// Клиент сетевой игры: падающий босс встал на землю (по снимкам) — ноги разгибаются, он идёт. Сел —
+/// когда ступни или низ туловища у земли: воронка высадки под центром глубже, чем под ступнями, и по
+/// высоте над центром стоящий на ногах босс казался бы падающим весь бой. Время падения идёт и у
+/// клиента: новый хост после смены продолжит падение с него, а не с неба.
 #[cfg(not(target_arch = "wasm32"))]
 fn land_on_client(
     time: Res<Time>,
@@ -540,12 +541,14 @@ fn land_on_client(
         let BossPhase::Falling(t) = boss.phase else {
             continue;
         };
-        let t = t + time.delta_secs();
-        let ground = terrain.height_at(transform.translation.x, transform.translation.z) + RIDE_HEIGHT;
-        boss.phase = if transform.translation.y <= ground + 0.3 || t >= FALL_TIME + LAND_GRACE {
+        let at = transform.translation;
+        let ground = |x: f32, z: f32| terrain.height_at(x, z);
+        let (feet, hull) = STANCE.gaps(ground, at, transform.rotation, RIDE_HEIGHT);
+        let landed = at.y <= ground(at.x, at.z) + RIDE_HEIGHT + 0.3 || feet.min(hull) <= LAND_GAP;
+        boss.phase = if landed {
             BossPhase::Walking(f32::MAX)
         } else {
-            BossPhase::Falling(t)
+            BossPhase::Falling((t + time.delta_secs()).min(FALL_TIME))
         };
     }
 }
@@ -584,15 +587,13 @@ fn spawn_health_bar(commands: &mut Commands) {
 
 /// Новый хост после смены: босс, которого вели снимки, стоит без опоры, а его ходьба у клиента
 /// бесконечна (`land_on_client`). Он получает опору и идёт к следующей атаке — без взрыва высадки.
-/// Падающий дольше [`FALL_TIME`] у прежнего хоста уже сел: он тоже просто идёт. У своего хоста
-/// падающий босс так долго не висит: `fall` сажает его в кадре, где время вышло.
+/// Падающий по снимкам ещё не сел у прежнего хоста: его досаживает `fall`, со взрывом.
 fn adopt_bosses(
     mut commands: Commands,
     mut bosses: Query<(Entity, &Transform, &mut Boss), (Without<GroundVehicle>, Without<crate::netplay::NetDriven>)>,
 ) {
     for (entity, transform, mut boss) in &mut bosses {
         match boss.phase {
-            BossPhase::Falling(t) if t >= FALL_TIME => boss.phase = BossPhase::Walking(WALK_TIME),
             BossPhase::Falling(_) | BossPhase::Dying(..) => continue,
             BossPhase::Walking(left) => boss.phase = BossPhase::Walking(left.min(WALK_TIME)),
             BossPhase::Preparing(_) | BossPhase::Ramming(_) => {}
