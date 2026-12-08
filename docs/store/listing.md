@@ -61,6 +61,21 @@ Made at Game Jam Karlsruhe 2026 by Nidzhat Guseynov, Ivan Tsarev and Sergei Zoto
 Requires Android 10 or newer, a 64-bit (ARM64) device and a GPU with Vulkan 1.1.
 ```
 
+## Release notes 0.6.0 (до 500 символов)
+
+```text
+<en-US>
+What's new in 0.6.0:
+• Touch buttons in the lobby: Menu, Start and difficulty
+• Smoother play on phones: terrain, trails and models load in smaller steps
+• More reliable online play: reconnects, host changes and bad connections
+• Fixes for crashes and freezes on Android
+• Loot from tanks is as big as crates from freight trains
+• Safer sign-in: data stored privately, nothing sensitive in logs
+Please report crashes, freezes and stutters.
+</en-US>
+```
+
 ## Release notes 0.5.0 (до 500 символов)
 
 ```text
