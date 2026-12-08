@@ -48,6 +48,7 @@ impl Plugin for DebugChecksPlugin {
         let Ok(scene) = std::env::var("SPACE_GUARD_CHECK") else {
             return;
         };
+        app.add_systems(Update, deadline.in_set(GameSet::Presentation));
         if net_check::active() {
             app.init_resource::<net_check::Blasts>()
                 .init_resource::<net_check::StatsSeen>()
@@ -72,6 +73,7 @@ impl Plugin for DebugChecksPlugin {
             target: None,
             remains: None,
             shelter: None,
+            finished: false,
         })
         .add_systems(
             Update,
@@ -101,6 +103,8 @@ struct Check {
     remains: Option<f32>,
     /// Дом, к которому бегут жители.
     shelter: Option<Entity>,
+    /// Выход уже запрошен.
+    finished: bool,
 }
 
 impl Check {
@@ -113,12 +117,35 @@ impl Check {
         false
     }
 
+    /// Сценарий закончен: выход просится один раз — на iOS winit его не выполняет, и запрос
+    /// каждый кадр засорял бы лог.
+    fn finish(&mut self, exit: &mut MessageWriter<AppExit>) {
+        if !self.finished {
+            self.finished = true;
+            info!("Проверка {}: закончена", self.scene);
+            exit.write(AppExit::Success);
+        }
+    }
+
     fn shot(&self, commands: &mut Commands, name: &str) {
         let path = format!("{}/{}_{}.png", self.dir, self.scene, name);
         info!("Проверка: снимок {path}");
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
+    }
+}
+
+/// Сколько секунд от запуска сценарий может идти: самый долгий (`lava_slope`) — около двух минут забега.
+const DEADLINE: f32 = 600.0;
+
+/// Сценарий не дошёл до конца (не та сцена для режима, нет нужного лунохода): выход с ошибкой, а не
+/// бесконечное ожидание.
+fn deadline(time: Res<Time<Real>>, mut exit: MessageWriter<AppExit>, mut done: Local<bool>) {
+    if !*done && time.elapsed_secs() > DEADLINE {
+        *done = true;
+        warn!("Проверка: не закончилась за {DEADLINE} с, выход с ошибкой");
+        exit.write(AppExit::error());
     }
 }
 
@@ -361,7 +388,7 @@ fn check_ruins(
         report(&check, &ids, "вернулся");
         check.shot(&mut commands, "2_back");
     } else if check.at(10, 48.0) {
-        exit.write(AppExit::Success);
+        check.finish(&mut exit);
     }
 }
 
@@ -604,7 +631,7 @@ fn check_trees(
             }
         );
     } else if check.at(19, 44.0) || check.step == 99 {
-        exit.write(AppExit::Success);
+        check.finish(&mut exit);
     }
 }
 
@@ -701,7 +728,7 @@ fn check_alarm(
         check.shot(&mut commands, "1_ring");
     }
     if check.step == 3 && check.clock >= 58.0 {
-        exit.write(AppExit::Success);
+        check.finish(&mut exit);
     }
 
     if check.step == 0 || check.clock < *next_log {
@@ -824,7 +851,7 @@ fn check_paths(
     let index = (check.step / 3) as usize;
     if index >= villages.len() {
         if check.clock > 1.0 + SPAN * villages.len() as f32 {
-            exit.write(AppExit::Success);
+            check.finish(&mut exit);
         }
         return;
     }
@@ -958,7 +985,7 @@ fn check_lava_slope(
         check.shot(&mut commands, "cooled_side");
     }
     if check.at(15, 123.0) {
-        exit.write(AppExit::Success);
+        check.finish(&mut exit);
     }
 }
 
@@ -996,7 +1023,7 @@ fn check_boss_dig(
         check.shot(&mut commands, "death");
     }
     if check.at(19, 16.0) {
-        exit.write(AppExit::Success);
+        check.finish(&mut exit);
     }
     let Ok((entity, boss, mut health, vehicle)) = bosses.single_mut() else {
         return;
@@ -1259,6 +1286,7 @@ mod net_check {
     ) {
         let st = &mut *local;
         if st.exit_at.is_some_and(|at| wall_ms() >= at) {
+            st.exit_at = None;
             exit.write(AppExit::Success);
             return;
         }
@@ -1365,22 +1393,34 @@ mod net_check {
             return;
         }
         let host_path = format!("{dir}/net_host.json");
+        // Сводка этого забега, а не прошлого прогона: записана меньше `t` секунд назад.
+        let fresh = |path: &str| {
+            std::fs::metadata(path).and_then(|meta| meta.modified()).is_ok_and(|modified| {
+                std::time::SystemTime::now().duration_since(modified).map_or(true, |age| age.as_secs_f32() < t)
+            })
+        };
         let host: Option<Summary> = (0..50).find_map(|_| {
-            let found = std::fs::read_to_string(&host_path).ok().and_then(|text| serde_json::from_str(&text).ok());
+            let found = fresh(&host_path)
+                .then(|| std::fs::read_to_string(&host_path).ok().and_then(|text| serde_json::from_str(&text).ok()))
+                .flatten();
             if found.is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             found
         });
-        match host {
+        // Расхождение и отсутствие сводки — код ошибки: скрипт прогона видит итог без чтения лога.
+        let matched = match host {
             Some(host) => report(&host, &summary),
-            None => warn!("Проверка net: сводки хоста {host_path} нет"),
-        }
-        exit.write(AppExit::Success);
+            None => {
+                warn!("Проверка net: свежей сводки хоста {host_path} нет");
+                false
+            }
+        };
+        exit.write(if matched { AppExit::Success } else { AppExit::error() });
     }
 
-    /// Сверка: что разошлось — строками в лог, итог одной строкой.
-    fn report(host: &Summary, client: &Summary) {
+    /// Сверка: что разошлось — строками в лог, итог одной строкой; `true` — совпадает.
+    fn report(host: &Summary, client: &Summary) -> bool {
         let mut problems = Vec::new();
         // Здоровье: клиент видит его снимками, на задержку показа позже.
         for (player, h) in &host.health {
@@ -1434,6 +1474,10 @@ mod net_check {
         let mut worst = 0.0_f32;
         let mut worst_at = Vec2::ZERO;
         let side = 2 * GRID_HALF as usize + 1;
+        // `zip` молча пропустил бы недостающие точки.
+        if host.heights.len() != side * side || client.heights.len() != side * side {
+            problems.push(format!("рельеф: точек у хоста {}, у клиента {}, нужно {}", host.heights.len(), client.heights.len(), side * side));
+        }
         for (i, (h, c)) in host.heights.iter().zip(&client.heights).enumerate() {
             let p = Vec2::new((i % side) as f32, (i / side) as f32) * GRID_STEP - Vec2::splat(GRID_HALF as f32 * GRID_STEP);
             if fresh.iter().any(|(x, z, r)| p.distance(Vec2::new(*x, *z)) < r * 1.5 + 1.0) {
@@ -1477,6 +1521,7 @@ mod net_check {
         } else {
             info!("Проверка net: расходится — {}", problems.join("; "));
         }
+        problems.is_empty()
     }
 
     /// Медианная задержка, мс: наблюдатель видит луноход игрока `player` в точке `p` в момент `w` —

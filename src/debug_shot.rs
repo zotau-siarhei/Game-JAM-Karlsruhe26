@@ -83,7 +83,8 @@ pub struct DebugShotPlugin;
 impl Plugin for DebugShotPlugin {
     fn build(&self, app: &mut App) {
         let shot = std::env::var("SPACE_GUARD_SHOT").ok();
-        let autostart = std::env::var("SPACE_GUARD_AUTOSTART").is_ok();
+        // `SPACE_GUARD_AUTOSTART=0` (и пустое значение) автозапуск не включает.
+        let autostart = std::env::var("SPACE_GUARD_AUTOSTART").is_ok_and(|value| !matches!(value.trim(), "" | "0" | "false"));
         let scene = std::env::var("SPACE_GUARD_SCENE").ok();
         let menu = std::env::var("SPACE_GUARD_MENU").ok();
         let keys: Vec<KeyCode> = std::env::var("SPACE_GUARD_KEYS")
@@ -201,15 +202,25 @@ fn press_keys(
     }
 }
 
-/// Начинает забег, как Enter в меню.
+/// Начинает забег, как Enter в меню: одно нажатие, в следующем кадре клавиша отпускается —
+/// иначе Enter остался бы зажат, и следующее нажатие (`SPACE_GUARD_OVER_KEYS=enter@3`) не сработало бы.
 fn press_start(
     time: Res<Time<Real>>,
     debug: Res<DebugShot>,
     state: Res<State<GameState>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut pressed: Local<Option<bool>>,
 ) {
-    if debug.autostart && *state.get() == GameState::Menu && time.elapsed_secs() > 1.0 {
-        keys.press(KeyCode::Enter);
+    match *pressed {
+        Some(true) => {
+            keys.release(KeyCode::Enter);
+            *pressed = Some(false);
+        }
+        None if debug.autostart && *state.get() == GameState::Menu && time.elapsed_secs() > 1.0 => {
+            keys.press(KeyCode::Enter);
+            *pressed = Some(true);
+        }
+        _ => {}
     }
 }
 
@@ -370,6 +381,7 @@ fn stage_weapons(
     terrain: Res<Terrain>,
     mut since: Local<Option<f32>>,
     mut last_shot: Local<f32>,
+    mut armed: Local<bool>,
 ) {
     use crate::weapons::CurrentWeapon as W;
     if debug.scene.as_deref() != Some("weapons") || *state.get() != GameState::Playing {
@@ -392,7 +404,10 @@ fn stage_weapons(
     let Ok((rover, mut inventory, mut levels, mut weapon, mut aim)) = local.single_mut() else {
         return;
     };
-    if levels.level(chosen) != level {
+    // Боезапас — и при уровне 1, который уже стоит с начала: ракет, лазера и авиаудара в стартовом
+    // запасе нет.
+    if !*armed || levels.level(chosen) != level {
+        *armed = true;
         levels.set(chosen, level);
         inventory.add(chosen, 50);
     }
@@ -1074,12 +1089,27 @@ fn take_shot(
     mut exit: MessageWriter<AppExit>,
     state: Res<State<GameState>>,
     mut run_start: Local<Option<f32>>,
-    (mut runs, mut was_playing, mut last_state): (Local<u32>, Local<bool>, Local<Option<GameState>>),
+    (mut runs, mut was_playing, mut last_state, mut exited): (Local<u32>, Local<bool>, Local<Option<GameState>>, Local<bool>),
 ) {
     let Some(path) = debug.path.clone() else {
         return;
     };
+    // Выход просится один раз: на iOS winit его не выполняет, и запрос каждый кадр засорял бы лог.
+    if *exited {
+        return;
+    }
+    let mut quit = |code: AppExit| {
+        *exited = true;
+        info!("Снимок: прогон закончен ({code:?})");
+        exit.write(code);
+    };
     let now = time.elapsed_secs();
+    // Сцена так и не дошла до снимка (нет события серии, нет забега с нужным номером): выход с ошибкой.
+    if now > debug.at.max(0.0) + DEADLINE {
+        warn!("Снимок: за {DEADLINE} с после срока не сделан, выход с ошибкой");
+        quit(AppExit::error());
+        return;
+    }
     // `SPACE_GUARD_SHOTS=1,2.5,5` — серия снимков через столько секунд после события сцены:
     // `путь-1.png`, `путь-2.png`…, игра закрывается после последнего.
     if let Ok(series) = std::env::var("SPACE_GUARD_SHOTS") {
@@ -1095,7 +1125,7 @@ fn take_shot(
                 debug.taken = Some(now);
             }
         } else if debug.taken.is_some_and(|at| now - at > 1.5) {
-            exit.write(AppExit::Success);
+            quit(AppExit::Success);
         }
         return;
     }
@@ -1119,11 +1149,14 @@ fn take_shot(
             debug.taken = Some(now);
         }
         Some(at) if now - at > 1.5 => {
-            exit.write(AppExit::Success);
+            quit(AppExit::Success);
         }
         _ => {}
     }
 }
+
+/// Сколько секунд после срока снимка прогон ждёт его, прежде чем закрыться с ошибкой.
+const DEADLINE: f32 = 600.0;
 
 /// Сцена `lava`: взрывы мортиры раз за разом в одну точку перед луноходом, глубина — в лог.
 fn stage_lava(
