@@ -68,6 +68,9 @@ const BOMB_RADIUS: f32 = 7.0;
 /// Гравитация для бомб, м/с².
 const GRAVITY: f32 = 20.0;
 
+/// Бомба отделяется на столько ниже самолёта, м.
+const BOMB_BELOW: f32 = 1.0;
+
 /// Сегментов отметки на длинной стороне.
 const MARK_SEGMENTS: usize = 8;
 
@@ -745,10 +748,13 @@ fn run_strikes(
                 .with_rotation(rotation)
                 .with_scale(Vec3::new(10.0 * PLANE_SCALE, 0.05, 8.0 * PLANE_SCALE));
         }
-        // Бомба сбрасывается над своей точкой отметки с упреждением на падение.
-        let lead = PLANE_SPEED * fall_time();
+        // Бомба сбрасывается над своей точкой отметки с упреждением на падение. Высота падения —
+        // до рельефа под этой точкой: на склоне бомба падает дольше или короче, чем над центром.
         while strike.dropped < strike.bombs {
-            let drop_at = bomb_offset(strike.dropped, strike.bombs) - lead;
+            let along = bomb_offset(strike.dropped, strike.bombs);
+            let target = strike.center + strike.dir * along;
+            let fall = PLANE_HEIGHT - BOMB_BELOW + strike.center.y - terrain.height_at(target.x, target.z);
+            let drop_at = along - PLANE_SPEED * (2.0 * fall.max(1.0) / GRAVITY).sqrt();
             if flown < drop_at {
                 break;
             }
@@ -764,7 +770,7 @@ fn run_strikes(
                 RunScoped,
                 Mesh3d(assets.sphere.clone()),
                 MeshMaterial3d(assets.bomb.clone()),
-                Transform::from_translation(plane_pos - Vec3::Y * (1.0 + 0.5 * GRAVITY * since * since))
+                Transform::from_translation(plane_pos - Vec3::Y * (BOMB_BELOW + 0.5 * GRAVITY * since * since))
                     .with_scale(Vec3::new(0.7, 0.7, 1.4)),
             ));
         }
@@ -785,7 +791,8 @@ fn run_strikes(
     }
 }
 
-/// Бомбы падают по баллистике и взрываются о землю.
+/// Бомбы падают по баллистике и взрываются о землю: точка касания — там, где путь за кадр
+/// пересёк рельеф, а не конец шага, иначе в долгом кадре бомба взрывалась на метры дальше.
 fn drop_bombs(
     mut commands: Commands,
     time: Res<Time>,
@@ -798,12 +805,17 @@ fn drop_bombs(
     let dt = time.delta_secs();
     let authority = role.is_none_or(|role| role.authority());
     for (entity, mut transform, mut bomb) in &mut bombs {
+        let from = transform.translation;
+        // Шаг по параболе точно, без накопления ошибки в долгих кадрах.
+        transform.translation += bomb.velocity * dt - Vec3::Y * (0.5 * GRAVITY * dt * dt);
         bomb.velocity.y -= GRAVITY * dt;
-        transform.translation += bomb.velocity * dt;
         transform.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, bomb.velocity.normalize_or(Vec3::NEG_Y));
-        let p = transform.translation;
-        let ground = terrain.height_at(p.x, p.z);
-        if p.y <= ground {
+        let to = transform.translation;
+        let below = to.y - terrain.height_at(to.x, to.z);
+        if below <= 0.0 {
+            let above = (from.y - terrain.height_at(from.x, from.z)).max(0.0);
+            let p = from.lerp(to, above / (above - below).max(1e-6));
+            let ground = terrain.height_at(p.x, p.z);
             commands.entity(entity).despawn();
             let mut by = None;
             if let Ok(mut strike) = strikes.get_mut(bomb.strike) {
@@ -866,6 +878,57 @@ mod tests {
         assert!(grid[0].1 == grid[1].1 && grid[2].1 == grid[3].1 && grid[0].1.dot(grid[2].1).abs() < 1e-5);
         assert!((grid[0].0.distance(grid[1].0) - GRID_GAP).abs() < 1e-4);
         assert!((grid[2].0.distance(grid[3].0) - GRID_GAP).abs() < 1e-4);
+    }
+
+    #[derive(Resource, Default)]
+    struct Blasts(Vec<Vec3>);
+
+    fn collect_blasts(mut explosions: MessageReader<Explosion>, mut blasts: ResMut<Blasts>) {
+        blasts.0.extend(explosions.read().map(|e| e.position));
+    }
+
+    /// Взрывы серии из `bombs` бомб над рельефом с сидом 7 при шаге кадра `dt` и точки, куда метили.
+    fn strike_blasts(dt: f32, bombs: usize) -> (Vec<Vec3>, Vec<Vec3>) {
+        let terrain = Terrain::new(7);
+        let at = Vec2::new(37.0, -52.0);
+        let center = Vec3::new(at.x, terrain.height_at(at.x, at.y), at.y);
+        let dir = Vec3::new(0.6, 0.0, 0.8);
+        let targets = (0..bombs).map(|i| center + dir * bomb_offset(i, bombs)).collect();
+        let mut app = App::new();
+        app.insert_resource(terrain)
+            .init_resource::<Time>()
+            .init_resource::<Blasts>()
+            .insert_resource(AirstrikeAssets {
+                cube: Handle::default(),
+                safe: Handle::default(),
+                danger: Handle::default(),
+                plane: Handle::default(),
+                shadow: Handle::default(),
+                bomb: Handle::default(),
+                smoke: Handle::default(),
+                sphere: Handle::default(),
+            })
+            .add_message::<AirstrikeCalled>()
+            .add_message::<Explosion>()
+            .add_systems(Update, (spawn_strikes, run_strikes, drop_bombs, collect_blasts).chain());
+        app.world_mut().write_message(AirstrikeCalled { center, dir, bombs: bombs as u32, delay: 0.0, by: None });
+        for _ in 0..(12.0 / dt) as usize {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+        }
+        (app.world_mut().remove_resource::<Blasts>().unwrap().0, targets)
+    }
+
+    #[test]
+    fn бомбы_ложатся_в_свои_точки_и_на_склоне_и_в_долгом_кадре() {
+        for dt in [1.0 / 60.0, 0.1] {
+            let (blasts, targets) = strike_blasts(dt, BOMBS);
+            assert_eq!(blasts.len(), BOMBS, "шаг {dt}");
+            for (blast, target) in blasts.iter().zip(&targets) {
+                let miss = blast.xz().distance(target.xz());
+                assert!(miss < 1.0, "шаг {dt}: взрыв {blast} от точки {target} в {miss} м");
+            }
+        }
     }
 
     #[test]
